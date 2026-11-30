@@ -1000,6 +1000,29 @@ pub struct BackendSettings {
     /// to `kind = "mistral_rs"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    /// How long a streamed reply may send nothing before the request is
+    /// dropped, in seconds. Unset: 60. Raise it for a server that is silent
+    /// while it reads a long prompt (Strata sends no bytes then); values
+    /// under 10 are read as 10. Applies to this `[backend]` model only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_secs: Option<u64>,
+}
+
+/// The `[backend] idle_timeout_secs` used when unset.
+pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 60;
+/// The smallest `[backend] idle_timeout_secs` honoured.
+pub const MIN_IDLE_TIMEOUT_SECS: u64 = 10;
+
+impl BackendSettings {
+    /// The stream idle timeout for this backend (`idle_timeout_secs`, or
+    /// [`DEFAULT_IDLE_TIMEOUT_SECS`]; at least [`MIN_IDLE_TIMEOUT_SECS`]).
+    pub fn idle_timeout(&self) -> std::time::Duration {
+        let secs = self
+            .idle_timeout_secs
+            .unwrap_or(DEFAULT_IDLE_TIMEOUT_SECS)
+            .max(MIN_IDLE_TIMEOUT_SECS);
+        std::time::Duration::from_secs(secs)
+    }
 }
 
 /// Phase kvcache-adoption — which local-LLM backend server this config
@@ -1062,6 +1085,7 @@ impl Default for BackendSettings {
             mistralrs_model_file: None,
             mistralrs_chat_template_path: None,
             reasoning_effort: None,
+            idle_timeout_secs: None,
         }
     }
 }
@@ -1668,6 +1692,22 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backend_idle_timeout_defaults_to_60s_and_parses() {
+        use std::time::Duration;
+        assert_eq!(BackendSettings::default().idle_timeout(), Duration::from_secs(60));
+        let settings: Settings = toml::from_str("[backend]\nidle_timeout_secs = 600").unwrap();
+        assert_eq!(settings.backend.idle_timeout(), Duration::from_secs(600));
+    }
+
+    #[test]
+    fn backend_idle_timeout_has_a_floor() {
+        use std::time::Duration;
+        // A tiny value would drop every turn that thinks for a moment.
+        let settings: Settings = toml::from_str("[backend]\nidle_timeout_secs = 0").unwrap();
+        assert_eq!(settings.backend.idle_timeout(), Duration::from_secs(MIN_IDLE_TIMEOUT_SECS));
+    }
 
     #[test]
     fn read_only_paths_resolve_against_the_project_root() {

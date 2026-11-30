@@ -46,6 +46,7 @@ The local model server and model aivyx-coder talks to. `aivyx-coder --setup` wri
 | `mistralrs_model_file` | string |  | Build-time feature, not stable. Selects a specific `.gguf` file inside `mistralrs_model_path` when it's a directory containing more than one candidate. |
 | `mistralrs_chat_template_path` | string |  | Build-time feature, not stable. Overrides the chat template mistral.rs would otherwise infer from the model's own metadata. |
 | `reasoning_effort` | string |  | How hard a reasoning model thinks before it answers, e.g. `"medium"`. |
+| `idle_timeout_secs` | integer |  | How long a streamed reply may send nothing before the request is dropped, in seconds. Unset: 60. |
 
 ### `[broker]`
 

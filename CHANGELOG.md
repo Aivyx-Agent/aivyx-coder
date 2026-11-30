@@ -1,5 +1,16 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- `[backend] idle_timeout_secs`: how long a streamed reply may send nothing
+  before coder drops the request (unset: 60 s, as before; under 10 reads as
+  10). Raise it for a server that is silent while it reads a long prompt,
+  such as Strata: with the fixed 60 s, a long prompt there dropped turn
+  after turn. Applies to the `[backend]` model (also through
+  `llama_server_broker`), not to routed, council or architect models.
+
 ## [2.1.1] - 2026-11-24
 
 ### Fixed

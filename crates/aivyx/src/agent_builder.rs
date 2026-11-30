@@ -444,9 +444,14 @@ async fn build_llm_backend(settings: &Settings) -> anyhow::Result<Arc<dyn LlmBac
             // `connect`: the local-only check runs off the async workers.
             let backend = settings.backend.clone();
             Ok(Arc::new(
-                OpenAiCompatBackend::connect(backend.base_url, backend.model, backend.api_key)
-                    .await?
-                    .with_reasoning_effort(settings.backend.reasoning_effort.clone()),
+                OpenAiCompatBackend::connect_with_idle_timeout(
+                    backend.base_url,
+                    backend.model,
+                    backend.api_key,
+                    settings.backend.idle_timeout(),
+                )
+                .await?
+                .with_reasoning_effort(settings.backend.reasoning_effort.clone()),
             ))
         }
         BackendKind::LlamaServerBroker => {
@@ -461,10 +466,11 @@ async fn build_llm_backend(settings: &Settings) -> anyhow::Result<Arc<dyn LlmBac
             // `broker.base_url` has no `/v1`, and one that does keeps it.
             let backend = settings.backend.clone();
             Ok(Arc::new(
-                OpenAiCompatBackend::connect(
+                OpenAiCompatBackend::connect_with_idle_timeout(
                     crate::routing::chat_base_url(&broker_url),
                     backend.model,
                     backend.api_key,
+                    settings.backend.idle_timeout(),
                 )
                 .await?
                 .with_reasoning_effort(settings.backend.reasoning_effort.clone()),
