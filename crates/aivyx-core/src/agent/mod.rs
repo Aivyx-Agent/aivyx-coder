@@ -2354,6 +2354,9 @@ impl Agent {
         if let Some(err) = self.executor.take_checkpoint_failure() {
             self.emit(AgentEvent::Warning(checkpoint_failure_notice(&err)));
         }
+        if let Some(note) = self.executor.take_secret_notice() {
+            self.emit(AgentEvent::Info(note));
+        }
     }
 
     /// Records a synthetic tool result for a call that was never dispatched

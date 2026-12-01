@@ -90,7 +90,13 @@ struct Inner {
     meta_path: PathBuf,
     vault_path: PathBuf,
     lock_path: PathBuf,
-    mode: Mode,
+    /// Decided on first use of a value (never at construction: probing the
+    /// keyring can pop an unlock prompt).
+    mode: std::sync::OnceLock<Mode>,
+    probe: Box<dyn Fn() -> bool + Send + Sync>,
+    /// Handed back once by `take_note`: set when the mode lands on the file
+    /// vault.
+    note: std::sync::Mutex<Option<String>>,
     keyring: Box<dyn KeyringBackend>,
     /// Serialises read-modify-write cycles within this process; the lock
     /// file does the same across processes.
@@ -113,25 +119,17 @@ pub struct CoderSecretStore {
 }
 
 impl CoderSecretStore {
-    /// Opens the store, probing the OS keyring; falls back to the file vault
-    /// when it is unusable. The note (if any) is for the operator at startup.
-    pub async fn open(config_dir: &Path, state_dir: &Path) -> (Self, Option<String>) {
-        let env = std::env::var("AIVYX_CODER_SECRETS").ok();
-        let mode = match forced_mode(env.as_deref()) {
-            Some(m) => m,
-            None => match tokio::task::spawn_blocking(probe_keyring).await {
-                Ok(true) => Mode::Keyring,
-                _ => Mode::File,
-            },
-        };
-        let store = Self::with_mode(config_dir, state_dir, mode, Box::new(OsKeyring));
-        let note = (mode == Mode::File).then(|| {
-            format!(
-                "No OS keyring here: secrets are kept in {} (owner-only file).",
-                store.inner.vault_path.display()
-            )
-        });
-        (store, note)
+    /// Opens the store without touching the keyring: where values live is
+    /// decided on the first operation that needs one (a probe can prompt to
+    /// unlock the keyring, so a run that never uses a secret never pays it).
+    pub fn open(config_dir: &Path, state_dir: &Path) -> Self {
+        Self::build(config_dir, state_dir, None, Box::new(probe_keyring), Box::new(OsKeyring))
+    }
+
+    /// The note for the operator, once: set when values ended up in the file
+    /// vault because no keyring was usable (or `AIVYX_CODER_SECRETS=file`).
+    pub fn take_note(&self) -> Option<String> {
+        self.inner.note.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     /// File-backed values only: tests, and `AIVYX_CODER_SECRETS=file`.
@@ -146,14 +144,30 @@ impl CoderSecretStore {
         mode: Mode,
         keyring: Box<dyn KeyringBackend>,
     ) -> Self {
+        Self::build(config_dir, state_dir, Some(mode), Box::new(|| false), keyring)
+    }
+
+    fn build(
+        config_dir: &Path,
+        state_dir: &Path,
+        mode: Option<Mode>,
+        probe: Box<dyn Fn() -> bool + Send + Sync>,
+        keyring: Box<dyn KeyringBackend>,
+    ) -> Self {
         // The lock in config_dir guards both files, so the two dirs are
         // expected to belong to the same installation.
+        let cell = std::sync::OnceLock::new();
+        if let Some(m) = mode {
+            let _ = cell.set(m);
+        }
         CoderSecretStore {
             inner: Arc::new(Inner {
                 meta_path: config_dir.join(META_FILE),
                 vault_path: state_dir.join(VAULT_FILE),
                 lock_path: config_dir.join(LOCK_FILE),
-                mode,
+                mode: cell,
+                probe,
+                note: std::sync::Mutex::new(None),
                 keyring,
                 lock: std::sync::Mutex::new(()),
             }),
@@ -303,8 +317,27 @@ fn keyring_entry(name: &str) -> Result<keyring::Entry, StoreError> {
 }
 
 impl Inner {
+    /// Where values live; probes the keyring on the first call only.
+    fn mode(&self) -> Mode {
+        *self.mode.get_or_init(|| {
+            let env = std::env::var("AIVYX_CODER_SECRETS").ok();
+            let mode = match forced_mode(env.as_deref()) {
+                Some(m) => m,
+                None if (self.probe)() => Mode::Keyring,
+                None => Mode::File,
+            };
+            if mode == Mode::File {
+                *self.note.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!(
+                    "No OS keyring here: secrets are kept in {} (owner-only file).",
+                    self.vault_path.display()
+                ));
+            }
+            mode
+        })
+    }
+
     fn put_value(&self, name: &str, value: &str) -> Result<(), StoreError> {
-        match self.mode {
+        match self.mode() {
             Mode::Keyring => {
                 self.keyring.put(name, value)?;
                 // Drop a superseded plaintext copy from the vault.
@@ -325,7 +358,7 @@ impl Inner {
     }
 
     fn get_value(&self, name: &str) -> Result<Option<String>, StoreError> {
-        if self.mode == Mode::Keyring {
+        if self.mode() == Mode::Keyring {
             if let Some(v) = self.keyring.get(name)? {
                 return Ok(Some(v));
             }
@@ -338,7 +371,7 @@ impl Inner {
     }
 
     fn delete_value(&self, name: &str) -> Result<(), StoreError> {
-        if self.mode == Mode::Keyring {
+        if self.mode() == Mode::Keyring {
             self.keyring.delete(name)?;
             if !self.vault_path.exists() {
                 return Ok(());
@@ -653,6 +686,37 @@ mod tests {
         let vault = fs::read_to_string(state.join("secrets.vault")).unwrap();
         assert!(!vault.contains("stale-plaintext") && !vault.contains("k ="), "{vault}");
         assert_eq!(kr.get("k").await.unwrap().unwrap().1.expose(), "fresh-value");
+    }
+
+    #[tokio::test]
+    async fn construction_and_list_never_probe_the_keyring_but_a_value_does() {
+        let d = tempfile::tempdir().unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = Arc::clone(&calls);
+        let probe = Box::new(move || {
+            c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            false
+        });
+        let s = CoderSecretStore::build(
+            &d.path().join("cfg"),
+            &d.path().join("state"),
+            None,
+            probe,
+            Box::new(StubKeyring::default()),
+        );
+        let n = || calls.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(n(), 0);
+        s.list().await.unwrap();
+        s.touch("nope").await.unwrap();
+        assert_eq!(n(), 0);
+        assert!(s.take_note().is_none());
+        let v = SecretValue::new("a-long-value".into()).unwrap();
+        s.set("k", v, bind_to("echo")).await.unwrap();
+        s.get("k").await.unwrap();
+        assert_eq!(n(), 1, "probed once, on first value use");
+        let note = s.take_note().expect("fallback note");
+        assert!(note.contains("secrets.vault"), "{note}");
+        assert!(s.take_note().is_none(), "the note is handed back once");
     }
 
     #[test]

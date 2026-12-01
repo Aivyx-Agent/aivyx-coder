@@ -1492,16 +1492,19 @@ pub(crate) async fn build_agent(
 
     let mut executor = ToolExecutor::new(registry, Arc::clone(&gate), Arc::clone(&confiner));
     // Secret handles ({{secret:NAME}}) in tool-call arguments resolve from
-    // the operator's store; opened once per run.
-    let secrets_note = match crate::secret_store::store_dirs() {
-        Some((config_dir, state_dir)) => {
-            let (store, note) =
-                crate::secret_store::CoderSecretStore::open(&config_dir, &state_dir).await;
-            executor = executor.with_secrets(Arc::new(store));
-            note
-        }
-        None => None,
-    };
+    // the operator's store. Opening it touches nothing: the keyring is only
+    // probed when a call first needs a value, and the file-vault note is
+    // handed to the agent then (`ToolExecutor::take_secret_notice`).
+    if let Some((config_dir, state_dir)) = crate::secret_store::store_dirs() {
+        let store = Arc::new(crate::secret_store::CoderSecretStore::open(
+            &config_dir,
+            &state_dir,
+        ));
+        let notes = Arc::clone(&store);
+        executor = executor
+            .with_secrets(store)
+            .with_secret_notes(Arc::new(move || notes.take_note()));
+    }
     if let Some(cp) = &checkpointer {
         executor.set_checkpointer_at(cwd.clone(), deny_paths.clone(), Arc::clone(cp));
     }
@@ -1516,9 +1519,6 @@ pub(crate) async fn build_agent(
         let _ = events_tx.send(aivyx_core::AgentEvent::Error(notice));
     }
     send_config_notes(settings, &events_tx);
-    if let Some(note) = secrets_note {
-        let _ = events_tx.send(aivyx_core::AgentEvent::Info(note));
-    }
     for notice in pack.iter().flat_map(|p| p.notices.iter()) {
         let _ = events_tx.send(aivyx_core::AgentEvent::Info(notice.clone()));
     }
