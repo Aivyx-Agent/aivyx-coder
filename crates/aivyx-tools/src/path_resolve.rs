@@ -66,16 +66,24 @@ pub fn missing_leading_slash(cwd: &Path, raw: &str) -> Option<String> {
     ))
 }
 
-fn resolve_lexical(cwd: &Path, raw: &str) -> PathBuf {
-    let expanded: PathBuf = if let Some(rest) = raw.strip_prefix("~/") {
-        home_dir()
-            .map(|home| home.join(rest))
+/// Expands a leading `~` / `~/` against `home`; anything else (or no home)
+/// is taken as given. The one tilde rule shared by `resolve_lexical` and
+/// `secret_path_target`, so a secret binding is checked against the path the
+/// tool will actually touch.
+fn expand_tilde(raw: &str, home: Option<&Path>) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        home.map(|home| home.join(rest))
             .unwrap_or_else(|| PathBuf::from(raw))
     } else if raw == "~" {
-        home_dir().unwrap_or_else(|| PathBuf::from(raw))
+        home.map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(raw))
     } else {
         PathBuf::from(raw)
-    };
+    }
+}
+
+fn resolve_lexical(cwd: &Path, raw: &str) -> PathBuf {
+    let expanded = expand_tilde(raw, home_dir().as_deref());
 
     let joined = if expanded.is_absolute() {
         expanded
@@ -170,9 +178,84 @@ fn normalize(path: &Path) -> PathBuf {
 fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
+
+/// The `SecretTarget::Path` for a tool's string path argument `field`:
+/// `~` expanded exactly as the tools do, absolute input as given, relative
+/// input joined onto `cwd`. No filesystem access, no symlink resolution and
+/// no `..` normalisation — the binding check refuses `.`/`..` components
+/// itself. One helper for every path tool so they cannot drift.
+pub(crate) fn secret_path_target(
+    arguments: &serde_json::Value,
+    field: &str,
+    cwd: &Path,
+) -> Option<aivyx_secrets::SecretTarget> {
+    secret_path_target_with_home(arguments, field, cwd, home_dir().as_deref())
+}
+
+fn secret_path_target_with_home(
+    arguments: &serde_json::Value,
+    field: &str,
+    cwd: &Path,
+    home: Option<&Path>,
+) -> Option<aivyx_secrets::SecretTarget> {
+    let raw = arguments.get(field)?.as_str()?;
+    let expanded = expand_tilde(raw, home);
+    let path = if expanded.is_absolute() { expanded } else { cwd.join(expanded) };
+    Some(aivyx_secrets::SecretTarget::Path(path))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn target(field: &str, raw: &str, home: Option<&str>) -> Option<aivyx_secrets::SecretTarget> {
+        secret_path_target_with_home(
+            &serde_json::json!({ field: raw }),
+            field,
+            Path::new("/w"),
+            home.map(Path::new),
+        )
+    }
+
+    fn path(p: &str) -> Option<aivyx_secrets::SecretTarget> {
+        Some(aivyx_secrets::SecretTarget::Path(p.into()))
+    }
+
+    #[test]
+    fn secret_target_expands_tilde_like_the_tools_do() {
+        assert_eq!(target("path", "~/x", Some("/home/u")), path("/home/u/x"));
+        assert_eq!(target("path", "~", Some("/home/u")), path("/home/u"));
+        assert_ne!(target("path", "~/x", Some("/home/u")), path("/w/~/x"));
+    }
+
+    #[test]
+    fn secret_target_without_home_keeps_the_tilde_path_like_the_tools() {
+        assert_eq!(target("path", "~/x", None), path("/w/~/x"));
+    }
+
+    #[test]
+    fn secret_target_leaves_dotdot_and_absolute_paths_alone() {
+        assert_eq!(target("path", "a/../b", Some("/h")), path("/w/a/../b"));
+        assert_eq!(target("path", "/x/y", Some("/h")), path("/x/y"));
+        assert_eq!(target("path", "~user/x", Some("/h")), path("/w/~user/x"));
+    }
+
+    #[test]
+    fn secret_target_for_every_path_tool_expands_tilde() {
+        use crate::Tool;
+        use crate::tools::{
+            DeleteFileTool, EditFileTool, PatchFileTool, ReadFileTool, WriteFileTool,
+        };
+        let home = std::env::var_os("HOME").map(PathBuf::from).expect("HOME set");
+        let args = serde_json::json!({ "path": "~/.env" });
+        let want = Some(aivyx_secrets::SecretTarget::Path(home.join(".env")));
+        let cwd = Path::new("/w");
+        let tools: [&dyn Tool; 5] =
+            [&ReadFileTool, &WriteFileTool, &EditFileTool, &PatchFileTool, &DeleteFileTool];
+        for tool in tools {
+            assert_eq!(tool.secret_target(&args, cwd), want, "{}", tool.name());
+        }
+    }
 
     #[test]
     fn a_project_path_missing_its_leading_slash_is_caught_with_the_right_path() {
@@ -342,17 +425,4 @@ mod tests {
         assert_eq!(resolved, expected);
         assert!(!resolved.starts_with(cwd_dir.path().canonicalize().unwrap()));
     }
-}
-
-/// The `SecretTarget::Path` for a tool's string path argument `field`:
-/// absolute input as given, relative input joined onto `cwd`. No filesystem
-/// access and no normalisation — the binding check refuses `.`/`..`
-/// components itself. One helper for every path tool so they cannot drift.
-pub(crate) fn secret_path_target(
-    arguments: &serde_json::Value,
-    field: &str,
-    cwd: &Path,
-) -> Option<aivyx_secrets::SecretTarget> {
-    let raw = arguments.get(field)?.as_str()?;
-    Some(aivyx_secrets::SecretTarget::Path(cwd.join(raw)))
 }

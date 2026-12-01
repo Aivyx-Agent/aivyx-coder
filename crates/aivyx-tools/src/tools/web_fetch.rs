@@ -319,6 +319,7 @@ fn head_truncate(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::web::test_support::spawn_mock_http_server;
 
     #[test]
     fn secret_target_is_the_url() {
@@ -326,7 +327,6 @@ mod tests {
         let t = WebFetchTool::new(5, false).secret_target(&args, std::path::Path::new("/w"));
         assert_eq!(t, Some(aivyx_secrets::SecretTarget::Url("https://api.x.com/a".into())));
     }
-    use crate::web::test_support::spawn_mock_http_server;
 
     fn ctx(cancellation: tokio_util::sync::CancellationToken) -> ToolExecutionContext {
         ToolExecutionContext {

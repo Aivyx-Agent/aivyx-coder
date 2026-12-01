@@ -133,6 +133,7 @@ impl Tool for RunCommandTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn secret_target_is_the_command_name() {
@@ -141,7 +142,6 @@ mod tests {
         let t = tool.secret_target(&args, std::path::Path::new("/w"));
         assert_eq!(t, Some(aivyx_secrets::SecretTarget::Command("deploy".into())));
     }
-    use std::time::Duration;
 
     fn spec(name: &str, program: &str, args: &[&str], timeout: Duration) -> CommandSpec {
         CommandSpec {
