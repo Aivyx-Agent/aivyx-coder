@@ -1047,7 +1047,7 @@ fn notes_on_build_error<T, E>(built: Result<T, E>, settings: &Settings) -> Resul
 
 /// `aivyx-coder pack …`. Reads `config.toml` only for trusted keys and
 /// never creates it.
-fn run_pack(action: PackAction) -> anyhow::Result<()> {
+async fn run_pack(action: PackAction) -> anyhow::Result<()> {
     let packs = packs::PacksDir::user()?;
     let trusted = || -> anyhow::Result<Vec<String>> {
         let settings = Settings::load_existing()?.unwrap_or_default();
@@ -1119,13 +1119,7 @@ fn run_pack(action: PackAction) -> anyhow::Result<()> {
             println!("Using pack {name}{mcp} in {place}. It applies next time aivyx-coder starts.");
             if let Some((config_dir, state_dir)) = secret_store::store_dirs() {
                 let store = secret_store::CoderSecretStore::open(&config_dir, &state_dir);
-                // This handler is sync, so the store's async `list` gets a
-                // throwaway runtime; failing to build one just skips the note.
-                let note = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .ok()
-                    .and_then(|rt| rt.block_on(packs::secrets_note_for(&packs, &name, &store)));
+                let note = packs::secrets_note_for(&packs, &name, &store).await;
                 if let Some(note) = note {
                     println!("{note}");
                 }
@@ -1304,7 +1298,7 @@ async fn run_main(cli: Cli, headless: bool) -> anyhow::Result<()> {
     // `pack …` works on files only: no agent, no setup wizard, and it
     // never writes config.toml.
     if let Some(Command::Pack { action }) = cli.command {
-        return run_pack(action);
+        return run_pack(action).await;
     }
     // `secret …` talks to the secret store only: no model, no session.
     if let Some(Command::Secret { action }) = cli.command {

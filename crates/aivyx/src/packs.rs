@@ -715,7 +715,7 @@ pub async fn secrets_note_for(
             let existing: Vec<String> = listed.into_iter().map(|i| i.name).collect();
             missing_secrets_note(required, &existing)
         }
-        Err(_) => Some("could not check the pack's secrets (secrets.toml unreadable)".to_string()),
+        Err(_) => Some("could not read the secret list".to_string()),
     }
 }
 
@@ -1403,6 +1403,7 @@ Then `read_fil` it, and `read_fil` again.
     /// the lookup path for a pack that names none.
     #[tokio::test]
     async fn a_pack_without_required_secrets_prints_no_note() {
+        // Called from inside a running runtime, as `pack use` does.
         let packs = installed_packs("secrets-none");
         let store = aivyx_secrets::MemoryStore::default();
         assert_eq!(secrets_note_for(&packs, "business-manager", &store).await, None);
