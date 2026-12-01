@@ -108,6 +108,12 @@ impl Tool for FieldNotesProposeTool {
         "field_notes_propose"
     }
 
+    /// A proposal only joins the operator's approval queue: nothing in the
+    /// project changes, so there is nothing to checkpoint.
+    fn mutates_outside_session(&self) -> bool {
+        false
+    }
+
     /// The handle in a proposed value is the point: it is stored as the
     /// handle, never resolved, and a value the scrubber would change is
     /// refused.
@@ -131,11 +137,13 @@ impl Tool for FieldNotesProposeTool {
         let (target, key) = (arg(arguments, "target"), arg(arguments, "key"));
         Ok(PermissionRequest {
             tool_name: self.name().to_string(),
-            // The same tier as `memory_write`: it persists a fact outside the
-            // working tree (here only into the operator's approval queue).
-            action: ActionKind::PersistentMemory,
-            // Tool-qualified, like `memory_write`, so an Always-Allow here
-            // can never satisfy another persistent-memory tool.
+            // `Internal`, not `memory_write`'s `PersistentMemory`: a proposal
+            // only joins the operator's approval queue and is not a fact (nor
+            // shown to the model) until the operator approves it there. That
+            // approval is the gate, so the call itself asks nothing and works
+            // under `--auto`, where proposals wait for the end-of-run report.
+            // The queue cap and the crate's checks bound what it can add.
+            action: ActionKind::Internal,
             target: PermissionTarget::Other(format!("field_notes_propose {target}.{key}")),
             arguments_preview: json!({ "target": target, "key": key }),
             preview: Some(arg(arguments, "value").to_string()),
@@ -259,15 +267,16 @@ mod tests {
     }
 
     #[test]
-    fn tiers_read_is_read_only_and_propose_matches_memory_write() {
+    fn tiers_read_is_read_only_and_propose_is_internal() {
         let (propose, store, _) = propose_tool(Visibility::All);
         let read = FieldNotesReadTool::new(store, Visibility::All);
         let a = json!({ "target": "web", "key": "address", "value": "x" });
         assert!(!read.mutates_outside_session());
+        assert!(!propose.mutates_outside_session());
         assert_eq!(read.permission_request(&a, Path::new("/")).unwrap().action, ActionKind::Read);
         assert_eq!(
             propose.permission_request(&a, Path::new("/")).unwrap().action,
-            ActionKind::PersistentMemory
+            ActionKind::Internal
         );
     }
 }

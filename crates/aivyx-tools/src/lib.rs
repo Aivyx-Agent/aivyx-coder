@@ -2852,6 +2852,39 @@ mod secret_tests {
     }
 
     #[tokio::test]
+    async fn a_proposed_value_keeps_its_handle_even_for_a_secret_not_bound_to_propose() {
+        // `tok` is bound to `echo` only. A handle in a proposed value is
+        // stored as written: the executor neither resolves nor refuses it.
+        let f = fixture(&["echo"], false, true).await;
+        let notes = Arc::new(aivyx_fieldnotes::MemoryStore::default());
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(crate::FieldNotesProposeTool::new(
+            notes.clone(),
+            Arc::new(aivyx_fieldnotes::CitationLog::default()),
+            aivyx_fieldnotes::Visibility::Only(vec!["web".into()]),
+            Some(f.store.clone() as Arc<dyn aivyx_secrets::SecretStore>),
+            "sess".to_string(),
+        )));
+        let exec = ToolExecutor::new(
+            registry,
+            Arc::new(Recording(Arc::clone(&f.prompts), false)),
+            Arc::new(aivyx_sandbox::NoopConfiner),
+        )
+        .with_secrets(f.store.clone());
+        let call = ToolCall {
+            id: aivyx_types::ToolCallId("c1".to_string()),
+            name: "field_notes_propose".to_string(),
+            arguments: json!({"target": "web", "key": "login", "value": "admin {{secret:tok}}"}),
+            source: aivyx_types::ToolCallSource::Native,
+        };
+        let out = exec.dispatch(call, Path::new("/w"), CancellationToken::new()).await.output;
+        assert!(matches!(&out, ToolOutput::Ok(s) if s.starts_with("queued")), "{out:?}");
+        let nb = aivyx_fieldnotes::NotesStore::load(notes.as_ref()).await.unwrap();
+        assert_eq!(nb.queue[0].value, "admin {{secret:tok}}");
+        assert!(!format!("{nb:?}").contains(VALUE), "the value was stored");
+    }
+
+    #[tokio::test]
     async fn a_scrubbed_secret_is_not_recorded_in_clear() {
         let (f, log) = citing(fixture(&["echo"], false, true).await);
         run(&f, json!({"text": "pw {{secret:tok}} end"})).await;

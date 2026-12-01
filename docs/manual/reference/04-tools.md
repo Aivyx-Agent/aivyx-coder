@@ -112,7 +112,7 @@ Only when `[[field_notes.projects]]` grants this directory targets. The model re
 | Tool | Asks first? | What it does |
 |---|---|---|
 | `field_notes_read` | no | Read the operator-approved field notes (facts such as addresses, users and paths) for one target listed under Field notes in your instructions. |
-| `field_notes_propose` | yes | Propose a fact about a target for the operator to approve. Give the value exactly as a tool output in this session showed it. |
+| `field_notes_propose` | no | Propose a fact about a target for the operator to approve. Give the value exactly as a tool output in this session showed it. |
 
 ## Delegation and teams
 
