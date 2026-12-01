@@ -72,6 +72,20 @@ impl RunCommandTool {
         self
     }
 
+    /// A copy with no secret store (and no note hook): a handle in its `env`
+    /// is refused. For sessions that must never resolve secrets (delegates,
+    /// specialists, team members, an MCP-server session).
+    #[must_use]
+    pub fn without_secrets(&self) -> Self {
+        Self {
+            commands: self.commands.clone(),
+            env: self.env.clone(),
+            secrets: None,
+            secret_notes: None,
+            secret_notice: SecretNoticeSlot::default(),
+        }
+    }
+
     /// The first command named `name`, with its position (its `env` entry).
     fn find(&self, name: &str) -> Result<(usize, &CommandSpec), ToolError> {
         self.commands

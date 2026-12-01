@@ -37,7 +37,7 @@ aivyx-confine = { git = "https://github.com/Aivyx-Agent/aivyx-confine", rev = "c
 aivyx-checkpoint = { git = "https://github.com/Aivyx-Agent/aivyx-checkpoint", rev = "55f4c93ee87c593f58b5e0ca206263cead98f20d" }
 # Secret handles ({{secret:NAME}}): the shared substitution/scrubbing logic.
 # Not on crates.io -- pinned by commit SHA, same as aivyx-checkpoint above.
-aivyx-secrets = { git = "https://github.com/Aivyx-Agent/aivyx-secrets", rev = "32a8852e33e0d55715f4d353a7f39dcd52112219" }
+aivyx-secrets = { git = "https://github.com/Aivyx-Agent/aivyx-secrets", rev = "5b871c32999c6d281f0bda5fae4faa684449b9df" }
 aivyx-kvcache = { git = "https://github.com/Aivyx-Agent/aivyx-kvcache", rev = "4fc8655f09df1552071f235b459a9621e4b187a0" }
 aivyx-recall = { git = "https://github.com/Aivyx-Agent/aivyx-recall", rev = "c16530ecc58201e81c0e907fc1ffce150f63960d" }
 aivyx-injection-guard = { git = "https://github.com/Aivyx-Agent/aivyx-injection-guard", rev = "a3eb989ea86b4784a3bd118d21530c5731ae21f6" }

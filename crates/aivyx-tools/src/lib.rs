@@ -226,6 +226,12 @@ impl ToolRegistry {
         self.tools.push(tool);
     }
 
+    /// Registers `tool`, first dropping any tool of the same name.
+    pub fn replace(&mut self, tool: Arc<dyn Tool>) {
+        self.tools.retain(|t| t.name() != tool.name());
+        self.tools.push(tool);
+    }
+
     pub fn get(&self, name: &str) -> Option<&Arc<dyn Tool>> {
         self.tools.iter().find(|tool| tool.name() == name)
     }

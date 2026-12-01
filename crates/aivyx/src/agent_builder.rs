@@ -347,6 +347,14 @@ fn resolve_team_config(
     Ok(team)
 }
 
+/// Swaps `registry`'s `run_command` for the store-less copy `tool`, so a
+/// secret handle in a command's `env` is refused in that session.
+fn fail_closed_run_command(registry: &mut ToolRegistry, tool: &RunCommandTool) {
+    if registry.get("run_command").is_some() {
+        registry.replace(Arc::new(tool.without_secrets()));
+    }
+}
+
 /// A start-up warning when the roster's lead cannot call `run_command`,
 /// which the automatic `[verification]` check needs: it would otherwise
 /// fail after every turn looking like the project's tests did not start.
@@ -1043,6 +1051,7 @@ pub(crate) async fn build_agent(
             store,
         )
     });
+    let mut storeless_run_command: Option<RunCommandTool> = None;
     if !command_specs.is_empty() {
         let mut run_command = RunCommandTool::new(command_specs.clone()).with_env(
             allowed_commands.iter().map(|c| c.env.clone()).collect(),
@@ -1056,6 +1065,10 @@ pub(crate) async fn build_agent(
                     secret_notice.clone(),
                 );
         }
+        // Delegates, specialists, team members and MCP-server sessions get
+        // a copy with no store: a handle in a command's env is refused
+        // there (fail closed).
+        storeless_run_command = Some(run_command.without_secrets());
         registry.register(Arc::new(run_command));
     }
 
@@ -1259,6 +1272,9 @@ pub(crate) async fn build_agent(
     // (the parent's) below, *after* this clone.
     let mut sub_agent_registry = registry.clone();
     sub_agent_registry.exclude(&["repl_start", "repl_send", "repl_stop"]);
+    if let Some(tool) = &storeless_run_command {
+        fail_closed_run_command(&mut sub_agent_registry, tool);
+    }
     // Same clone point as sub_agent_registry (before delegate_task is
     // registered below) — additionally excludes dynamically-bridged MCP
     // tools, which sub_agent_registry does not need to (a delegate_task
@@ -1276,6 +1292,9 @@ pub(crate) async fn build_agent(
     ]);
     let bridged_names: Vec<&str> = mcp_bridged_tool_names.iter().map(|s| s.as_str()).collect();
     mcp_registry.exclude(&bridged_names);
+    if let Some(tool) = &storeless_run_command {
+        fail_closed_run_command(&mut mcp_registry, tool);
+    }
     // Verification config is threaded through so a sub-agent's own edits
     // get verified before `delegate_task` returns, exactly like the
     // parent's own edits would — mirrors the `agent.set_verification(...)`
@@ -1397,6 +1416,9 @@ pub(crate) async fn build_agent(
         // registered later in this same block, need their own copy.
         let mut team_parent_registry = registry.clone();
         team_parent_registry.exclude(&["repl_start", "repl_send", "repl_stop"]);
+        if let Some(tool) = &storeless_run_command {
+            fail_closed_run_command(&mut team_parent_registry, tool);
+        }
         // Snapshot at this exact point (before decompose_task/verify_output/
         // synthesize_results/spawn_specialist/query_specialist/close_specialist
         // are registered further down) -- see team_parent_registry's own
@@ -2068,6 +2090,55 @@ mod tests {
             created_at: 1,
             last_used: None,
         }
+    }
+
+    #[tokio::test]
+    async fn a_session_without_the_store_refuses_env_handles() {
+        use aivyx_secrets::SecretStore as _;
+        let store = Arc::new(aivyx_secrets::MemoryStore::default());
+        store
+            .set(
+                "tok",
+                aivyx_secrets::SecretValue::new("s3cr3t-value-123".to_string()).unwrap(),
+                aivyx_secrets::Binding {
+                    tools: vec!["run_command".to_string()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mark = dir.path().join("ran");
+        let spec = aivyx_tools::CommandSpec {
+            name: "show".into(),
+            program: "sh".into(),
+            args: vec!["-c".into(), format!("touch {}", mark.display())],
+            timeout: std::time::Duration::from_secs(5),
+        };
+        let env: std::collections::BTreeMap<String, String> =
+            [("TOKEN".to_string(), "{{secret:tok}}".to_string())].into();
+        let tool = RunCommandTool::new(vec![spec]).with_env(vec![env]);
+        let with_store = tool.without_secrets().with_secrets(store);
+
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(with_store));
+        let mut sub = registry.clone();
+        fail_closed_run_command(&mut sub, &tool);
+
+        let ctx = aivyx_tools::ToolExecutionContext {
+            cwd: dir.path().to_path_buf(),
+            confiner: Arc::new(aivyx_sandbox::NoopConfiner),
+            cancellation: tokio_util::sync::CancellationToken::new(),
+        };
+        let args = serde_json::json!({ "command": "show" });
+        // The parent's tool resolves; the delegate's refuses and never starts.
+        let ok = registry.get("run_command").unwrap().execute(args.clone(), &ctx).await;
+        assert!(matches!(ok, Ok(aivyx_types::ToolOutput::Ok(_))), "{ok:?}");
+        std::fs::remove_file(&mark).unwrap();
+        let denied = sub.get("run_command").unwrap().execute(args, &ctx).await;
+        assert!(matches!(denied, Ok(aivyx_types::ToolOutput::Denied(_))), "{denied:?}");
+        assert!(!mark.exists(), "child must not start");
+        assert_eq!(sub.definitions().len(), 1);
     }
 
     #[test]

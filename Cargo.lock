@@ -150,7 +150,7 @@ dependencies = [
  "aivyx-repomap",
  "aivyx-route",
  "aivyx-sandbox",
- "aivyx-secrets",
+ "aivyx-secrets 0.1.1",
  "aivyx-skills",
  "aivyx-team",
  "aivyx-tools",
@@ -220,7 +220,7 @@ dependencies = [
  "aivyx-repomap",
  "aivyx-route",
  "aivyx-sandbox",
- "aivyx-secrets",
+ "aivyx-secrets 0.1.1",
  "aivyx-team",
  "aivyx-tools",
  "aivyx-types",
@@ -313,7 +313,7 @@ name = "aivyx-pack"
 version = "0.1.0"
 source = "git+https://github.com/Aivyx-Agent/aivyx-pack?rev=5c1866c327ae7c673c8102e890fa5024e869bf2f#5c1866c327ae7c673c8102e890fa5024e869bf2f"
 dependencies = [
- "aivyx-secrets",
+ "aivyx-secrets 0.1.0",
  "base64 0.22.1",
  "ed25519-dalek",
  "flate2",
@@ -402,6 +402,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "aivyx-secrets"
+version = "0.1.1"
+source = "git+https://github.com/Aivyx-Agent/aivyx-secrets?rev=5b871c32999c6d281f0bda5fae4faa684449b9df#5b871c32999c6d281f0bda5fae4faa684449b9df"
+dependencies = [
+ "aho-corasick",
+ "async-trait",
+ "base64 0.22.1",
+ "globset",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "aivyx-skills"
 version = "0.1.0"
 source = "git+https://github.com/Aivyx-Agent/aivyx-skills?rev=ffaff98acf1bd32955e6abdb659444215218416e#ffaff98acf1bd32955e6abdb659444215218416e"
@@ -428,7 +445,7 @@ dependencies = [
  "aivyx-llm",
  "aivyx-recall",
  "aivyx-sandbox",
- "aivyx-secrets",
+ "aivyx-secrets 0.1.1",
  "aivyx-skills",
  "aivyx-types",
  "aivyx-vision-core",
