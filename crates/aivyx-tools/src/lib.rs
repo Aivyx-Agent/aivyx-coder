@@ -370,10 +370,18 @@ impl ToolExecutor {
         let mut fetched = std::collections::HashMap::new();
         let mut infos = Vec::new();
         if let Some(store) = &self.secrets {
-            infos = store.list().await.unwrap_or_else(|_| {
-                tracing::warn!("secret store: listing failed");
-                Vec::new()
-            });
+            infos = match store.list().await {
+                Ok(infos) => infos,
+                Err(_) => {
+                    // Fail closed with no error text (a backend could quote
+                    // a value); not "no secret named", which would mislead.
+                    tracing::warn!("secret store: listing failed");
+                    return Err(format!(
+                        "secret store: listing failed (needed for {})",
+                        names.join(", ")
+                    ));
+                }
+            };
             // Tool binding first, from the metadata alone: a call that will
             // be refused on it never reads a value.
             for name in &names {
@@ -2254,6 +2262,18 @@ mod secret_tests {
             let text = arguments["text"].as_str().unwrap_or("").to_string();
             let (target, diff) = match self.kind {
                 "path" => (PermissionTarget::Path(PathBuf::from(text)), None),
+                "path_pct" => (
+                    PermissionTarget::Path(PathBuf::from(text.replace("s3cr3t-value", "s3cr3t%2Dvalue"))),
+                    None,
+                ),
+                "path_b64" => (
+                    PermissionTarget::Path(PathBuf::from(text.replace("s3cr3t-value", "czNjcjN0LXZhbHVl"))),
+                    None,
+                ),
+                "move" => (
+                    PermissionTarget::Move { from: PathBuf::from("/w/a"), to: PathBuf::from(text) },
+                    None,
+                ),
                 "other" => (
                     PermissionTarget::Other(text.clone()),
                     Some(aivyx_sandbox::DiffContent {
@@ -2302,6 +2322,40 @@ mod secret_tests {
                 )));
             }
             aivyx_sandbox::PermissionDecision::Allow
+        }
+    }
+
+    /// A store whose `list` always fails.
+    struct FailingList(Arc<MemoryStore>);
+
+    #[async_trait]
+    impl SecretStore for FailingList {
+        async fn list(&self) -> Result<Vec<aivyx_secrets::SecretInfo>, aivyx_secrets::StoreError> {
+            Err(aivyx_secrets::StoreError::Backend(format!("boom {VALUE}")))
+        }
+        async fn get(
+            &self,
+            n: &str,
+        ) -> Result<Option<(aivyx_secrets::SecretInfo, SecretValue)>, aivyx_secrets::StoreError>
+        {
+            self.0.get(n).await
+        }
+        async fn set(
+            &self,
+            n: &str,
+            v: SecretValue,
+            b: Binding,
+        ) -> Result<(), aivyx_secrets::StoreError> {
+            self.0.set(n, v, b).await
+        }
+        async fn bind(&self, n: &str, b: Binding) -> Result<(), aivyx_secrets::StoreError> {
+            self.0.bind(n, b).await
+        }
+        async fn remove(&self, n: &str) -> Result<bool, aivyx_secrets::StoreError> {
+            self.0.remove(n).await
+        }
+        async fn touch(&self, n: &str) -> Result<(), aivyx_secrets::StoreError> {
+            self.0.touch(n).await
         }
     }
 
@@ -2358,6 +2412,18 @@ mod secret_tests {
         deny: bool,
         failing_get: bool,
     ) -> Fixture {
+        fixture_full(bound_to, fail, with_store, kind, deny, failing_get, false).await
+    }
+
+    async fn fixture_full(
+        bound_to: &[&str],
+        fail: bool,
+        with_store: bool,
+        kind: &'static str,
+        deny: bool,
+        failing_get: bool,
+        failing_list: bool,
+    ) -> Fixture {
         let tool = Arc::new(EchoTool { got: Mutex::new(Vec::new()), fail, kind });
         let mut registry = ToolRegistry::new();
         registry.register(Arc::new(Arc::clone(&tool)));
@@ -2379,7 +2445,9 @@ mod secret_tests {
             )
             .await
             .unwrap();
-        if with_store && failing_get {
+        if with_store && failing_list {
+            exec = exec.with_secrets(Arc::new(FailingList(store.clone())));
+        } else if with_store && failing_get {
             let inner = MemoryStore::default();
             for i in store.list().await.unwrap() {
                 let v = store.get(&i.name).await.unwrap().unwrap().1;
@@ -2558,5 +2626,35 @@ mod secret_tests {
         run(&f, json!({"text": "{{secret:tok}}"})).await;
         assert_eq!(f.exec.take_secret_notice().as_deref(), Some("note"));
         assert!(f.exec.take_secret_notice().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_list_failure_refuses_generically() {
+        let f = fixture_full(&["echo"], false, true, "cmd", false, false, true).await;
+        let out = run(&f, json!({"text": "{{secret:tok}}"})).await;
+        let ToolOutput::Denied(m) = out else { panic!("{out:?}") };
+        assert!(
+            m.contains("listing failed") && m.contains("tok") && !m.contains("boom") && !m.contains("no secret named"),
+            "{m}"
+        );
+        assert!(f.tool.got().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_move_whose_destination_carries_a_secret_is_refused() {
+        let f = fixture_with(&["echo"], false, true, "move", false, false).await;
+        let out = run(&f, json!({"text": "/w/{{secret:tok}}"})).await;
+        assert!(matches!(&out, ToolOutput::Denied(m) if m.contains("file path")), "{out:?}");
+        assert!(f.prompts.lock().unwrap().is_empty() && f.tool.got().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_encoded_value_in_a_path_is_refused() {
+        for kind in ["path_pct", "path_b64"] {
+            let f = fixture_with(&["echo"], false, true, kind, false, false).await;
+            let out = run(&f, json!({"text": "/w/{{secret:tok}}"})).await;
+            assert!(matches!(&out, ToolOutput::Denied(m) if m.contains("file path")), "{kind}: {out:?}");
+            assert!(f.prompts.lock().unwrap().is_empty() && f.tool.got().is_empty(), "{kind}");
+        }
     }
 }

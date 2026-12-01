@@ -323,6 +323,8 @@ impl Inner {
             let env = std::env::var("AIVYX_CODER_SECRETS").ok();
             let mode = match forced_mode(env.as_deref()) {
                 Some(m) => m,
+                // Runs under the store lock and the file lock: a keyring unlock
+                // prompt here holds other processes' store operations.
                 None if (self.probe)() => Mode::Keyring,
                 None => Mode::File,
             };

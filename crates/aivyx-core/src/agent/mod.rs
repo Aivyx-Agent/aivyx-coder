@@ -991,7 +991,7 @@ impl Agent {
             };
             self.emit(AgentEvent::ToolCallDetected(call.clone()));
             let result = self.executor.dispatch(call, cwd, cancellation.clone()).await;
-            self.report_checkpoint_failure();
+            self.report_executor_notices();
             let (passed, warnings, text) = match &result.output {
                 ToolOutput::Ok(text) => (
                     command_reported_success(text),
@@ -2347,10 +2347,12 @@ impl Agent {
         let _ = self.events_tx.send(event);
     }
 
-    /// Tells the user when the checkpoint before a tool call failed (once
-    /// per run of failures — see `ToolExecutor::take_checkpoint_failure`).
-    /// Called after every dispatch.
-    fn report_checkpoint_failure(&self) {
+    /// Tells the user what the executor has to report after a dispatch: a
+    /// failed checkpoint (once per run of failures — see
+    /// `ToolExecutor::take_checkpoint_failure`) and the secret store's
+    /// one-time note (`ToolExecutor::take_secret_notice`). Called after every
+    /// dispatch.
+    fn report_executor_notices(&self) {
         if let Some(err) = self.executor.take_checkpoint_failure() {
             self.emit(AgentEvent::Warning(checkpoint_failure_notice(&err)));
         }
@@ -2501,7 +2503,7 @@ impl Agent {
             .executor
             .dispatch(call, cwd, cancellation.clone())
             .await;
-        self.report_checkpoint_failure();
+        self.report_executor_notices();
         let vacuous = matches!(&result.output, ToolOutput::Ok(text)
             if command_reported_success(text) && ran_no_tests(text));
         let mut passed = !vacuous
@@ -3853,7 +3855,7 @@ impl Agent {
                     .executor
                     .dispatch(call, cwd, cancellation.clone())
                     .await;
-                self.report_checkpoint_failure();
+                self.report_executor_notices();
                 let images = self.executor.take_images(&result.call_id);
                 if !images.is_empty() {
                     if self.model_sees_images().await == Some(true) {
