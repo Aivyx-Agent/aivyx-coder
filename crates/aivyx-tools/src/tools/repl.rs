@@ -780,6 +780,16 @@ impl Tool for ReplStopTool {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn terminal_control_sequences_are_stripped_for_the_model() {
+        let raw = "\u{1b}[?25l\u{1b}[1;35m>>> \u{1b}[0mprint(6*7)\r\n\u{1b}]0;title\u{7}42\r\n";
+        assert_eq!(plain_text(raw), ">>> print(6*7)\n42\n");
+        assert_eq!(plain_text("no escapes\n"), "no escapes\n");
+    }
+    use std::time::Duration;
 
     #[test]
     fn a_drain_scrubs_before_the_buffers_cap_cut_the_value() {
@@ -799,16 +809,6 @@ mod tests {
             assert_eq!(drain_output(&plain, None), "a\nb");
         }
     }
-    use super::*;
-    use std::path::PathBuf;
-
-    #[test]
-    fn terminal_control_sequences_are_stripped_for_the_model() {
-        let raw = "\u{1b}[?25l\u{1b}[1;35m>>> \u{1b}[0mprint(6*7)\r\n\u{1b}]0;title\u{7}42\r\n";
-        assert_eq!(plain_text(raw), ">>> print(6*7)\n42\n");
-        assert_eq!(plain_text("no escapes\n"), "no escapes\n");
-    }
-    use std::time::Duration;
 
     fn ctx() -> ToolExecutionContext {
         ToolExecutionContext {

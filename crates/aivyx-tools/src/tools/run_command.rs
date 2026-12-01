@@ -112,6 +112,10 @@ impl Tool for RunCommandTool {
         "run_command"
     }
 
+    fn holds_secret_store(&self) -> bool {
+        self.secrets.is_some()
+    }
+
     fn secret_target(
         &self,
         arguments: &serde_json::Value,

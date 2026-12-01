@@ -100,6 +100,13 @@ impl ToolExecutionContext {
 #[async_trait]
 pub trait Tool: Send + Sync {
     fn name(&self) -> &str;
+
+    /// Whether this tool holds a secret store (resolves handles in its own
+    /// input). Only `run_command` can; tests use it to check that sessions
+    /// that must not resolve secrets got a store-less copy.
+    fn holds_secret_store(&self) -> bool {
+        false
+    }
     fn definition(&self) -> ToolDefinition;
 
     /// Where this call is aimed, for secret bindings. Return the target as

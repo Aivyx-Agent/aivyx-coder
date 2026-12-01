@@ -347,6 +347,22 @@ fn resolve_team_config(
     Ok(team)
 }
 
+/// A copy of the main `registry` for a delegate, specialist, team member or
+/// MCP-server session: `exclude`d tools dropped, and `run_command` swapped
+/// for the store-less copy so a handle in a command's env is refused there.
+fn non_main_registry(
+    registry: &ToolRegistry,
+    exclude: &[&str],
+    storeless: Option<&RunCommandTool>,
+) -> ToolRegistry {
+    let mut copy = registry.clone();
+    copy.exclude(exclude);
+    if let Some(tool) = storeless {
+        fail_closed_run_command(&mut copy, tool);
+    }
+    copy
+}
+
 /// Swaps `registry`'s `run_command` for the store-less copy `tool`, so a
 /// secret handle in a command's `env` is refused in that session.
 fn fail_closed_run_command(registry: &mut ToolRegistry, tool: &RunCommandTool) {
@@ -1270,18 +1286,18 @@ pub(crate) async fn build_agent(
     // (recursion is structurally impossible this way, not merely
     // policy-excluded). `delegate_task` is registered onto `registry`
     // (the parent's) below, *after* this clone.
-    let mut sub_agent_registry = registry.clone();
-    sub_agent_registry.exclude(&["repl_start", "repl_send", "repl_stop"]);
-    if let Some(tool) = &storeless_run_command {
-        fail_closed_run_command(&mut sub_agent_registry, tool);
-    }
+    let sub_agent_registry = non_main_registry(
+        &registry,
+        &["repl_start", "repl_send", "repl_stop"],
+        storeless_run_command.as_ref(),
+    );
     // Same clone point as sub_agent_registry (before delegate_task is
     // registered below) — additionally excludes dynamically-bridged MCP
     // tools, which sub_agent_registry does not need to (a delegate_task
     // sub-agent runs in the same trust boundary as its parent; an MCP-
     // server session's caller is a different process/product entirely).
-    let mut mcp_registry = registry.clone();
-    mcp_registry.exclude(&[
+    let bridged_names: Vec<&str> = mcp_bridged_tool_names.iter().map(|s| s.as_str()).collect();
+    let mut mcp_excluded = vec![
         "repl_start",
         "repl_send",
         "repl_stop",
@@ -1289,12 +1305,10 @@ pub(crate) async fn build_agent(
         "read_mcp_resource",
         "list_mcp_prompts",
         "get_mcp_prompt",
-    ]);
-    let bridged_names: Vec<&str> = mcp_bridged_tool_names.iter().map(|s| s.as_str()).collect();
-    mcp_registry.exclude(&bridged_names);
-    if let Some(tool) = &storeless_run_command {
-        fail_closed_run_command(&mut mcp_registry, tool);
-    }
+    ];
+    mcp_excluded.extend(&bridged_names);
+    let mcp_registry =
+        non_main_registry(&registry, &mcp_excluded, storeless_run_command.as_ref());
     // Verification config is threaded through so a sub-agent's own edits
     // get verified before `delegate_task` returns, exactly like the
     // parent's own edits would — mirrors the `agent.set_verification(...)`
@@ -1414,11 +1428,11 @@ pub(crate) async fn build_agent(
         // independent mechanism layered on top. Cloned (not moved) at each use below
         // since both delegate_to_specialist and spawn_specialist,
         // registered later in this same block, need their own copy.
-        let mut team_parent_registry = registry.clone();
-        team_parent_registry.exclude(&["repl_start", "repl_send", "repl_stop"]);
-        if let Some(tool) = &storeless_run_command {
-            fail_closed_run_command(&mut team_parent_registry, tool);
-        }
+        let team_parent_registry = non_main_registry(
+            &registry,
+            &["repl_start", "repl_send", "repl_stop"],
+            storeless_run_command.as_ref(),
+        );
         // Snapshot at this exact point (before decompose_task/verify_output/
         // synthesize_results/spawn_specialist/query_specialist/close_specialist
         // are registered further down) -- see team_parent_registry's own
@@ -2122,8 +2136,7 @@ mod tests {
 
         let mut registry = ToolRegistry::new();
         registry.register(Arc::new(with_store));
-        let mut sub = registry.clone();
-        fail_closed_run_command(&mut sub, &tool);
+        let sub = non_main_registry(&registry, &[], Some(&tool));
 
         let ctx = aivyx_tools::ToolExecutionContext {
             scrubber: None,
@@ -2140,6 +2153,45 @@ mod tests {
         assert!(matches!(denied, Ok(aivyx_types::ToolOutput::Denied(_))), "{denied:?}");
         assert!(!mark.exists(), "child must not start");
         assert_eq!(sub.definitions().len(), 1);
+    }
+
+    /// The three non-main registries are built by `non_main_registry` in
+    /// `build_agent` (which needs a live backend, so it can't run here); this
+    /// pins that each of them goes through it, and that it drops the store.
+    #[test]
+    fn every_non_main_registry_is_built_store_less() {
+        let src = include_str!("agent_builder.rs");
+        // Needles are assembled so this test's own text can't match them.
+        for (name, gap) in [
+            ("sub_agent_registry", " "),
+            ("mcp_registry", "\n        "),
+            ("team_parent_registry", " "),
+        ] {
+            let site = format!("let {name} ={gap}non_main_registry(");
+            assert!(src.contains(&site), "build_agent no longer builds {name} store-less");
+        }
+        let spec = aivyx_tools::CommandSpec {
+            name: "x".into(),
+            program: "true".into(),
+            args: vec![],
+            timeout: std::time::Duration::from_secs(1),
+        };
+        use aivyx_tools::Tool as _;
+        let main = RunCommandTool::new(vec![spec])
+            .with_secrets(Arc::new(aivyx_secrets::MemoryStore::default()));
+        assert!(main.holds_secret_store());
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(
+            main.without_secrets()
+                .with_secrets(Arc::new(aivyx_secrets::MemoryStore::default())),
+        ));
+        let derived = non_main_registry(&registry, &[], Some(&main));
+        assert!(!has_store(&derived));
+        assert!(has_store(&registry));
+    }
+
+    fn has_store(registry: &ToolRegistry) -> bool {
+        registry.get("run_command").is_some_and(|t| t.holds_secret_store())
     }
 
     #[test]
