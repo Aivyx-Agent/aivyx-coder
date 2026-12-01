@@ -7,6 +7,7 @@ the environment. It reads only these:
 |---|---|
 | `AIVYX_DEBUG_LOG` | A file to append the raw traffic to and from the model to — plain text, append-only, no rotation. For debugging a model or server; treat the file as sensitive and delete it afterwards. |
 | `XDG_CONFIG_HOME` | Where the config directory lives on Linux (default `~/.config`). Also used to recognise your global git config (`$XDG_CONFIG_HOME/git`) so the model can't write to it. |
+| `AIVYX_CODER_SECRETS` | `file` keeps secret values in an owner-only file (`secrets.vault` in the state directory) instead of the OS keyring. Without it the keyring is used, and the file only if no keyring is reachable. See [Secrets](../guide/17-secrets.md). |
 | `HOME` | The base of the default paths. |
 | `AIVYX_CODER_ACP_TERMINAL_AUTH` | Set by aivyx-coder itself when an editor runs `--setup` as its sign-in step; it only changes the final message. You never set it. |
 

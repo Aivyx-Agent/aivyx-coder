@@ -94,6 +94,15 @@ explains the last choice. See [Models and routing](../guide/08-models-and-routin
 `/model <id>` pins this conversation to one model; `/model auto` lets
 routing choose again.
 
+## Secrets
+
+### `/secrets`
+
+List the secrets you can use as `{{secret:NAME}}` and where each may go:
+names and bindings only, never a value. With none stored it says how to add
+one (`aivyx-coder secret set NAME --tools run_command`). See
+[Secrets](../guide/17-secrets.md).
+
 ## Bigger moves
 
 ### `/architect`

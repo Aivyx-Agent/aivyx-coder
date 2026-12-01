@@ -12,6 +12,7 @@ mod agent_builder;
 mod headless;
 mod packs;
 mod routing;
+mod secret_cli;
 mod secret_store;
 mod setup_wizard;
 
@@ -913,6 +914,12 @@ enum Command {
         #[command(subcommand)]
         action: PackAction,
     },
+    /// Secret handles: store, list, rebind or remove a secret the agent can
+    /// use as `{{secret:NAME}}` without seeing its value.
+    Secret {
+        #[command(subcommand)]
+        action: secret_cli::SecretAction,
+    },
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -1221,7 +1228,20 @@ pub(crate) fn remove_headless_temp_dir() {
 }
 
 fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            // `secret …` mistakes must not echo a raw argument (it may be a
+            // value typed where a prompt belongs).
+            if std::env::args().nth(1).as_deref() == Some("secret")
+                && let Some(message) = secret_cli::sanitized_parse_error(&err)
+            {
+                eprintln!("error: {message}\n\nFor more information, try '--help'.");
+                std::process::exit(2);
+            }
+            err.exit()
+        }
+    };
     // Headless: --auto without a terminal on stdout, or asked for.
     let headless = cli.auto.is_some()
         && (cli.headless || !std::io::IsTerminal::is_terminal(&std::io::stdout()));
@@ -1254,6 +1274,10 @@ async fn run_main(cli: Cli, headless: bool) -> anyhow::Result<()> {
     // never writes config.toml.
     if let Some(Command::Pack { action }) = cli.command {
         return run_pack(action);
+    }
+    // `secret …` talks to the secret store only: no model, no session.
+    if let Some(Command::Secret { action }) = cli.command {
+        return secret_cli::run(action).await;
     }
 
     let run_stop = headless.then(CancellationToken::new);

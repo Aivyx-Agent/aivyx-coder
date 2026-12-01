@@ -122,6 +122,12 @@ pub const COMMANDS: &[CommandInfo] = &[
         args_hint: None,
     },
     CommandInfo {
+        name: "/secrets",
+        description: "List secrets you can use as {{secret:NAME}} and where they may go",
+        tier: CommandTier::AgentState,
+        args_hint: None,
+    },
+    CommandInfo {
         name: "/help",
         description: "List available commands",
         tier: CommandTier::FrontendOnly,

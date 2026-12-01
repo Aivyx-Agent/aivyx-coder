@@ -46,6 +46,7 @@ anyhow = "1.0.103"
 async-trait = "0.1.89"
 clap = { version = "4.6.1", features = ["derive"] }
 dialoguer = "0.11"
+rpassword = "7"
 # OS keyring for secret values (sync calls, run inside spawn_blocking). Same
 # backends as aivyx-pa; secret-service via the sync (blocking dbus) flavour.
 keyring = { version = "3", default-features = false, features = ["sync-secret-service", "crypto-rust", "apple-native", "windows-native"] }

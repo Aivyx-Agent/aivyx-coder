@@ -601,6 +601,18 @@ fn unreadable_session_notice(
     ))
 }
 
+/// `prompt` with the secret list appended, once. Only the main agent's
+/// prompts go through this: delegates, specialists and MCP-server sessions
+/// have no store, so their handles fail closed and they are told nothing.
+/// Unchanged when there are no secrets.
+pub(crate) fn with_secrets_block(mut prompt: String, infos: &[aivyx_secrets::SecretInfo]) -> String {
+    if let Some(block) = aivyx_secrets::prompt_block(infos) {
+        prompt.push_str("\n\n");
+        prompt.push_str(&block);
+    }
+    prompt
+}
+
 /// Builds `Agent` + every collaborator it needs, identically regardless
 /// of which frontend is asking — only `prompter` differs between the TUI
 /// (`TuiPrompter`) and ACP (`AcpPrompter`) call sites.
@@ -1520,6 +1532,15 @@ pub(crate) async fn build_agent(
     }
 
     let mut executor = ToolExecutor::new(registry, Arc::clone(&gate), Arc::clone(&confiner));
+    // The secret list for the main agent's system prompt, and its store for
+    // `/secrets`. `list` reads names and bindings only: no value, so no
+    // keyring probe. Built once, so the prompt is identical on every turn
+    // and in the kvcache prefix hash until the operator changes a secret.
+    let secret_infos = match &secret_store {
+        Some((store, _)) => store.list().await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let secrets_for_commands = secret_store.as_ref().map(|(store, _)| Arc::clone(store));
     if let Some((store, notes)) = secret_store {
         executor = executor
             .with_secret_notice_slot(secret_notice)
@@ -1531,7 +1552,10 @@ pub(crate) async fn build_agent(
     }
     // The tool list itself is rendered per request by the agent
     // (`set_advertise_tools` below), so it always matches the tools sent.
-    let system_prompt = build_system_prompt(edit_format, cli.auto.is_some());
+    let system_prompt = with_secrets_block(
+        build_system_prompt(edit_format, cli.auto.is_some()),
+        &secret_infos,
+    );
 
     // A `[backend]` routing counts as shared leaves routed calls (the main
     // loop's included) with nothing to pick unless another local model is
@@ -1718,7 +1742,13 @@ pub(crate) async fn build_agent(
     );
     // Only the main agent lists its tools in the system prompt.
     agent.set_advertise_tools(true);
-    agent.set_plan_mode_system_prompt(build_plan_system_prompt());
+    agent.set_plan_mode_system_prompt(with_secrets_block(
+        build_plan_system_prompt(),
+        &secret_infos,
+    ));
+    if let Some(store) = secrets_for_commands {
+        agent.set_secret_store(store);
+    }
     if let Some(router) = &router {
         agent.set_router(Arc::clone(router));
     }
@@ -2017,6 +2047,35 @@ fn refused_checkpoints_notice(reason: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn info(name: &str, tools: &[&str]) -> aivyx_secrets::SecretInfo {
+        aivyx_secrets::SecretInfo {
+            name: name.into(),
+            binding: aivyx_secrets::Binding {
+                tools: tools.iter().map(|t| t.to_string()).collect(),
+                ..Default::default()
+            },
+            created_at: 1,
+            last_used: None,
+        }
+    }
+
+    #[test]
+    fn secrets_block_is_appended_once_and_only_when_there_are_secrets() {
+        let base = "You are a coding agent.".to_string();
+        assert_eq!(with_secrets_block(base.clone(), &[]), base);
+        let with = with_secrets_block(base.clone(), &[info("kvm", &["run_command"])]);
+        assert!(with.starts_with(&base));
+        assert_eq!(with.matches("{{secret:kvm}}").count(), 1, "{with}");
+        // Deterministic: the same list gives the same prompt (kvcache prefix).
+        assert_eq!(with, with_secrets_block(base, &[info("kvm", &["run_command"])]));
+    }
+
+    #[test]
+    fn secrets_block_never_carries_a_value() {
+        let with = with_secrets_block("p".into(), &[info("kvm", &["ssh.exec"])]);
+        assert!(!with.contains("hunter2"));
+    }
 
     #[test]
     fn config_notes_reach_the_transcript_as_one_info_each() {

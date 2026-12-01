@@ -3,6 +3,7 @@
 ```
 aivyx-coder [FLAGS]
 aivyx-coder pack <install|use|off|list|remove|check|inspect> …
+aivyx-coder secret <set|list|bind|remove> …
 ```
 
 Run it from the project you want to work on: the current directory is the
@@ -177,8 +178,9 @@ Print the version and exit.
 ## Subcommands
 
 `aivyx-coder pack …` manages config packs — see [Packs](../guide/16-packs.md).
-These work on files only: no model, no session, and they never create
-`config.toml`.
+`aivyx-coder secret …` manages secret handles — see
+[Secrets](../guide/17-secrets.md). Neither starts a model or a session, and
+neither creates `config.toml`.
 
 ### `pack install`
 
@@ -226,3 +228,32 @@ install` prints it as a `warning:` and installs anyway), and checks that
 shows what it contains, including the exact commands its MCP servers would
 run, and whether it passes its checks. `--allow-untrusted` shows a pack
 signed by a key you haven't trusted yet.
+
+### `secret set`
+
+`aivyx-coder secret set <name> --tools <t>[,<t>…] [--host <h>]…
+[--url-prefix <u>]… [--path <p>]… [--command <c>]…` — stores a secret and
+says where it may be used. The value is asked for with a hidden prompt on a
+terminal, or read from standard input to the end (one trailing newline is
+dropped); it is never an argument or an environment variable, and is never
+shown. `--tools` is required; `--host`, `--url-prefix`, `--path` and
+`--command` narrow it and may be repeated. A value must be at least 6
+characters. Setting an existing name replaces its value and binding. See
+[Secrets](../guide/17-secrets.md).
+
+### `secret list`
+
+`aivyx-coder secret list` — one line per secret: its name, tools, any
+narrowing lists, and when it was last used (`never` or a date). Never shows
+a value, and doesn't open the keyring.
+
+### `secret bind`
+
+`aivyx-coder secret bind <name> --tools <t>[,<t>…] [--host <h>]…
+[--url-prefix <u>]… [--path <p>]… [--command <c>]…` — replaces where a
+secret may be used, keeping its value. An unknown name is an error.
+
+### `secret remove`
+
+`aivyx-coder secret remove <name>` — deletes a secret and its value. An
+unknown name is an error (exit status non-zero).

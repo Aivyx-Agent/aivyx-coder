@@ -27,6 +27,7 @@ looking things up, and a developer part for contributors.
 14. [Docker](guide/14-docker.md)
 15. [Troubleshooting](guide/15-troubleshooting.md)
 16. [Packs](guide/16-packs.md)
+17. [Secrets](guide/17-secrets.md)
 
 ## Part 2 — Reference
 

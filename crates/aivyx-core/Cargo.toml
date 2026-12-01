@@ -15,6 +15,7 @@ aivyx-team = { version = "2.0.0", path = "../aivyx-team" }
 aivyx-tools = { version = "2.0.0", path = "../aivyx-tools", default-features = false }
 aivyx-types = { version = "2.0.0", path = "../aivyx-types" }
 async-trait = "0.1.89"
+aivyx-secrets = { workspace = true }
 directories = "6.0.0"
 futures = "0.3.32"
 schemars = "1.2.1"

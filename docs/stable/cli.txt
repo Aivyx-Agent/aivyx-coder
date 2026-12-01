@@ -19,3 +19,16 @@ aivyx-coder pack remove <name>
 aivyx-coder pack use --global
 aivyx-coder pack use --yes
 aivyx-coder pack use <name>
+aivyx-coder secret bind --command <COMMAND>
+aivyx-coder secret bind --host <HOST>
+aivyx-coder secret bind --path <PATH>
+aivyx-coder secret bind --tools <TOOLS>
+aivyx-coder secret bind --url-prefix <URL>
+aivyx-coder secret bind <name>
+aivyx-coder secret remove <name>
+aivyx-coder secret set --command <COMMAND>
+aivyx-coder secret set --host <HOST>
+aivyx-coder secret set --path <PATH>
+aivyx-coder secret set --tools <TOOLS>
+aivyx-coder secret set --url-prefix <URL>
+aivyx-coder secret set <name>

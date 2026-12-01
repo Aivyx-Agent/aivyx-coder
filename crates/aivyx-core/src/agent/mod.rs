@@ -241,6 +241,10 @@ pub struct Agent {
     /// Whether `llm` takes images, asked once (`LlmBackend::sees_images`).
     sees_images: Option<Option<bool>>,
     executor: ToolExecutor,
+    /// The operator's secret store, for `/secrets` (names and bindings
+    /// only -- values are never read here). `None` where the session has
+    /// no store (delegates, specialists).
+    secret_store: Option<Arc<dyn aivyx_secrets::SecretStore>>,
     system_prompt: String,
     /// Base prompt used instead of `system_prompt` while plan mode is
     /// active (and autonomous mode is not): the main agent's tool guidance
@@ -608,6 +612,7 @@ impl Agent {
             llm,
             sees_images: None,
             executor,
+            secret_store: None,
             system_prompt: system_prompt.into(),
             plan_mode_system_prompt: None,
             advertise_tools: false,
@@ -1086,6 +1091,15 @@ impl Agent {
     /// system prompt within `budget_tokens`.
     pub fn set_repo_map(&mut self, map: Arc<RepoMap>, budget_tokens: u32) {
         self.repo_map = Some((map, budget_tokens));
+    }
+
+    /// Gives `/secrets` the operator's store (names and bindings only).
+    pub fn set_secret_store(&mut self, store: Arc<dyn aivyx_secrets::SecretStore>) {
+        self.secret_store = Some(store);
+    }
+
+    pub(crate) fn secret_store(&self) -> Option<&Arc<dyn aivyx_secrets::SecretStore>> {
+        self.secret_store.as_ref()
     }
 
     /// Sets the base prompt used in place of the constructor's while plan
@@ -2761,6 +2775,13 @@ impl Agent {
         // never a model turn.
         if let Some(command) = session_commands::parse(&user_input) {
             self.run_session_command(command).await;
+            self.emit(AgentEvent::TurnComplete);
+            return Ok(());
+        }
+        // `/secrets` lists names and bindings from the store -- never a
+        // model turn, never a value.
+        if crate::secrets_command::parse(&user_input) {
+            self.run_secrets_command().await;
             self.emit(AgentEvent::TurnComplete);
             return Ok(());
         }
