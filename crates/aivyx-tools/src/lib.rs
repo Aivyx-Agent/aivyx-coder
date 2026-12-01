@@ -58,7 +58,8 @@ pub use process::{
     OutputScrub, output_in_group, run, run_noting_sandbox, sandbox_note,
 };
 pub use tools::{
-    CoderTextCompleter, DeleteFileTool, EditFileTool, FindReferencesTool, GenerateImageTool,
+    CoderTextCompleter, DeleteFileTool, EditFileTool, FieldNotesProposeTool, FieldNotesReadTool,
+    FindReferencesTool, GenerateImageTool,
     GenerateSvgTool, GenerateThreeDTool, GetMcpPromptTool, GitBranchTool, GitCommitTool, GitPrTool,
     GitPushTool, GitReadTool, confined_git, GlobTool, GoToDefinitionTool, GrepTool, ListMcpPromptsTool,
     ListMcpResourcesTool, LoadSkillTool, McpToolAdapter, MemoryForgetTool, MemoryReadTool,
@@ -105,6 +106,14 @@ pub trait Tool: Send + Sync {
     /// input). Only `run_command` can; tests use it to check that sessions
     /// that must not resolve secrets got a store-less copy.
     fn holds_secret_store(&self) -> bool {
+        false
+    }
+
+    /// Whether `{{secret:NAME}}` handles in this tool's arguments reach it
+    /// as written instead of being resolved to values first. Only a tool
+    /// that stores or checks the handle itself (`field_notes_propose`)
+    /// says so; for every other tool a handle is resolved at dispatch.
+    fn keeps_secret_handles(&self) -> bool {
         false
     }
     fn definition(&self) -> ToolDefinition;
@@ -316,6 +325,10 @@ pub struct ToolExecutor {
     /// one-time "no keyring" note) waits in `secret_notice`.
     secret_notes: Option<SecretNotes>,
     secret_notice: SecretNoticeSlot,
+    /// Where successful, scrubbed tool output is recorded so a field-notes
+    /// proposal can cite it, with this executor's session key. `None` =
+    /// field notes are not wired in this session.
+    citations: Option<(Arc<aivyx_fieldnotes::CitationLog>, String)>,
 }
 
 pub type SecretNotes = Arc<dyn Fn() -> Option<String> + Send + Sync>;
@@ -368,6 +381,25 @@ impl ToolExecutor {
             secrets: None,
             secret_notes: None,
             secret_notice: SecretNoticeSlot::default(),
+            citations: None,
+        }
+    }
+
+    /// Records every successful tool output (after the secret scrub, never
+    /// an error or a denial) into `log` under `session`, so a field-notes
+    /// proposal can cite what a tool showed.
+    #[must_use]
+    pub fn with_citations(mut self, log: Arc<aivyx_fieldnotes::CitationLog>, session: String) -> Self {
+        self.citations = Some((log, session));
+        self
+    }
+
+    /// Records `output` for citation when it is a success. The one place
+    /// that decides what is citable: an error or a denial can echo the
+    /// model's own input, so it never is.
+    fn record_citation(&self, call: &ToolCall, output: &ToolOutput) {
+        if let (Some((log, session)), ToolOutput::Ok(text)) = (&self.citations, output) {
+            log.record(session, &call.name, text, aivyx_fieldnotes::now_secs());
         }
     }
 
@@ -748,7 +780,7 @@ impl ToolExecutor {
         let mut resolved_args = None;
         let mut used: Vec<String> = Vec::new();
         let mut scrubber = Arc::new(aivyx_secrets::Scrubber::default());
-        if aivyx_secrets::contains_handle(&call.arguments) {
+        if !tool.keeps_secret_handles() && aivyx_secrets::contains_handle(&call.arguments) {
             match self.resolve_secrets(tool.as_ref(), call, cwd).await {
                 Ok(Some(r)) => {
                     resolved_args = Some(r.input);
@@ -859,13 +891,16 @@ impl ToolExecutor {
                 .insert(call.id.0.clone(), images.into_iter().take(MAX_TOOL_IMAGES).collect());
         }
         if used.is_empty() {
+            self.record_citation(call, &output);
             return Ok(output);
         }
-        Ok(match output {
+        let output = match output {
             ToolOutput::Ok(s) => ToolOutput::Ok(scrubber.scrub_str(&s)),
             ToolOutput::Error(s) => ToolOutput::Error(scrubber.scrub_str(&s)),
             ToolOutput::Denied(s) => ToolOutput::Denied(scrubber.scrub_str(&s)),
-        })
+        };
+        self.record_citation(call, &output);
+        Ok(output)
     }
 
     /// The images the call `call_id` returned, if any, removing them.
@@ -2776,5 +2811,74 @@ mod secret_tests {
             assert!(matches!(&out, ToolOutput::Denied(m) if m.contains("file path")), "{kind}: {out:?}");
             assert!(f.prompts.lock().unwrap().is_empty() && f.tool.got().is_empty(), "{kind}");
         }
+    }
+
+    // ---- field-notes citations ----
+
+    fn citing(f: Fixture) -> (Fixture, Arc<aivyx_fieldnotes::CitationLog>) {
+        let log = Arc::new(aivyx_fieldnotes::CitationLog::default());
+        let Fixture { exec, tool, prompts, store } = f;
+        let exec = exec.with_citations(Arc::clone(&log), "sess".to_string());
+        (Fixture { exec, tool, prompts, store }, log)
+    }
+
+    #[tokio::test]
+    async fn an_ok_output_is_recorded_and_a_proposal_cites_it() {
+        let (f, log) = citing(fixture(&["echo"], false, false).await);
+        run(&f, json!({"text": "host is 10.0.0.7"})).await;
+        assert!(log.cite("sess", "10.0.0.7").is_some());
+        assert!(log.cite("other", "10.0.0.7").is_none(), "another session's log");
+        // And the propose tool, given the same log, queues it as cited.
+        let store = Arc::new(aivyx_fieldnotes::MemoryStore::default());
+        let propose = crate::FieldNotesProposeTool::new(
+            store.clone(),
+            log,
+            aivyx_fieldnotes::Visibility::Only(vec!["web".into()]),
+            None,
+            "sess".to_string(),
+        );
+        let ctx = ToolExecutionContext {
+            scrubber: None,
+            cwd: PathBuf::from("/w"),
+            confiner: Arc::new(aivyx_sandbox::NoopConfiner),
+            cancellation: CancellationToken::new(),
+        };
+        let out = propose
+            .execute(json!({"target": "web", "key": "address", "value": "10.0.0.7", "kind": "host"}), &ctx)
+            .await
+            .unwrap();
+        assert!(matches!(&out, ToolOutput::Ok(s) if !s.contains("uncited")), "{out:?}");
+        assert!(aivyx_fieldnotes::NotesStore::load(store.as_ref()).await.unwrap().queue[0].citation.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_scrubbed_secret_is_not_recorded_in_clear() {
+        let (f, log) = citing(fixture(&["echo"], false, true).await);
+        run(&f, json!({"text": "pw {{secret:tok}} end"})).await;
+        assert!(log.cite("sess", VALUE).is_none(), "the value was recorded");
+        assert!(log.cite("sess", "pw").is_some(), "the scrubbed output is what is recorded");
+    }
+
+    #[tokio::test]
+    async fn an_error_output_is_not_recorded() {
+        let (f, log) = citing(fixture(&["echo"], true, false).await);
+        let out = run(&f, json!({"text": "echoed-input"})).await;
+        assert!(matches!(out, ToolOutput::Error(_)), "{out:?}");
+        assert!(log.cite("sess", "echoed-input").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_denied_output_is_not_recorded() {
+        let (f, log) = citing(fixture(&["other"], false, true).await);
+        let out = run(&f, json!({"text": "{{secret:tok}}"})).await;
+        assert!(matches!(out, ToolOutput::Denied(_)), "{out:?}");
+        assert!(log.cite("sess", "tok").is_none());
+    }
+
+    #[tokio::test]
+    async fn without_citations_nothing_is_recorded_and_nothing_breaks() {
+        let f = fixture(&["echo"], false, false).await;
+        let out = run(&f, json!({"text": "plain"})).await;
+        assert!(matches!(out, ToolOutput::Ok(_)));
     }
 }

@@ -39,6 +39,9 @@ GROUPS = {
     "Memory and learning": (f"See [Memory and learning]({GUIDE}/07-memory-and-learning.md).",
                             ["memory_read", "memory_write", "memory_forget", "remember_preference",
                              "load_skill"]),
+    "Field notes": ("Only when `[[field_notes.projects]]` grants this directory targets. The model reads "
+                    "the operator-approved facts and can only propose new ones; you approve them.",
+                    ["field_notes_read", "field_notes_propose"]),
     "Delegation and teams": (f"Sub-agents and specialist teams. See [Specialist teams]({GUIDE}/11-specialist-teams.md).",
                              ["delegate_task", "delegate_to_specialist", "spawn_specialist",
                               "query_specialist", "close_specialist", "decompose_task",
@@ -113,6 +116,18 @@ ASK_OVERRIDES = {
 }
 
 
+# Tools whose description is a const in another repo's crate (aivyx-fieldnotes),
+# so there is no literal in this repo to read. Keep in step with that crate's
+# READ_DESCRIPTION / PROPOSE_DESCRIPTION.
+DESC_OVERRIDES = {
+    "field_notes_read": "Read the operator-approved field notes (facts such as addresses, users and "
+                        "paths) for one target listed under Field notes in your instructions.",
+    "field_notes_propose": "Propose a fact about a target for the operator to approve. Give the value "
+                           "exactly as a tool output in this session showed it. It is not a fact until "
+                           "the operator approves it.",
+}
+
+
 def collect():
     tools = {}
     for path in sorted((ROOT / "crates").glob("*/src/**/*.rs")):
@@ -139,6 +154,7 @@ def collect():
             asks = ASK_OVERRIDES.get(name, asks)
             if asks is None:
                 sys.exit(f"{name}: no ActionKind found — add it to ASK_OVERRIDES")
+            desc = DESC_OVERRIDES.get(name, desc)
             tools[name] = (summary(desc) if desc else "", asks)
     return tools
 

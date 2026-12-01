@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 aivyx-checkpoint = { workspace = true }
+aivyx-fieldnotes = { workspace = true }
 aivyx-recall = { workspace = true }
 aivyx-secrets = { workspace = true }
 aivyx-skills = { workspace = true }

@@ -3,8 +3,6 @@
 //! secrets vault uses (`locked_file`). A missing file is an empty notebook; a
 //! corrupt one is an error and is never overwritten.
 
-#![allow(dead_code)] // wired into the agent builder by the next task; remove then.
-
 use std::path::{Path, PathBuf};
 
 use aivyx_fieldnotes::{
@@ -17,6 +15,12 @@ use crate::locked_file::{FileLock, read_bytes, write_private};
 
 const NOTES_FILE: &str = "field-notes.json";
 const LOCK_FILE: &str = ".field-notes.lock";
+
+/// Where the notebook lives: the coder's state directory, next to its
+/// sessions. `None` when no home directory can be found.
+pub fn data_dir() -> Option<PathBuf> {
+    crate::secret_store::store_dirs().map(|(_config, state)| state)
+}
 
 #[derive(Debug, Clone)]
 pub struct CoderNotesStore {
@@ -62,14 +66,30 @@ impl NotesStore for CoderNotesStore {
         scrubber: &Scrubber,
         now: u64,
     ) -> Result<Result<OpResult, Refusal>, StoreError> {
-        // Direct, not `spawn_blocking`: `Scrubber` is neither `Clone` nor
-        // `'static`. The critical section is one small file and never awaits
-        // while holding the lock, so blocking here cannot deadlock.
-        let _lock = FileLock::acquire(&self.lock_path()).map_err(backend)?;
-        let mut next = load_at(&self.path)?;
+        // `Scrubber` is neither `Clone` nor `'static`, so it stays on this
+        // task. The blocking parts (the `flock` wait, the read, the write)
+        // each run in `spawn_blocking`; the lock moves between them, and the
+        // pure `apply` runs here in between. Nothing awaits anything but
+        // those two blocking steps while the lock is held, so it cannot
+        // deadlock, and a dropped future drops the lock with it.
+        let this = self.clone();
+        let (lock, mut next) = tokio::task::spawn_blocking(move || {
+            let lock = FileLock::acquire(&this.lock_path()).map_err(backend)?;
+            let next = load_at(&this.path)?;
+            Ok::<_, StoreError>((lock, next))
+        })
+        .await
+        .map_err(|e| backend(format!("field notes task failed: {e}")))??;
         match next.apply(op, scrubber, now) {
             Ok(done) => {
-                write_private(&self.path, &encode(&next)).map_err(backend)?;
+                let path = self.path.clone();
+                let bytes = encode(&next);
+                tokio::task::spawn_blocking(move || {
+                    let _lock = lock;
+                    write_private(&path, &bytes).map_err(backend)
+                })
+                .await
+                .map_err(|e| backend(format!("field notes task failed: {e}")))??;
                 Ok(Ok(done))
             }
             Err(refusal) => Ok(Err(refusal)),

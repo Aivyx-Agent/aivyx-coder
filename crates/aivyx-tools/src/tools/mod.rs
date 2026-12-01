@@ -1,5 +1,6 @@
 mod delete_file;
 mod edit_file;
+mod field_notes;
 mod find_references;
 mod generate_svg;
 mod html_text;
@@ -51,6 +52,7 @@ pub use mcp_tool::McpToolAdapter;
 pub use memory_forget::MemoryForgetTool;
 pub use memory_read::MemoryReadTool;
 pub use memory_write::MemoryWriteTool;
+pub use field_notes::{FieldNotesProposeTool, FieldNotesReadTool};
 pub use move_file::MoveFileTool;
 pub use patch_file::PatchFileTool;
 pub use read_file::ReadFileTool;

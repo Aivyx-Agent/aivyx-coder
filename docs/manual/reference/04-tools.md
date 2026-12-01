@@ -105,6 +105,15 @@ See [Memory and learning](../guide/07-memory-and-learning.md).
 | `remember_preference` | yes | Propose an update to your own long-term memory of the user's preferences and working style — stored in a file that's automatically included in every future project, not just this one. |
 | `load_skill` | no | Load the full body of one default or project/user skill by name, for step-by-step process guidance (e.g. systematic debugging, writing a plan, brainstorming and scoping). Available skills: {}., |
 
+## Field notes
+
+Only when `[[field_notes.projects]]` grants this directory targets. The model reads the operator-approved facts and can only propose new ones; you approve them.
+
+| Tool | Asks first? | What it does |
+|---|---|---|
+| `field_notes_read` | no | Read the operator-approved field notes (facts such as addresses, users and paths) for one target listed under Field notes in your instructions. |
+| `field_notes_propose` | yes | Propose a fact about a target for the operator to approve. Give the value exactly as a tool output in this session showed it. |
+
 ## Delegation and teams
 
 Sub-agents and specialist teams. See [Specialist teams](../guide/11-specialist-teams.md).

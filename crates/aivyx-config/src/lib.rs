@@ -1335,6 +1335,12 @@ impl FieldNotesSettings {
     pub fn targets_for(&self, cwd: &Path) -> Vec<String> {
         let mut out = Vec::new();
         for project in &self.projects {
+            // Only an absolute path (or `~`) names a place: a relative one
+            // such as "." would canonicalise against whatever directory the
+            // process happens to start in and grant its targets there.
+            if !project.path.starts_with('~') && !Path::new(&project.path).is_absolute() {
+                continue;
+            }
             let expanded = resolve_tilde_paths(std::slice::from_ref(&project.path));
             let Some(entry) = expanded.first().and_then(|p| p.canonicalize().ok()) else {
                 continue;
@@ -3160,6 +3166,19 @@ program = "cargo"
         // sibling / parent not matched
         assert!(fns.targets_for(&root).is_empty());
         assert!(fns.targets_for(Path::new("/nonexistent-elsewhere")).is_empty());
+    }
+
+    #[test]
+    fn field_notes_targets_for_skips_relative_paths() {
+        let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let fns = FieldNotesSettings {
+            projects: ["", ".", "./x", "..", "sub/dir"]
+                .iter()
+                .map(|p| FieldNotesProject { path: p.to_string(), targets: vec!["t".into()] })
+                .collect(),
+        };
+        assert!(fns.targets_for(&cwd).is_empty());
+        assert!(fns.targets_for(&cwd.join("sub/dir")).is_empty());
     }
 
     #[test]

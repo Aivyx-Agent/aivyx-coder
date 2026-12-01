@@ -154,7 +154,7 @@ pub const CODER_TOOLS: &[&str] = &[
     "delegate_to_specialist", "spawn_specialist", "query_specialist", "close_specialist",
     "decompose_task", "verify_output", "synthesize_results", "list_mcp_resources",
     "read_mcp_resource", "list_mcp_prompts", "get_mcp_prompt", "generate_svg", "generate_3d", "generate_image",
-    "upscale_image",
+    "upscale_image", "field_notes_read", "field_notes_propose",
 ];
 
 /// Backticked snake_case words (`read_file`, not `x` or `Foo`) outside fenced

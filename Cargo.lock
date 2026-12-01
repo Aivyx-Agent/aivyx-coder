@@ -457,6 +457,7 @@ name = "aivyx-tools"
 version = "2.2.0"
 dependencies = [
  "aivyx-checkpoint",
+ "aivyx-fieldnotes",
  "aivyx-llm",
  "aivyx-recall",
  "aivyx-sandbox",

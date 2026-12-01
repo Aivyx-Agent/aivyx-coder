@@ -637,6 +637,107 @@ pub(crate) fn with_secrets_block(mut prompt: String, infos: &[aivyx_secrets::Sec
     prompt
 }
 
+/// Tools never offered to a delegate's, specialist's or team member's
+/// session: the REPL tools (one shared live process), and the field-notes
+/// proposal door. Only the main agent proposes; a delegate has no business
+/// queueing facts the operator would see as the session's own.
+const SUB_AGENT_EXCLUDED: &[&str] =
+    &["repl_start", "repl_send", "repl_stop", FIELD_NOTES_PROPOSE];
+
+/// The team parent's snapshot: no REPL, and no field notes at all (a
+/// specialist reads nothing it was not given, and proposes nothing).
+const TEAM_EXCLUDED: &[&str] = &[
+    "repl_start",
+    "repl_send",
+    "repl_stop",
+    FIELD_NOTES_READ,
+    FIELD_NOTES_PROPOSE,
+];
+
+/// What every MCP-server session also loses on top of `TIER` exclusions:
+/// the REPL, the MCP meta tools and both field-notes tools (the caller is a
+/// different process, and the grant is to this working directory's own
+/// sessions).
+const MCP_EXCLUDED: &[&str] = &[
+    "repl_start",
+    "repl_send",
+    "repl_stop",
+    "list_mcp_resources",
+    "read_mcp_resource",
+    "list_mcp_prompts",
+    "get_mcp_prompt",
+    FIELD_NOTES_READ,
+    FIELD_NOTES_PROPOSE,
+];
+
+const FIELD_NOTES_READ: &str = "field_notes_read";
+const FIELD_NOTES_PROPOSE: &str = "field_notes_propose";
+
+/// Field notes wired into the main session: the per-session citation log
+/// its executor records into, the session key, and the prompt index.
+struct FieldNotesWiring {
+    log: Arc<aivyx_fieldnotes::CitationLog>,
+    session: String,
+    /// `None` when there is nothing to list (no targets yet) or the
+    /// notebook could not be loaded.
+    index: Option<String>,
+}
+
+/// Registers `field_notes_read` and `field_notes_propose` on `registry` for
+/// `granted` targets and builds the session's wiring. No grant = nothing
+/// registered, no index, no citations (`None`). A notebook that cannot be
+/// loaded costs only the index (a warning, with no values); the tools stay
+/// and refuse cleanly.
+async fn wire_field_notes(
+    registry: &mut ToolRegistry,
+    granted: Vec<String>,
+    store: Arc<dyn aivyx_fieldnotes::NotesStore>,
+    secrets: Option<Arc<dyn aivyx_secrets::SecretStore>>,
+    session: String,
+    now: u64,
+) -> Option<FieldNotesWiring> {
+    if granted.is_empty() {
+        return None;
+    }
+    let visible = aivyx_fieldnotes::Visibility::Only(granted);
+    let log = Arc::new(aivyx_fieldnotes::CitationLog::default());
+    registry.register(Arc::new(aivyx_tools::FieldNotesReadTool::new(
+        Arc::clone(&store),
+        visible.clone(),
+    )));
+    registry.register(Arc::new(aivyx_tools::FieldNotesProposeTool::new(
+        Arc::clone(&store),
+        Arc::clone(&log),
+        visible.clone(),
+        secrets,
+        session.clone(),
+    )));
+    let index = match store.load().await {
+        Ok(nb) => aivyx_fieldnotes::prompt_index(
+            &nb,
+            &visible,
+            (FIELD_NOTES_READ, FIELD_NOTES_PROPOSE),
+            now,
+        ),
+        Err(_) => {
+            // No error text: it could quote the file.
+            tracing::warn!("field notes could not be loaded; no index this session");
+            None
+        }
+    };
+    Some(FieldNotesWiring { log, session, index })
+}
+
+/// `prompt` with the field-notes index appended, once. Main agent only, like
+/// `with_secrets_block`. Unchanged when there is no index.
+fn with_field_notes_index(mut prompt: String, index: Option<&str>) -> String {
+    if let Some(index) = index {
+        prompt.push_str("\n\n");
+        prompt.push_str(index);
+    }
+    prompt
+}
+
 /// Builds `Agent` + every collaborator it needs, identically regardless
 /// of which frontend is asking — only `prompter` differs between the TUI
 /// (`TuiPrompter`) and ACP (`AcpPrompter`) call sites.
@@ -1281,31 +1382,44 @@ pub(crate) async fn build_agent(
         },
     };
 
+    // Field notes: operator-approved facts about the targets this working
+    // directory is granted in `[[field_notes.projects]]`. No grant = no
+    // tools, no index. Registered before the snapshots below so the
+    // sub-agent registry keeps the read tool (and drops the proposal one).
+    let field_notes = match crate::notes_store::data_dir() {
+        Some(dir) => {
+            let session = aivyx_core::session::SessionStore::new_id(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as i64),
+            );
+            wire_field_notes(
+                &mut registry,
+                settings.field_notes.targets_for(&cwd),
+                Arc::new(crate::notes_store::CoderNotesStore::open(&dir)),
+                secret_store.as_ref().map(|(store, _)| Arc::clone(store)),
+                session,
+                aivyx_fieldnotes::now_secs(),
+            )
+            .await
+        }
+        None => None,
+    };
+
     // Snapshot every tool registered so far — this becomes a sub-agent's
     // own tool list, which must never include `delegate_task` itself
     // (recursion is structurally impossible this way, not merely
     // policy-excluded). `delegate_task` is registered onto `registry`
     // (the parent's) below, *after* this clone.
-    let sub_agent_registry = non_main_registry(
-        &registry,
-        &["repl_start", "repl_send", "repl_stop"],
-        storeless_run_command.as_ref(),
-    );
+    let sub_agent_registry =
+        non_main_registry(&registry, SUB_AGENT_EXCLUDED, storeless_run_command.as_ref());
     // Same clone point as sub_agent_registry (before delegate_task is
     // registered below) — additionally excludes dynamically-bridged MCP
     // tools, which sub_agent_registry does not need to (a delegate_task
     // sub-agent runs in the same trust boundary as its parent; an MCP-
     // server session's caller is a different process/product entirely).
     let bridged_names: Vec<&str> = mcp_bridged_tool_names.iter().map(|s| s.as_str()).collect();
-    let mut mcp_excluded = vec![
-        "repl_start",
-        "repl_send",
-        "repl_stop",
-        "list_mcp_resources",
-        "read_mcp_resource",
-        "list_mcp_prompts",
-        "get_mcp_prompt",
-    ];
+    let mut mcp_excluded = MCP_EXCLUDED.to_vec();
     mcp_excluded.extend(&bridged_names);
     let mcp_registry =
         non_main_registry(&registry, &mcp_excluded, storeless_run_command.as_ref());
@@ -1428,11 +1542,8 @@ pub(crate) async fn build_agent(
         // independent mechanism layered on top. Cloned (not moved) at each use below
         // since both delegate_to_specialist and spawn_specialist,
         // registered later in this same block, need their own copy.
-        let team_parent_registry = non_main_registry(
-            &registry,
-            &["repl_start", "repl_send", "repl_stop"],
-            storeless_run_command.as_ref(),
-        );
+        let team_parent_registry =
+            non_main_registry(&registry, TEAM_EXCLUDED, storeless_run_command.as_ref());
         // Snapshot at this exact point (before decompose_task/verify_output/
         // synthesize_results/spawn_specialist/query_specialist/close_specialist
         // are registered further down) -- see team_parent_registry's own
@@ -1593,14 +1704,21 @@ pub(crate) async fn build_agent(
             .with_secrets(store)
             .with_secret_notes(Arc::new(move || notes.take_note()));
     }
+    if let Some(f) = &field_notes {
+        executor = executor.with_citations(Arc::clone(&f.log), f.session.clone());
+    }
     if let Some(cp) = &checkpointer {
         executor.set_checkpointer_at(cwd.clone(), deny_paths.clone(), Arc::clone(cp));
     }
     // The tool list itself is rendered per request by the agent
     // (`set_advertise_tools` below), so it always matches the tools sent.
-    let system_prompt = with_secrets_block(
-        build_system_prompt(edit_format, cli.auto.is_some()),
-        &secret_infos,
+    let field_notes_index = field_notes.as_ref().and_then(|f| f.index.as_deref());
+    let system_prompt = with_field_notes_index(
+        with_secrets_block(
+            build_system_prompt(edit_format, cli.auto.is_some()),
+            &secret_infos,
+        ),
+        field_notes_index,
     );
 
     // A `[backend]` routing counts as shared leaves routed calls (the main
@@ -1788,9 +1906,9 @@ pub(crate) async fn build_agent(
     );
     // Only the main agent lists its tools in the system prompt.
     agent.set_advertise_tools(true);
-    agent.set_plan_mode_system_prompt(with_secrets_block(
-        build_plan_system_prompt(),
-        &secret_infos,
+    agent.set_plan_mode_system_prompt(with_field_notes_index(
+        with_secrets_block(build_plan_system_prompt(), &secret_infos),
+        field_notes_index,
     ));
     if let Some(store) = secrets_for_commands {
         agent.set_secret_store(store);
@@ -2163,9 +2281,9 @@ mod tests {
         let src = include_str!("agent_builder.rs");
         // Needles are assembled so this test's own text can't match them.
         for (name, gap) in [
-            ("sub_agent_registry", " "),
+            ("sub_agent_registry", "\n        "),
             ("mcp_registry", "\n        "),
-            ("team_parent_registry", " "),
+            ("team_parent_registry", "\n            "),
         ] {
             let site = format!("let {name} ={gap}non_main_registry(");
             assert!(src.contains(&site), "build_agent no longer builds {name} store-less");
@@ -2188,6 +2306,129 @@ mod tests {
         let derived = non_main_registry(&registry, &[], Some(&main));
         assert!(!has_store(&derived));
         assert!(has_store(&registry));
+    }
+
+    async fn seeded_notes() -> Arc<aivyx_fieldnotes::MemoryStore> {
+        use aivyx_fieldnotes::{NotesStore, Op, TargetKind};
+        let store = Arc::new(aivyx_fieldnotes::MemoryStore::default());
+        let none = aivyx_secrets::Scrubber::default();
+        for name in ["web", "db"] {
+            store
+                .apply(
+                    Op::UpsertTarget {
+                        name: name.into(),
+                        kind: TargetKind::Host,
+                        description: None,
+                        default_ttl_days: None,
+                    },
+                    &none,
+                    1,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            store
+                .apply(
+                    Op::SetFact { target: name.into(), key: "address".into(), value: "10.0.0.1".into() },
+                    &none,
+                    1,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        store
+    }
+
+    #[tokio::test]
+    async fn no_grant_registers_no_tools_and_no_index() {
+        let mut registry = ToolRegistry::new();
+        let wired = wire_field_notes(
+            &mut registry,
+            Vec::new(),
+            seeded_notes().await,
+            None,
+            "s".into(),
+            2,
+        )
+        .await;
+        assert!(wired.is_none());
+        assert!(registry.get(FIELD_NOTES_READ).is_none());
+        assert!(registry.get(FIELD_NOTES_PROPOSE).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_grant_registers_both_tools_and_indexes_only_granted_targets() {
+        let mut registry = ToolRegistry::new();
+        let wired = wire_field_notes(
+            &mut registry,
+            vec!["web".into()],
+            seeded_notes().await,
+            None,
+            "s".into(),
+            2,
+        )
+        .await
+        .unwrap();
+        assert!(registry.get(FIELD_NOTES_READ).is_some());
+        assert!(registry.get(FIELD_NOTES_PROPOSE).is_some());
+        let index = wired.index.unwrap();
+        assert!(index.contains("- web (host)"), "{index}");
+        assert!(!index.contains("db"), "{index}");
+        let prompt = with_field_notes_index("base".into(), Some(&index));
+        assert!(prompt.starts_with("base\n\n## Field notes"));
+        assert_eq!(with_field_notes_index("base".into(), None), "base");
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_notebook_costs_only_the_index() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("field-notes.json"), b"{ not json").unwrap();
+        let mut registry = ToolRegistry::new();
+        let wired = wire_field_notes(
+            &mut registry,
+            vec!["web".into()],
+            Arc::new(crate::notes_store::CoderNotesStore::open(dir.path())),
+            None,
+            "s".into(),
+            2,
+        )
+        .await
+        .unwrap();
+        assert!(wired.index.is_none());
+        assert!(registry.get(FIELD_NOTES_READ).is_some());
+    }
+
+    #[tokio::test]
+    async fn field_notes_tools_reach_only_the_sessions_they_are_meant_for() {
+        let mut registry = ToolRegistry::new();
+        wire_field_notes(&mut registry, vec!["web".into()], seeded_notes().await, None, "s".into(), 2)
+            .await
+            .unwrap();
+        let has = |r: &ToolRegistry| {
+            (r.get(FIELD_NOTES_READ).is_some(), r.get(FIELD_NOTES_PROPOSE).is_some())
+        };
+        assert_eq!(has(&registry), (true, true));
+        // Sub-agents read but never propose.
+        assert_eq!(has(&non_main_registry(&registry, SUB_AGENT_EXCLUDED, None)), (true, false));
+        // MCP-server and team sessions get neither.
+        assert_eq!(has(&non_main_registry(&registry, MCP_EXCLUDED, None)), (false, false));
+        assert_eq!(has(&non_main_registry(&registry, TEAM_EXCLUDED, None)), (false, false));
+    }
+
+    /// `build_agent` must pass these very constants to `non_main_registry`
+    /// (it needs a live backend, so it cannot run here).
+    #[test]
+    fn build_agent_uses_the_shared_exclusion_lists() {
+        let src = include_str!("agent_builder.rs");
+        // Pieces joined at compile time so this test's own text can't match.
+        for needle in [
+            concat!("SUB_AGENT_EXCLUDED, ", "storeless_run_command"),
+            concat!("MCP_EXCLUDED", ".to_vec()"),
+            concat!("TEAM_EXCLUDED, ", "storeless_run_command"),
+        ] {
+            assert!(src.contains(needle), "build_agent no longer uses {needle}");
+        }
     }
 
     fn has_store(registry: &ToolRegistry) -> bool {
