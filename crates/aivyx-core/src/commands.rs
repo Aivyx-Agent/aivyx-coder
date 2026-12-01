@@ -128,6 +128,12 @@ pub const COMMANDS: &[CommandInfo] = &[
         args_hint: None,
     },
     CommandInfo {
+        name: "/notes",
+        description: "Review field-note proposals for this project's targets",
+        tier: CommandTier::AgentState,
+        args_hint: Some("[approve N [value] | reject N]"),
+    },
+    CommandInfo {
         name: "/help",
         description: "List available commands",
         tier: CommandTier::FrontendOnly,

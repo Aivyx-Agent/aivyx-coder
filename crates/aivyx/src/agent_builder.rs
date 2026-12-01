@@ -678,6 +678,8 @@ const FIELD_NOTES_PROPOSE: &str = "field_notes_propose";
 struct FieldNotesWiring {
     log: Arc<aivyx_fieldnotes::CitationLog>,
     session: String,
+    /// What `/notes` and the proposal count use.
+    access: aivyx_core::notes_command::FieldNotesAccess,
     /// `None` when there is nothing to list (no targets yet) or the
     /// notebook could not be loaded.
     index: Option<String>,
@@ -701,6 +703,11 @@ async fn wire_field_notes(
     }
     let visible = aivyx_fieldnotes::Visibility::Only(granted);
     let log = Arc::new(aivyx_fieldnotes::CitationLog::default());
+    let access = aivyx_core::notes_command::FieldNotesAccess {
+        store: Arc::clone(&store),
+        visible: visible.clone(),
+        secrets: secrets.clone(),
+    };
     registry.register(Arc::new(aivyx_tools::FieldNotesReadTool::new(
         Arc::clone(&store),
         visible.clone(),
@@ -725,7 +732,7 @@ async fn wire_field_notes(
             None
         }
     };
-    Some(FieldNotesWiring { log, session, index })
+    Some(FieldNotesWiring { log, session, access, index })
 }
 
 /// `prompt` with the field-notes index appended, once. Main agent only, like
@@ -1906,6 +1913,9 @@ pub(crate) async fn build_agent(
     );
     // Only the main agent lists its tools in the system prompt.
     agent.set_advertise_tools(true);
+    if let Some(f) = &field_notes {
+        agent.set_field_notes(f.access.clone());
+    }
     agent.set_plan_mode_system_prompt(with_field_notes_index(
         with_secrets_block(build_plan_system_prompt(), &secret_infos),
         field_notes_index,

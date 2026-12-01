@@ -245,6 +245,10 @@ pub struct Agent {
     /// only -- values are never read here). `None` where the session has
     /// no store (delegates, specialists).
     secret_store: Option<Arc<dyn aivyx_secrets::SecretStore>>,
+    /// Field notes for `/notes` and the status-line count: the store, the
+    /// targets this project is granted, and the secrets values are checked
+    /// against. `None` = no grant, so nothing to review.
+    field_notes: Option<crate::notes_command::FieldNotesAccess>,
     system_prompt: String,
     /// Base prompt used instead of `system_prompt` while plan mode is
     /// active (and autonomous mode is not): the main agent's tool guidance
@@ -613,6 +617,7 @@ impl Agent {
             sees_images: None,
             executor,
             secret_store: None,
+            field_notes: None,
             system_prompt: system_prompt.into(),
             plan_mode_system_prompt: None,
             advertise_tools: false,
@@ -1100,6 +1105,19 @@ impl Agent {
 
     pub(crate) fn secret_store(&self) -> Option<&Arc<dyn aivyx_secrets::SecretStore>> {
         self.secret_store.as_ref()
+    }
+
+    /// Wires field notes for `/notes` and the proposal count.
+    pub fn set_field_notes(&mut self, access: crate::notes_command::FieldNotesAccess) {
+        self.field_notes = Some(access);
+    }
+
+    pub(crate) fn field_notes(&self) -> Option<&crate::notes_command::FieldNotesAccess> {
+        self.field_notes.as_ref()
+    }
+
+    pub(crate) fn command_prompter(&self) -> Option<&Arc<dyn aivyx_sandbox::PermissionPrompter>> {
+        self.command_prompter.as_ref()
     }
 
     /// Sets the base prompt used in place of the constructor's while plan
@@ -2355,7 +2373,7 @@ impl Agent {
         self.chars_per_token < before || self.estimate_prompt_tokens() < before_tokens
     }
 
-    fn emit(&self, event: AgentEvent) {
+    pub(crate) fn emit(&self, event: AgentEvent) {
         // If the receiver (the TUI) has been dropped there's nothing
         // meaningful left to do with this event.
         let _ = self.events_tx.send(event);
@@ -2731,6 +2749,18 @@ impl Agent {
         cwd: &Path,
         cancellation: CancellationToken,
     ) -> Result<(), AgentError> {
+        let result = self.run_turn_dispatch(user_input, cwd, cancellation).await;
+        // The badge follows every turn: the agent may have proposed facts.
+        self.emit_field_note_count().await;
+        result
+    }
+
+    async fn run_turn_dispatch(
+        &mut self,
+        user_input: String,
+        cwd: &Path,
+        cancellation: CancellationToken,
+    ) -> Result<(), AgentError> {
         // Reset before every turn: a stale `true` from a previous paused
         // turn must not be misread as "this turn paused too" if this turn
         // takes a different path (e.g. a /council command, which never
@@ -2786,6 +2816,13 @@ impl Agent {
         // model turn, never a value.
         if crate::secrets_command::parse(&user_input) {
             self.run_secrets_command().await;
+            self.emit(AgentEvent::TurnComplete);
+            return Ok(());
+        }
+        // `/notes` reviews field-note proposals with the operator -- never a
+        // model turn.
+        if let Some(command) = crate::notes_command::parse(&user_input) {
+            self.run_notes_command(command).await;
             self.emit(AgentEvent::TurnComplete);
             return Ok(());
         }

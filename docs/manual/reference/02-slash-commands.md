@@ -103,6 +103,18 @@ names and bindings only, never a value. With none stored it says how to add
 one (`aivyx-coder secret set NAME --tools run_command`). See
 [Secrets](../guide/17-secrets.md).
 
+## Field notes
+
+### `/notes`
+
+Review the agent's field-note proposals for the targets this project is
+granted, one at a time: `y` approves, `r` rejects, `e` puts
+`/notes approve N <value>` in the input box so you can edit the value
+first, `n` (or `Esc`) leaves it in the queue. If the fact changed or was
+removed since the proposal, approving asks again with both values.
+`/notes approve N [value]` and `/notes reject N` act on one proposal. With no
+targets granted it says so. See [Field notes](../guide/18-field-notes.md).
+
 ## Bigger moves
 
 ### `/architect`

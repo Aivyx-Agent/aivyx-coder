@@ -39,6 +39,10 @@ pub enum AgentEvent {
     /// The task list changed during this turn (the model called
     /// `set_tasks`) — carries the full new list for the TUI's task panel.
     TasksUpdated(Vec<Task>),
+    /// How many field-note proposals for this project's granted targets
+    /// wait for the operator (a status-line badge). Sent after each turn
+    /// and after `/notes`; never sent when field notes aren't wired.
+    FieldNoteProposals(usize),
     /// The mission plan changed (`decompose_task`/`verify_output`/
     /// `synthesize_results` was called) -- carries the full new plan for
     /// the TUI's mission panel. Unlike `TasksUpdated`, emitted directly by

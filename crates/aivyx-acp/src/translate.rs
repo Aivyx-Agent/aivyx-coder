@@ -315,6 +315,8 @@ pub(crate) fn translate_event(session_id: &SessionId, event: &AgentEvent) -> Opt
         | AgentEvent::TasksUpdated(_)
         | AgentEvent::MissionsUpdated(_)
         | AgentEvent::SpecialistSessionsUpdated(_)
+        // A status-line badge in the TUI; an editor has no place for it.
+        | AgentEvent::FieldNoteProposals(_)
         // `/resume N` is unavailable over ACP (`enable_session_switching`
         // is never called there — this frontend has no redraw path for an
         // in-process switch), so this never actually fires here either;

@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use aivyx_core::{Agent, AgentEvent, SessionState, SpecialistSessionSummary, Task, TaskStatus};
+use aivyx_core::notes_command;
 use aivyx_sandbox::{
     InjectionFinding, PermissionRequest, PermissionTarget, PlanMode, UserResponse,
 };
@@ -416,10 +417,16 @@ pub async fn run(
                             (KeyCode::Char('d'), KeyModifiers::NONE) => {
                                 app.start_deny_note();
                             }
-                            // Only the /commit modal has an `e`: cancel it and
-                            // put the draft in the input box to edit.
+                            // Only the /commit and /notes modals have an `e`:
+                            // cancel it and put the text in the input box.
                             (KeyCode::Char('e'), KeyModifiers::NONE) => {
-                                app.edit_commit_message();
+                                if !app.edit_commit_message() {
+                                    app.edit_field_note();
+                                }
+                            }
+                            // Only the /notes review has an `r`: reject.
+                            (KeyCode::Char('r'), KeyModifiers::NONE) => {
+                                app.reject_field_note();
                             }
                             (KeyCode::Char('n'), KeyModifiers::NONE)
                             | (KeyCode::Esc, KeyModifiers::NONE)
@@ -681,6 +688,8 @@ struct App {
     /// Latest `(used, limit)` context-token counts from the backend, shown
     /// in the status line. `None` until the first response reports usage.
     context_usage: Option<(u32, u32)>,
+    /// Field-note proposals waiting for this project's targets (badge).
+    field_note_proposals: usize,
     /// The agent's task list, rendered as a panel between the transcript
     /// and the input box whenever it's non-empty.
     tasks: Vec<Task>,
@@ -798,6 +807,7 @@ impl App {
             transcript_rows_seen: std::cell::Cell::new(0),
             transcript_page: std::cell::Cell::new(0),
             context_usage: None,
+            field_note_proposals: 0,
             routed_model: None,
             configured_model: String::new(),
             tasks,
@@ -951,6 +961,43 @@ impl App {
             // Never discard what the user was typing: the draft goes to
             // the transcript instead.
             self.transcript.push(ChatLine::Info(format!("Draft: {draft}")));
+        }
+        true
+    }
+
+    /// `r` in a `/notes` review: reject the proposal. Does nothing for any
+    /// other modal.
+    fn reject_field_note(&mut self) {
+        if self
+            .pending_permission
+            .as_ref()
+            .is_some_and(|m| m.request.tool_name == notes_command::REVIEW_TOOL)
+        {
+            self.resolve_permission(UserResponse::Deny(Some(notes_command::REJECT_NOTE.to_string())));
+        }
+    }
+
+    /// `e` in a `/notes` review: stop the review and put
+    /// `/notes approve N <value>` in the input box to edit. Returns `false`,
+    /// doing nothing, for any other modal.
+    fn edit_field_note(&mut self) -> bool {
+        let Some(modal) = &self.pending_permission else {
+            return false;
+        };
+        if modal.request.tool_name != notes_command::REVIEW_TOOL {
+            return false;
+        }
+        let args = &modal.request.arguments_preview;
+        let id = args["id"].as_u64().unwrap_or_default();
+        let value = args["value"].as_str().unwrap_or_default().to_string();
+        self.resolve_permission(UserResponse::Deny(Some(notes_command::EDIT_NOTE.to_string())));
+        let command = notes_command::edit_input(id, &value);
+        if self.input.is_empty() {
+            self.input = new_input_box();
+            self.input.insert_str(command);
+        } else {
+            // Never discard what the user was typing.
+            self.transcript.push(ChatLine::Info(format!("To edit: {command}")));
         }
         true
     }
@@ -1303,6 +1350,9 @@ impl App {
             AgentEvent::TasksUpdated(tasks) => {
                 self.tasks = tasks;
             }
+            AgentEvent::FieldNoteProposals(n) => {
+                self.field_note_proposals = n;
+            }
             AgentEvent::MissionsUpdated(plan) => {
                 self.mission_plan = Some(plan);
             }
@@ -1563,6 +1613,9 @@ impl App {
                 Style::default().fg(Color::DarkGray),
             ));
         }
+        if let Some(badge) = field_note_badge(self.field_note_proposals) {
+            status_spans.push(Span::styled(badge, Style::default().fg(Color::Yellow)));
+        }
         if let Some((used, limit)) = self.context_usage {
             let pct = (used as f64 / limit.max(1) as f64 * 100.0).round() as u32;
             // Green under 60%, amber approaching the ceiling, red once
@@ -1773,6 +1826,7 @@ fn sub_agent_event_text(event: &AgentEvent) -> String {
         AgentEvent::TurnComplete
         | AgentEvent::ContextUsage { .. }
         | AgentEvent::TasksUpdated(_)
+        | AgentEvent::FieldNoteProposals(_)
         | AgentEvent::CouncilNote(_)
         | AgentEvent::ArchitectNote(_)
         | AgentEvent::SubAgentActivity(_)
@@ -2052,7 +2106,8 @@ fn files_a_call_changes(name: &str, args: &serde_json::Value) -> Vec<String> {
 /// Also `false` for the `/commit`, `/undo` and `/redo` confirmations: each
 /// is a one-off decision the agent never caches.
 fn offer_always_allow(request: &PermissionRequest) -> bool {
-    !aivyx_sandbox::is_one_off_command(request)
+    !is_field_note_review(request)
+        && !aivyx_sandbox::is_one_off_command(request)
         && aivyx_sandbox::runs_code_later_for_request(request).is_none()
 }
 
@@ -2395,6 +2450,10 @@ fn render_permission_modal_in(
     }
     let footer_text = if request.tool_name == "commit" {
         "[y] Commit    [e] Edit message    [n] Cancel (default)"
+    } else if request.tool_name == notes_command::REVIEW_TOOL {
+        "[y] Approve    [r] Reject    [e] Edit value    [n] Leave queued (default)"
+    } else if request.tool_name == notes_command::CONFLICT_TOOL {
+        "[y] Approve anyway    [n] Leave queued (default)"
     } else if request.tool_name == "undo" {
         "[y] Undo    [n] Cancel (default)"
     } else if request.tool_name == "redo" {
@@ -2429,6 +2488,22 @@ const DENY_WITH_NOTE_KEY: &str = "[d] deny and say why";
 /// /undo and /redo confirmations are the user's own and don't.
 fn takes_a_note(request: &PermissionRequest) -> bool {
     !matches!(request.tool_name.as_str(), "commit" | "undo" | "redo")
+        && !is_field_note_review(request)
+}
+
+/// The `/notes` review and conflict modals: the operator's own decisions,
+/// never cached, never a note to the model.
+fn is_field_note_review(request: &PermissionRequest) -> bool {
+    request.tool_name == notes_command::REVIEW_TOOL || request.tool_name == notes_command::CONFLICT_TOOL
+}
+
+/// The status-line badge for waiting field-note proposals.
+fn field_note_badge(n: usize) -> Option<String> {
+    match n {
+        0 => None,
+        1 => Some("   ·   1 field-note proposal (/notes)".to_string()),
+        n => Some(format!("   ·   {n} field-note proposals (/notes)")),
+    }
 }
 
 /// The approval prompt's key line. Enter denies, and says so.
@@ -4605,6 +4680,71 @@ mod tests {
             app.transcript.last(),
             Some(ChatLine::Info(t)) if t == "Draft: Fix the average"
         ));
+    }
+
+    fn note_modal(id: u64, value: &str) -> (ModalRequest, oneshot::Receiver<UserResponse>) {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let request = PermissionRequest {
+            tool_name: notes_command::REVIEW_TOOL.to_string(),
+            action: ActionKind::Internal,
+            target: PermissionTarget::Other(format!("field note #{id}: vm.address")),
+            arguments_preview: serde_json::json!({ "id": id, "value": value }),
+            preview: Some(format!("vm.address = {value}\nuncited")),
+            diff: None,
+        };
+        (ModalRequest { request, reply_tx }, reply_rx)
+    }
+
+    #[test]
+    fn the_field_note_modal_shows_its_keys_and_no_always_allow() {
+        let (modal, _rx) = note_modal(3, "10.0.0.5");
+        assert!(!offer_always_allow(&modal.request));
+        assert!(!takes_a_note(&modal.request));
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal.draw(|frame| render_permission_modal(frame, &modal.request)).unwrap();
+        let rendered = render_to_string(&terminal);
+        assert!(rendered.contains("[y] Approve") && rendered.contains("[r] Reject"), "{rendered}");
+        assert!(rendered.contains("[e] Edit value") && rendered.contains("Leave queued"), "{rendered}");
+        assert!(!rendered.contains("Always"), "{rendered}");
+    }
+
+    #[test]
+    fn r_rejects_a_field_note_and_nothing_else() {
+        let mut app = App::new(None, PlanMode::new());
+        let (modal, mut rx) = note_modal(3, "10.0.0.5");
+        app.open_permission(modal);
+        app.reject_field_note();
+        assert!(app.pending_permission.is_none());
+        assert_eq!(rx.try_recv().unwrap(), UserResponse::Deny(Some(notes_command::REJECT_NOTE.into())));
+        // On a tool approval, `r` does nothing.
+        let (modal, mut rx) = modal_request();
+        app.open_permission(modal);
+        app.reject_field_note();
+        assert!(app.pending_permission.is_some());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn e_on_a_field_note_prefills_an_approve_command() {
+        let mut app = App::new(None, PlanMode::new());
+        let (modal, mut rx) = note_modal(3, "10.0.0.5");
+        app.open_permission(modal);
+        assert!(!app.edit_commit_message(), "not a commit");
+        assert!(app.edit_field_note());
+        assert_eq!(rx.try_recv().unwrap(), UserResponse::Deny(Some(notes_command::EDIT_NOTE.into())));
+        assert_eq!(app.input.lines().join("\n"), "/notes approve 3 10.0.0.5");
+    }
+
+    #[test]
+    fn the_badge_counts_proposals() {
+        assert_eq!(field_note_badge(0), None);
+        assert!(field_note_badge(1).unwrap().contains("1 field-note proposal (/notes)"));
+        assert!(field_note_badge(4).unwrap().contains("4 field-note proposals"));
+        let mut app = App::new(None, PlanMode::new());
+        app.handle_agent_event(AgentEvent::FieldNoteProposals(2));
+        let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        terminal.draw(|frame| app.render(frame)).unwrap();
+        assert!(render_to_string(&terminal).contains("2 field-note proposals"));
     }
 
     #[test]

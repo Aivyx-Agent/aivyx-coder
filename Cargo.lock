@@ -216,6 +216,7 @@ dependencies = [
 name = "aivyx-core"
 version = "2.2.0"
 dependencies = [
+ "aivyx-fieldnotes",
  "aivyx-kvcache",
  "aivyx-llm",
  "aivyx-repomap",

@@ -125,6 +125,29 @@ pub struct RunReport<'a> {
     /// Whether this build confined the commands it ran (Landlock and
     /// seccomp; `false` on macOS). Audit 2026-11-14, M1.
     pub sandboxed: bool,
+    /// Field-note proposals for this project's targets waiting for the
+    /// operator when the run ended (never their values).
+    pub field_note_proposals: &'a [PendingNote],
+}
+
+/// One field-note proposal still in the queue, as the report lists it:
+/// which fact, and whether the value was seen in a tool output. Never the
+/// value itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PendingNote {
+    pub id: u64,
+    pub target: String,
+    pub key: String,
+    pub cited: bool,
+}
+
+/// The notice line for proposals left in the queue, if any.
+pub fn pending_notes_line(pending: &[PendingNote]) -> Option<String> {
+    match pending.len() {
+        0 => None,
+        1 => Some("1 field-note proposal waits for you: `aivyx-coder notes queue`".to_string()),
+        n => Some(format!("{n} field-note proposals wait for you: `aivyx-coder notes queue`")),
+    }
 }
 
 /// The JSON shape: `RunReport` flattened, with the read-only files that
@@ -155,6 +178,7 @@ struct ReportJson<'a> {
     /// Files in `read_only_paths` that changed anyway (a command can change
     /// what the file tools may not).
     read_only_touched: Vec<&'a str>,
+    field_note_proposals: &'a [PendingNote],
 }
 
 /// How many changed files the notice names before "and N more".
@@ -276,6 +300,7 @@ impl RunReport<'_> {
                 .filter(|f| f.read_only)
                 .map(|f| f.path.as_str())
                 .collect(),
+            field_note_proposals: self.field_note_proposals,
         };
         serde_json::to_string_pretty(&json).expect("a RunReport always serializes")
     }
@@ -373,8 +398,17 @@ mod tests {
     }
 
     #[test]
+    fn pending_notes_line_counts_them() {
+        let one = PendingNote { id: 1, target: "a".into(), key: "b".into(), cited: false };
+        assert_eq!(pending_notes_line(&[]), None);
+        assert!(pending_notes_line(std::slice::from_ref(&one)).unwrap().starts_with("1 field-note proposal waits"));
+        assert!(pending_notes_line(&[one.clone(), one]).unwrap().starts_with("2 field-note proposals wait"));
+    }
+
+    #[test]
     fn the_report_serializes_every_field() {
         let checks = [FinalCheck { name: "clippy".into(), passed: true, warnings: 3, output: String::new() }];
+        let notes = [PendingNote { id: 4, target: "vm".into(), key: "address".into(), cited: true }];
         let files = [
             file("src/main.rs", "modified", 10, 2, false),
             file("BRIEF.md", "modified", 1, 1, true),
@@ -403,9 +437,14 @@ mod tests {
             checkpoints: 30,
             checkpoint_failures: 1,
             sandboxed: true,
+            field_note_proposals: &notes,
         };
         let json: serde_json::Value = serde_json::from_str(&report.to_json()).unwrap();
         assert_eq!(json["report_version"], 2);
+        assert_eq!(
+            json["field_note_proposals"][0],
+            serde_json::json!({"id": 4, "target": "vm", "key": "address", "cited": true})
+        );
         let with_userinfo = RunReport { base_url: "http://user:secret@llama:8080/v1", ..report };
         let json_userinfo: serde_json::Value =
             serde_json::from_str(&with_userinfo.to_json()).unwrap();

@@ -4,6 +4,7 @@
 aivyx-coder [FLAGS]
 aivyx-coder pack <install|use|off|list|remove|check|inspect> …
 aivyx-coder secret <set|list|bind|remove> …
+aivyx-coder notes <list|show|add|set|rm|expiry|queue|approve|reject|export|import> …
 ```
 
 Run it from the project you want to work on: the current directory is the
@@ -179,8 +180,9 @@ Print the version and exit.
 
 `aivyx-coder pack …` manages config packs — see [Packs](../guide/16-packs.md).
 `aivyx-coder secret …` manages secret handles — see
-[Secrets](../guide/17-secrets.md). Neither starts a model or a session, and
-neither creates `config.toml`.
+[Secrets](../guide/17-secrets.md). `aivyx-coder notes …` manages field
+notes — see [Field notes](../guide/18-field-notes.md). None of them starts a
+model or a session, and none creates `config.toml`.
 
 ### `pack install`
 
@@ -257,3 +259,73 @@ secret may be used, keeping its value. An unknown name is an error.
 
 `aivyx-coder secret remove <name>` — deletes a secret and its value. An
 unknown name is an error (exit status non-zero).
+
+### `notes list`
+
+`aivyx-coder notes list` — one line per target: its name, kind, how many
+facts it has and how many are stale, then how many proposals are waiting.
+
+### `notes show`
+
+`aivyx-coder notes show <target>` — the target's description and each fact
+with its value, where it came from (you, the agent with the tool it was
+cited from, or an import), the date it was last checked and when it goes
+stale.
+
+### `notes add`
+
+`aivyx-coder notes add <target> [--kind <kind>] [--description <text>]
+[--ttl-days <n>]` — adds a target, or changes an existing one's kind,
+description and default expiry (facts kept). Kinds: `host`, `service`,
+`repo`, `api`, `device`, `other` (the default). New facts go stale after 90
+days unless `--ttl-days` says otherwise.
+
+### `notes set`
+
+`aivyx-coder notes set <target> <key> <value>` — sets a fact on an existing
+target. A value that contains one of your secrets is refused; store a
+`{{secret:NAME}}` handle instead.
+
+### `notes rm`
+
+`aivyx-coder notes rm <target> <key>` removes one fact.
+`aivyx-coder notes rm <target> [--yes]` removes a whole target with its facts
+and pending proposals; it asks first unless `--yes` (with no terminal to
+ask, it doesn't remove).
+
+### `notes expiry`
+
+`aivyx-coder notes expiry <target> <key> (--days <n> | --never)` — when the
+fact goes stale. A stale fact is still shown to the agent, marked as stale.
+
+### `notes queue`
+
+`aivyx-coder notes queue` — the agent's proposals waiting for you: number,
+`target.key = value`, whether the value was **cited** (seen in a recent
+tool output in that session, with the tool) or uncited, any injection
+flags, the agent's reason and the current value if the fact exists.
+
+### `notes approve`
+
+`aivyx-coder notes approve <id> [--value <v>] [--force]` — makes the
+proposal a fact (with `--value`, your edited value). If the fact changed or
+was removed since the proposal, it shows the proposed and current values and
+asks; `--force` approves without asking. Declining, or no terminal to ask,
+leaves the proposal in the queue and exits non-zero.
+
+### `notes reject`
+
+`aivyx-coder notes reject <id>` — drops the proposal.
+
+### `notes export`
+
+`aivyx-coder notes export [--target <t>]…` — prints the targets and facts
+(all, or the named ones) as TOML. Proposals are not exported.
+
+### `notes import`
+
+`aivyx-coder notes import <file> [--yes]` — imports an export from
+aivyx-coder or Aivyx PA (at most 1 MiB). It prints what would change (new
+targets with their kind, description and expiry; added and changed facts)
+and asks unless `--yes`. Existing targets keep their kind and description;
+imported facts keep their check and expiry dates.

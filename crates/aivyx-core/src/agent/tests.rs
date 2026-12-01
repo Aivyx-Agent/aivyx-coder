@@ -11583,3 +11583,188 @@ fn only_the_status_line_says_whether_a_command_passed() {
     assert!(!command_reported_success("lint step (success)\nexit status: 1 (failed)\n"));
     assert!(!command_reported_success(""));
 }
+
+// ---- /notes: reviewing field-note proposals ----
+
+mod notes_review {
+    use super::*;
+    use crate::notes_command::{CONFLICT_TOOL, EDIT_NOTE, FieldNotesAccess, REJECT_NOTE, REVIEW_TOOL};
+    use aivyx_fieldnotes::{MemoryStore, NotesStore, Op, TargetKind, Visibility, now_secs};
+
+    fn none() -> aivyx_secrets::Scrubber {
+        aivyx_secrets::Scrubber::default()
+    }
+
+    async fn store_with(target_facts: &[(&str, &str, &str)]) -> Arc<MemoryStore> {
+        let store = Arc::new(MemoryStore::default());
+        for (target, key, value) in target_facts {
+            store
+                .apply(
+                    Op::UpsertTarget { name: (*target).into(), kind: TargetKind::Host, description: None, default_ttl_days: None },
+                    &none(),
+                    1,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            store
+                .apply(Op::SetFact { target: (*target).into(), key: (*key).into(), value: (*value).into() }, &none(), 1)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        store
+    }
+
+    async fn propose(store: &MemoryStore, target: &str, key: &str, value: &str) {
+        aivyx_fieldnotes::tool::run_propose(
+            store,
+            &aivyx_fieldnotes::CitationLog::default(),
+            &Visibility::All,
+            &none(),
+            &serde_json::json!({ "target": target, "key": key, "value": value }),
+            "s",
+            now_secs(),
+        )
+        .await
+        .unwrap();
+    }
+
+    /// An agent with field notes for `vm` only, and `replies` scripted.
+    fn agent(
+        store: Arc<MemoryStore>,
+        replies: Vec<UserResponse>,
+    ) -> (Agent, Arc<ScriptedPrompter>, UnboundedReceiver<AgentEvent>) {
+        let llm: Arc<dyn LlmBackend> = Arc::new(MockBackend::new(vec![]));
+        let executor = ToolExecutor::new(ToolRegistry::new(), Arc::new(AllowAllGate), Arc::new(NoopConfiner));
+        let (tx, rx) = unbounded_channel();
+        let mut agent = Agent::new(llm, executor, "system", AgentConfig::default(),
+            Arc::default(), PlanMode::new(), AutonomousMode::new(), tx);
+        let prompter = Arc::new(ScriptedPrompter { replies: Mutex::new(replies.into()), seen: Mutex::default() });
+        agent.set_command_prompter(prompter.clone());
+        agent.set_field_notes(FieldNotesAccess {
+            store,
+            visible: Visibility::Only(vec!["vm".into()]),
+            secrets: None,
+        });
+        (agent, prompter, rx)
+    }
+
+    fn infos_and_counts(rx: &mut UnboundedReceiver<AgentEvent>) -> (Vec<String>, Vec<usize>) {
+        let (mut infos, mut counts) = (Vec::new(), Vec::new());
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                AgentEvent::Info(t) => infos.push(t),
+                AgentEvent::FieldNoteProposals(n) => counts.push(n),
+                _ => {}
+            }
+        }
+        (infos, counts)
+    }
+
+    #[tokio::test]
+    async fn review_approves_rejects_and_leaves_and_never_shows_other_targets() {
+        let store = store_with(&[("vm", "user", "ubuntu"), ("lab", "user", "root")]).await;
+        propose(&store, "vm", "address", "10.0.0.5").await;
+        propose(&store, "vm", "port", "22").await;
+        propose(&store, "vm", "os", "ubuntu").await;
+        propose(&store, "lab", "address", "10.0.0.9").await;
+        let (mut agent, prompter, mut rx) = agent(
+            store.clone(),
+            vec![UserResponse::Allow, UserResponse::Deny(Some(REJECT_NOTE.into())), UserResponse::Deny(None)],
+        );
+        agent.run_turn("/notes".into(), Path::new("/"), CancellationToken::new()).await.unwrap();
+
+        let seen = prompter.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 3, "only vm's proposals are reviewed");
+        assert!(seen.iter().all(|r| r.tool_name == REVIEW_TOOL));
+        assert!(seen[0].preview.as_ref().unwrap().contains("vm.address = 10.0.0.5"));
+        let nb = store.load().await.unwrap();
+        assert_eq!(nb.targets["vm"].facts["address"].value, "10.0.0.5");
+        assert!(!nb.targets["vm"].facts.contains_key("port"));
+        let left: Vec<_> = nb.queue.iter().map(|p| format!("{}.{}", p.target, p.key)).collect();
+        assert_eq!(left, ["vm.os", "lab.address"]);
+        let (infos, counts) = infos_and_counts(&mut rx);
+        assert!(infos.iter().any(|t| t.contains("1 approved, 1 rejected, 1 left")), "{infos:?}");
+        assert_eq!(counts.last(), Some(&1), "the badge counts vm's only");
+    }
+
+    #[tokio::test]
+    async fn a_conflict_asks_again_and_only_yes_forces_it() {
+        let store = store_with(&[("vm", "user", "ubuntu")]).await;
+        propose(&store, "vm", "user", "root").await;
+        store
+            .apply(Op::SetFact { target: "vm".into(), key: "user".into(), value: "admin".into() }, &none(), 2)
+            .await
+            .unwrap()
+            .unwrap();
+        // First review: approve, then decline the "approve anyway?".
+        let (mut a, prompter, _rx) = agent(store.clone(), vec![UserResponse::Allow, UserResponse::Deny(None)]);
+        a.run_turn("/notes".into(), Path::new("/"), CancellationToken::new()).await.unwrap();
+        let seen = prompter.seen.lock().unwrap().clone();
+        assert_eq!(seen[1].tool_name, CONFLICT_TOOL);
+        let preview = seen[1].preview.clone().unwrap();
+        assert!(preview.contains("proposed: root") && preview.contains("current:  admin"), "{preview}");
+        assert_eq!(store.load().await.unwrap().targets["vm"].facts["user"].value, "admin");
+        // Second: approve and say yes.
+        let (mut b, _p, _rx) = agent(store.clone(), vec![UserResponse::Allow, UserResponse::Allow]);
+        b.run_turn("/notes".into(), Path::new("/"), CancellationToken::new()).await.unwrap();
+        let nb = store.load().await.unwrap();
+        assert_eq!(nb.targets["vm"].facts["user"].value, "root");
+        assert!(nb.queue.is_empty());
+    }
+
+    #[tokio::test]
+    async fn edit_stops_the_review() {
+        let store = store_with(&[("vm", "user", "ubuntu")]).await;
+        propose(&store, "vm", "a", "1").await;
+        propose(&store, "vm", "b", "2").await;
+        let (mut a, prompter, mut rx) = agent(store.clone(), vec![UserResponse::Deny(Some(EDIT_NOTE.into()))]);
+        a.run_turn("/notes".into(), Path::new("/"), CancellationToken::new()).await.unwrap();
+        assert_eq!(prompter.seen.lock().unwrap().len(), 1);
+        assert_eq!(store.load().await.unwrap().queue.len(), 2);
+        let (infos, _) = infos_and_counts(&mut rx);
+        assert!(infos.iter().any(|t| t.contains("0 approved, 0 rejected, 2 left")), "{infos:?}");
+    }
+
+    #[tokio::test]
+    async fn approve_and_reject_by_number_only_for_this_projects_targets() {
+        let store = store_with(&[("vm", "user", "ubuntu"), ("lab", "user", "root")]).await;
+        propose(&store, "vm", "address", "10.0.0.5").await;
+        propose(&store, "lab", "address", "10.0.0.9").await;
+        let (mut a, _p, mut rx) = agent(store.clone(), vec![]);
+        a.run_turn("/notes approve 1 10.0.0.6".into(), Path::new("/"), CancellationToken::new()).await.unwrap();
+        a.run_turn("/notes reject 2".into(), Path::new("/"), CancellationToken::new()).await.unwrap();
+        let nb = store.load().await.unwrap();
+        assert_eq!(nb.targets["vm"].facts["address"].value, "10.0.0.6");
+        assert_eq!(nb.queue.len(), 1, "lab's proposal is not this project's to reject");
+        let (infos, _) = infos_and_counts(&mut rx);
+        assert!(infos.iter().any(|t| t.contains("No proposal #2")), "{infos:?}");
+    }
+
+    #[tokio::test]
+    async fn without_a_grant_notes_says_so_and_asks_nothing() {
+        let llm: Arc<dyn LlmBackend> = Arc::new(MockBackend::new(vec![]));
+        let executor = ToolExecutor::new(ToolRegistry::new(), Arc::new(AllowAllGate), Arc::new(NoopConfiner));
+        let (tx, mut rx) = unbounded_channel();
+        let mut agent = Agent::new(llm, executor, "system", AgentConfig::default(),
+            Arc::default(), PlanMode::new(), AutonomousMode::new(), tx);
+        let prompter = Arc::new(ScriptedPrompter { replies: Mutex::default(), seen: Mutex::default() });
+        agent.set_command_prompter(prompter.clone());
+        agent.run_turn("/notes".into(), Path::new("/"), CancellationToken::new()).await.unwrap();
+        assert!(prompter.seen.lock().unwrap().is_empty());
+        let (infos, counts) = infos_and_counts(&mut rx);
+        assert!(infos.iter().any(|t| t.contains("No field-note targets are granted")), "{infos:?}");
+        assert!(counts.is_empty(), "no badge without field notes");
+    }
+
+    #[tokio::test]
+    async fn the_report_lists_pending_proposals_without_values() {
+        let store = store_with(&[("vm", "user", "ubuntu")]).await;
+        propose(&store, "vm", "address", "10.0.0.5").await;
+        let (a, _p, _rx) = agent(store, vec![]);
+        let pending = a.pending_field_notes().await;
+        assert_eq!(pending.len(), 1);
+        assert_eq!((pending[0].target.as_str(), pending[0].key.as_str(), pending[0].cited), ("vm", "address", false));
+    }
+}

@@ -10,6 +10,28 @@ aivyx-coder --report <PATH>
 aivyx-coder --resume <N>
 aivyx-coder --setup
 aivyx-coder --verbose
+aivyx-coder notes add --description <DESCRIPTION>
+aivyx-coder notes add --kind <KIND>
+aivyx-coder notes add --ttl-days <DAYS>
+aivyx-coder notes add <target>
+aivyx-coder notes approve --force
+aivyx-coder notes approve --value <VALUE>
+aivyx-coder notes approve <id>
+aivyx-coder notes expiry --days <N>
+aivyx-coder notes expiry --never
+aivyx-coder notes expiry <key>
+aivyx-coder notes expiry <target>
+aivyx-coder notes export --target <TARGET>
+aivyx-coder notes import --yes
+aivyx-coder notes import <file>
+aivyx-coder notes reject <id>
+aivyx-coder notes rm --yes
+aivyx-coder notes rm <key>
+aivyx-coder notes rm <target>
+aivyx-coder notes set <key>
+aivyx-coder notes set <target>
+aivyx-coder notes set <value>
+aivyx-coder notes show <target>
 aivyx-coder pack check <dir>
 aivyx-coder pack inspect --allow-untrusted
 aivyx-coder pack inspect <file>

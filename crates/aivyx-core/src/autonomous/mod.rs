@@ -470,7 +470,11 @@ async fn finish(
         }
     }
     facts.changed = agent.changed_since_run_start(&run.read_only_paths).await;
-    let notice = notice_with_facts(&notice, &facts);
+    let pending_notes = agent.pending_field_notes().await;
+    let mut notice = notice_with_facts(&notice, &facts);
+    if let Some(line) = crate::run_facts::pending_notes_line(&pending_notes) {
+        notice = format!("{notice}\n{line}");
+    }
     if let Some(path) = &run.report {
         let (checkpoints, checkpoint_failures) = agent.checkpoints_since_run_start();
         let report = RunReport {
@@ -494,6 +498,7 @@ async fn finish(
             checkpoints,
             checkpoint_failures,
             sandboxed: aivyx_sandbox::has_sandbox(),
+            field_note_proposals: &pending_notes,
         };
         if let Err(err) = write_report(path, &report.to_json()) {
             agent.notify(format!("couldn't write the --report file {}: {err}", path.display()));

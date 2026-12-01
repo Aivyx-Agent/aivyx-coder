@@ -14,6 +14,7 @@ mod locked_file;
 mod notes_store;
 mod packs;
 mod routing;
+mod notes_cli;
 mod secret_cli;
 mod secret_store;
 mod setup_wizard;
@@ -939,6 +940,12 @@ enum Command {
         #[command(subcommand)]
         action: secret_cli::SecretAction,
     },
+    /// Field notes: the facts about your hosts and services the agent may
+    /// read, and the proposals it made for you to approve.
+    Notes {
+        #[command(subcommand)]
+        action: notes_cli::NotesAction,
+    },
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -1305,6 +1312,10 @@ async fn run_main(cli: Cli, headless: bool) -> anyhow::Result<()> {
     // `secret …` talks to the secret store only: no model, no session.
     if let Some(Command::Secret { action }) = cli.command {
         return secret_cli::run(action).await;
+    }
+    // `notes …` talks to the field-notes file only: no model, no session.
+    if let Some(Command::Notes { action }) = cli.command {
+        return notes_cli::run(action).await;
     }
 
     let run_stop = headless.then(CancellationToken::new);
