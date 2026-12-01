@@ -365,56 +365,10 @@ impl ToolExecutor {
         call: &ToolCall,
         cwd: &Path,
     ) -> Result<Option<aivyx_secrets::Resolved>, String> {
-        let names = aivyx_secrets::find_handles(&call.arguments)
-            .map_err(|e| aivyx_secrets::Refusal::Malformed(e.to_string()).to_string())?;
-        let mut fetched = std::collections::HashMap::new();
-        let mut infos = Vec::new();
-        if let Some(store) = &self.secrets {
-            infos = match store.list().await {
-                Ok(infos) => infos,
-                Err(_) => {
-                    // Fail closed with no error text (a backend could quote
-                    // a value); not "no secret named", which would mislead.
-                    tracing::warn!("secret store: listing failed");
-                    return Err(format!(
-                        "secret store: listing failed (needed for {})",
-                        names.join(", ")
-                    ));
-                }
-            };
-            // Tool binding first, from the metadata alone: a call that will
-            // be refused on it never reads a value.
-            for name in &names {
-                if let Some(info) = infos.iter().find(|i| &i.name == name)
-                    && !info.binding.allows_tool(&call.name)
-                {
-                    let refusal = aivyx_secrets::Refusal::Tool {
-                        name: name.clone(),
-                        tool: call.name.clone(),
-                        bound_here: aivyx_secrets::substitute::bound_here(&infos, &call.name),
-                    };
-                    tracing::info!(tool = %call.name, secret = ?refusal.secret(), reason = refusal.reason(), "secret refused");
-                    return Err(refusal.to_string());
-                }
-            }
-            for name in &names {
-                if !infos.iter().any(|i| &i.name == name) {
-                    continue;
-                }
-                match store.get(name).await {
-                    Ok(Some(entry)) => {
-                        fetched.insert(name.clone(), entry);
-                    }
-                    Ok(None) => {}
-                    Err(_) => {
-                        // The error's text is not logged or shown: a
-                        // backend could quote what it read.
-                        tracing::warn!(secret = %name, "secret store: read failed");
-                        return Err(format!("secret store: reading `{name}` failed"));
-                    }
-                }
-            }
-        }
+        let result = resolve_with_store(self.secrets.as_ref(), &call.arguments, &call.name, |v| {
+            tool.secret_target(v, cwd)
+        })
+        .await;
         if let Some(notes) = &self.secret_notes
             && let Some(note) = notes()
         {
@@ -423,30 +377,7 @@ impl ToolExecutor {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(note);
         }
-        let pairs: Vec<(&str, &str)> = fetched
-            .iter()
-            .map(|(n, (_, v))| (n.as_str(), v.expose()))
-            .collect();
-        let refusal_scrub = aivyx_secrets::Scrubber::new(&pairs);
-        use aivyx_secrets::Refusal;
-        let refusal = match aivyx_secrets::resolve(&call.arguments, &call.name, &fetched, |v| {
-            tool.secret_target(v, cwd)
-        }) {
-            Ok(r) => return Ok(r),
-            Err(Refusal::Unknown { name, tool, .. }) => Refusal::Unknown {
-                bound_here: aivyx_secrets::substitute::bound_here(&infos, &tool),
-                name,
-                tool,
-            },
-            Err(Refusal::Tool { name, tool, .. }) => Refusal::Tool {
-                bound_here: aivyx_secrets::substitute::bound_here(&infos, &tool),
-                name,
-                tool,
-            },
-            Err(other) => other,
-        };
-        tracing::info!(tool = %call.name, secret = ?refusal.secret(), reason = refusal.reason(), "secret refused");
-        Err(refusal_scrub.scrub_str(&refusal.to_string()))
+        result
     }
 
     /// The confiner this executor runs tool subprocesses under — so
@@ -907,9 +838,96 @@ impl ToolExecutor {
     }
 }
 
+/// Fetches the secret behind every handle in `input` from `store` (none =
+/// refuse) and resolves it for `tool_name`. The binding's tool list is
+/// checked from the metadata before any value is read. `Err` is the
+/// refusal text for the model (already scrubbed, never a value). Shared by
+/// the executor (the model's arguments) and tools that resolve handles in
+/// their own operator-configured input (`run_command`'s `env`).
+pub(crate) async fn resolve_with_store(
+    store: Option<&Arc<dyn aivyx_secrets::SecretStore>>,
+    input: &serde_json::Value,
+    tool_name: &str,
+    target_of: impl Fn(&serde_json::Value) -> Option<aivyx_secrets::SecretTarget>,
+) -> Result<Option<aivyx_secrets::Resolved>, String> {
+    let names = aivyx_secrets::find_handles(input)
+        .map_err(|e| aivyx_secrets::Refusal::Malformed(e.to_string()).to_string())?;
+    let mut fetched = std::collections::HashMap::new();
+    let mut infos = Vec::new();
+    if let Some(store) = store {
+        infos = match store.list().await {
+            Ok(infos) => infos,
+            Err(_) => {
+                // Fail closed with no error text (a backend could quote
+                // a value); not "no secret named", which would mislead.
+                tracing::warn!("secret store: listing failed");
+                return Err(format!(
+                    "secret store: listing failed (needed for {})",
+                    names.join(", ")
+                ));
+            }
+        };
+        // Tool binding first, from the metadata alone: a call that will
+        // be refused on it never reads a value.
+        for name in &names {
+            if let Some(info) = infos.iter().find(|i| &i.name == name)
+                && !info.binding.allows_tool(tool_name)
+            {
+                let refusal = aivyx_secrets::Refusal::Tool {
+                    name: name.clone(),
+                    tool: tool_name.to_string(),
+                    bound_here: aivyx_secrets::substitute::bound_here(&infos, tool_name),
+                };
+                tracing::info!(tool = %tool_name, secret = ?refusal.secret(), reason = refusal.reason(), "secret refused");
+                return Err(refusal.to_string());
+            }
+        }
+        for name in &names {
+            if !infos.iter().any(|i| &i.name == name) {
+                continue;
+            }
+            match store.get(name).await {
+                Ok(Some(entry)) => {
+                    fetched.insert(name.clone(), entry);
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    // The error's text is not logged or shown: a
+                    // backend could quote what it read.
+                    tracing::warn!(secret = %name, "secret store: read failed");
+                    return Err(format!("secret store: reading `{name}` failed"));
+                }
+            }
+        }
+    }
+    let pairs: Vec<(&str, &str)> = fetched
+        .iter()
+        .map(|(n, (_, v))| (n.as_str(), v.expose()))
+        .collect();
+    let refusal_scrub = aivyx_secrets::Scrubber::new(&pairs);
+    use aivyx_secrets::Refusal;
+    let refusal = match aivyx_secrets::resolve(input, tool_name, &fetched, target_of) {
+        Ok(r) => return Ok(r),
+        Err(Refusal::Unknown { name, tool, .. }) => Refusal::Unknown {
+            bound_here: aivyx_secrets::substitute::bound_here(&infos, &tool),
+            name,
+            tool,
+        },
+        Err(Refusal::Tool { name, tool, .. }) => Refusal::Tool {
+            bound_here: aivyx_secrets::substitute::bound_here(&infos, &tool),
+            name,
+            tool,
+        },
+        Err(other) => other,
+    };
+    tracing::info!(tool = %tool_name, secret = ?refusal.secret(), reason = refusal.reason(), "secret refused");
+    Err(refusal_scrub.scrub_str(&refusal.to_string()))
+}
+
+
 /// Re-wraps `err` with its message scrubbed (a tool error can quote the
 /// resolved arguments).
-fn scrub_error(scrubber: &aivyx_secrets::Scrubber, err: ToolError) -> ToolError {
+pub(crate) fn scrub_error(scrubber: &aivyx_secrets::Scrubber, err: ToolError) -> ToolError {
     if scrubber.is_empty() {
         return err;
     }

@@ -52,6 +52,7 @@ mcp_server.session_ttl_secs = 1800
 pack.trusted_publishers = []
 permissions.allowed_commands = []
 permissions.allowed_commands[].args: [string]
+permissions.allowed_commands[].env: {string}
 permissions.allowed_commands[].name: string
 permissions.allowed_commands[].program: string
 permissions.allowed_commands[].timeout_secs: integer?

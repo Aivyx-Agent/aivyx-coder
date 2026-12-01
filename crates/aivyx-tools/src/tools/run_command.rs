@@ -1,5 +1,7 @@
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::Arc;
 
 use aivyx_sandbox::{ActionKind, PermissionRequest, PermissionTarget};
 use aivyx_types::{ToolDefinition, ToolOutput};
@@ -24,11 +26,30 @@ struct RunCommandArgs {
 /// Always-Allow flow without waiting on Phase 5's real process sandboxing.
 pub struct RunCommandTool {
     commands: Vec<CommandSpec>,
+    /// Operator-configured environment per command name; values may hold
+    /// `{{secret:NAME}}` handles, resolved on each call.
+    env: HashMap<String, BTreeMap<String, String>>,
+    secrets: Option<Arc<dyn aivyx_secrets::SecretStore>>,
 }
 
 impl RunCommandTool {
     pub fn new(commands: Vec<CommandSpec>) -> Self {
-        Self { commands }
+        Self { commands, env: HashMap::new(), secrets: None }
+    }
+
+    /// The environment each command (by name) runs with.
+    #[must_use]
+    pub fn with_env(mut self, env: HashMap<String, BTreeMap<String, String>>) -> Self {
+        self.env = env;
+        self
+    }
+
+    /// Where `{{secret:NAME}}` handles in a command's `env` are resolved
+    /// from. Without it a handle is refused.
+    #[must_use]
+    pub fn with_secrets(mut self, store: Arc<dyn aivyx_secrets::SecretStore>) -> Self {
+        self.secrets = Some(store);
+        self
     }
 
     fn find(&self, name: &str) -> Result<&CommandSpec, ToolError> {
@@ -116,9 +137,37 @@ impl Tool for RunCommandTool {
             .map_err(|err| ToolError::InvalidArguments(err.to_string()))?;
         let spec = self.find(&args.command)?;
 
+        // The operator's `env` for this command. Handles resolve here, per
+        // call and never cached, against this command's name; a refusal
+        // never starts the child. A command with no handle never reads the
+        // store.
+        let mut env = self.env.get(&spec.name).cloned().unwrap_or_default();
+        let mut scrubber = aivyx_secrets::Scrubber::default();
+        let mut used = Vec::new();
+        let env_json = json!(env);
+        if aivyx_secrets::contains_handle(&env_json) {
+            let name = spec.name.clone();
+            match crate::resolve_with_store(self.secrets.as_ref(), &env_json, self.name(), |_| {
+                Some(aivyx_secrets::SecretTarget::Command(name.clone()))
+            })
+            .await
+            {
+                Ok(Some(resolved)) => {
+                    if let Ok(values) = serde_json::from_value(resolved.input) {
+                        env = values;
+                    }
+                    used = resolved.used;
+                    scrubber = resolved.scrubber;
+                }
+                Ok(None) => {}
+                Err(refusal) => return Ok(ToolOutput::Denied(refusal)),
+            }
+        }
+
         let mut command = tokio::process::Command::new(&spec.program);
         command
             .args(&spec.args)
+            .envs(&env)
             .current_dir(&ctx.cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -126,13 +175,34 @@ impl Tool for RunCommandTool {
             .kill_on_drop(true);
         let command = ctx.confiner.confine(command);
 
-        run_noting_sandbox(command, spec.timeout, ctx.cancellation.clone()).await
+        let result = run_noting_sandbox(command, spec.timeout, ctx.cancellation.clone()).await;
+        drop(env);
+        if used.is_empty() {
+            return result;
+        }
+        // The value was sent whether or not the command succeeded.
+        tracing::info!(tool = %self.name(), command = %spec.name, secrets = ?used, "secret used");
+        if let Some(store) = &self.secrets {
+            for name in &used {
+                // Best-effort bookkeeping.
+                let _ = store.touch(name).await;
+            }
+        }
+        // Whatever the command printed, or the tool says about its
+        // failure, may quote the value.
+        match result {
+            Ok(ToolOutput::Ok(s)) => Ok(ToolOutput::Ok(scrubber.scrub_str(&s))),
+            Ok(ToolOutput::Error(s)) => Ok(ToolOutput::Error(scrubber.scrub_str(&s))),
+            Ok(ToolOutput::Denied(s)) => Ok(ToolOutput::Denied(scrubber.scrub_str(&s))),
+            Err(e) => Err(crate::scrub_error(&scrubber, e)),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
     use std::time::Duration;
 
     #[test]
@@ -159,6 +229,156 @@ mod tests {
             cancellation: tokio_util::sync::CancellationToken::new(),
         };
         tool.execute(json!({ "command": command }), &ctx).await
+    }
+
+    const VALUE: &str = "s3cr3t-value-123";
+
+    async fn store_with(bound: aivyx_secrets::Binding) -> Arc<aivyx_secrets::MemoryStore> {
+        use aivyx_secrets::SecretStore as _;
+        let store = Arc::new(aivyx_secrets::MemoryStore::default());
+        store
+            .set("tok", aivyx_secrets::SecretValue::new(VALUE.to_string()).unwrap(), bound)
+            .await
+            .unwrap();
+        store
+    }
+
+    fn binding(commands: &[&str]) -> aivyx_secrets::Binding {
+        aivyx_secrets::Binding {
+            tools: vec!["run_command".to_string()],
+            commands: commands.iter().map(|s| (*s).to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// `show` and `other` both run `script` with `TOKEN = {{secret:tok}}`.
+    fn env_tool(script: &str, store: Option<Arc<aivyx_secrets::MemoryStore>>) -> RunCommandTool {
+        let env: std::collections::BTreeMap<String, String> =
+            [("TOKEN".to_string(), "{{secret:tok}}".to_string())].into();
+        let mut tool = RunCommandTool::new(vec![
+            spec("show", "sh", &["-c", script], Duration::from_secs(5)),
+            spec("other", "sh", &["-c", script], Duration::from_secs(5)),
+        ])
+        .with_env(
+            [("show".to_string(), env.clone()), ("other".to_string(), env)].into(),
+        );
+        if let Some(store) = store {
+            tool = tool.with_secrets(store);
+        }
+        tool
+    }
+
+    fn marker() -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ran").display().to_string();
+        (dir, path)
+    }
+
+    #[tokio::test]
+    async fn an_env_handle_reaches_the_child_and_the_model_sees_the_handle() {
+        use aivyx_secrets::SecretStore as _;
+        let store = store_with(binding(&["show"])).await;
+        let tool = env_tool("printenv TOKEN", Some(store.clone()));
+
+        let ToolOutput::Ok(text) = run_tool(&tool, "show").await.unwrap() else {
+            panic!("expected Ok output")
+        };
+        assert!(text.contains("{{secret:tok}}"), "{text}");
+        assert!(!text.contains(VALUE), "{text}");
+        let infos = store.list().await.unwrap();
+        assert!(infos[0].last_used.is_some(), "touch bookkeeping");
+    }
+
+    #[tokio::test]
+    async fn a_command_the_binding_does_not_name_is_refused_and_never_starts() {
+        let (_dir, mark) = marker();
+        let store = store_with(binding(&["show"])).await;
+        let tool = env_tool(&format!("touch {mark}; printenv TOKEN"), Some(store));
+
+        let ToolOutput::Denied(msg) = run_tool(&tool, "other").await.unwrap() else {
+            panic!("expected Denied")
+        };
+        assert!(msg.contains("tok"), "{msg}");
+        assert!(!msg.contains(VALUE), "{msg}");
+        assert!(!std::path::Path::new(&mark).exists(), "child must not start");
+    }
+
+    #[tokio::test]
+    async fn a_handle_with_no_store_is_refused_and_never_starts() {
+        let (_dir, mark) = marker();
+        let tool = env_tool(&format!("touch {mark}; printenv TOKEN"), None);
+
+        let ToolOutput::Denied(msg) = run_tool(&tool, "show").await.unwrap() else {
+            panic!("expected Denied")
+        };
+        assert!(msg.contains("tok"), "{msg}");
+        assert!(!std::path::Path::new(&mark).exists(), "child must not start");
+    }
+
+    #[tokio::test]
+    async fn a_secret_not_bound_to_run_command_is_refused() {
+        let (_dir, mark) = marker();
+        let store = store_with(aivyx_secrets::Binding {
+            tools: vec!["web_fetch".to_string()],
+            ..Default::default()
+        })
+        .await;
+        let tool = env_tool(&format!("touch {mark}"), Some(store));
+
+        assert!(matches!(run_tool(&tool, "show").await.unwrap(), ToolOutput::Denied(_)));
+        assert!(!std::path::Path::new(&mark).exists());
+    }
+
+    #[tokio::test]
+    async fn the_values_echo_on_stderr_or_in_a_failure_is_scrubbed() {
+        let store = store_with(binding(&["show"])).await;
+        let tool = env_tool("echo \"leak $TOKEN\" >&2; exit 3", Some(store));
+
+        let ToolOutput::Ok(text) = run_tool(&tool, "show").await.unwrap() else {
+            panic!("expected Ok output")
+        };
+        assert!(text.contains("exit status: 3"), "{text}");
+        assert!(text.contains("leak {{secret:tok}}"), "{text}");
+        assert!(!text.contains(VALUE), "{text}");
+    }
+
+    #[tokio::test]
+    async fn the_values_echo_in_a_timeout_message_is_scrubbed() {
+        let store = store_with(binding(&["show"])).await;
+        let env: std::collections::BTreeMap<String, String> =
+            [("TOKEN".to_string(), "{{secret:tok}}".to_string())].into();
+        let tool = RunCommandTool::new(vec![spec(
+            "show",
+            "sh",
+            &["-c", "echo $TOKEN; sleep 10"],
+            Duration::from_millis(500),
+        )])
+        .with_env([("show".to_string(), env)].into())
+        .with_secrets(store);
+
+        let ToolError::ExecutionFailed(msg) = run_tool(&tool, "show").await.unwrap_err() else {
+            panic!("expected ExecutionFailed")
+        };
+        assert!(msg.contains("timed out"), "{msg}");
+        assert!(!msg.contains(VALUE), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn a_plain_env_value_passes_through_without_a_store() {
+        let env: std::collections::BTreeMap<String, String> =
+            [("MODE".to_string(), "plain-value".to_string())].into();
+        let tool = RunCommandTool::new(vec![spec(
+            "show",
+            "sh",
+            &["-c", "printenv MODE"],
+            Duration::from_secs(5),
+        )])
+        .with_env([("show".to_string(), env)].into());
+
+        let ToolOutput::Ok(text) = run_tool(&tool, "show").await.unwrap() else {
+            panic!("expected Ok output")
+        };
+        assert!(text.contains("plain-value"), "{text}");
     }
 
     #[tokio::test]

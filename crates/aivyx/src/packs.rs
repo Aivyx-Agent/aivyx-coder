@@ -977,7 +977,7 @@ pub fn consent_text(server: &McpServerConfig) -> String {
 fn pack_entry(command: &str) -> Option<AllowedCommand> {
     let mut words = command.split_whitespace().map(str::to_string);
     let program = words.next()?;
-    Some(AllowedCommand { name: command.to_string(), program, args: words.collect(), timeout_secs: None })
+    Some(AllowedCommand { name: command.to_string(), program, args: words.collect(), timeout_secs: None, env: Default::default() })
 }
 
 /// The user's own `allowed_commands` entry named `command`, when it runs
@@ -1638,6 +1638,7 @@ Then `read_fil` it, and `read_fil` again.
             program: "cargo".into(),
             args: vec!["nextest".into(), "run".into()],
             timeout_secs: None,
+            env: Default::default(),
         });
         apply_to_settings(&mut layer, &mut settings);
         assert_eq!(settings.permissions.allowed_commands.len(), 1);
@@ -1719,6 +1720,7 @@ Then `read_fil` it, and `read_fil` again.
             program: "cargo".into(),
             args: vec!["test".into()],
             timeout_secs: None,
+            env: Default::default(),
         };
         assert_eq!(consent_lines(&v, std::slice::from_ref(&same)), vec!["runs: cargo test"]);
         let mine = AllowedCommand { args: vec!["nextest".into(), "run".into()], ..same };

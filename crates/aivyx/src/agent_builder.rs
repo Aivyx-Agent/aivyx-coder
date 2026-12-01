@@ -203,6 +203,7 @@ pub(crate) fn auto_verification(
                     program: tests.program.clone(),
                     args: tests.args.clone(),
                     timeout_secs: Some(aivyx_core::test_detect::TEST_TIMEOUT_SECS),
+                    env: Default::default(),
                 }),
             })
         }
@@ -1014,8 +1015,33 @@ pub(crate) async fn build_agent(
     // Only registered when configured — an always-erroring tool offered to
     // the model would just be confusing noise for a project that hasn't
     // opted into any commands.
+    // Secret handles ({{secret:NAME}}) in tool-call arguments, and in an
+    // allowed command's `env`, resolve from the operator's store. Opening it
+    // touches nothing: the keyring is only probed when a call first needs a
+    // value, and the file-vault note is handed to the agent then
+    // (`ToolExecutor::take_secret_notice`).
+    let secret_store = crate::secret_store::store_dirs().map(|(config_dir, state_dir)| {
+        let store = Arc::new(crate::secret_store::CoderSecretStore::open(
+            &config_dir,
+            &state_dir,
+        ));
+        (
+            Arc::clone(&store) as Arc<dyn aivyx_secrets::SecretStore>,
+            store,
+        )
+    });
     if !command_specs.is_empty() {
-        registry.register(Arc::new(RunCommandTool::new(command_specs.clone())));
+        let mut run_command = RunCommandTool::new(command_specs.clone()).with_env(
+            allowed_commands
+                .iter()
+                .filter(|c| !c.env.is_empty())
+                .map(|c| (c.name.clone(), c.env.clone()))
+                .collect(),
+        );
+        if let Some((store, _)) = &secret_store {
+            run_command = run_command.with_secrets(Arc::clone(store));
+        }
+        registry.register(Arc::new(run_command));
     }
 
     // Registered only when persona learning + AGENTS.md loading are both
@@ -1491,16 +1517,7 @@ pub(crate) async fn build_agent(
     }
 
     let mut executor = ToolExecutor::new(registry, Arc::clone(&gate), Arc::clone(&confiner));
-    // Secret handles ({{secret:NAME}}) in tool-call arguments resolve from
-    // the operator's store. Opening it touches nothing: the keyring is only
-    // probed when a call first needs a value, and the file-vault note is
-    // handed to the agent then (`ToolExecutor::take_secret_notice`).
-    if let Some((config_dir, state_dir)) = crate::secret_store::store_dirs() {
-        let store = Arc::new(crate::secret_store::CoderSecretStore::open(
-            &config_dir,
-            &state_dir,
-        ));
-        let notes = Arc::clone(&store);
+    if let Some((store, notes)) = secret_store {
         executor = executor
             .with_secrets(store)
             .with_secret_notes(Arc::new(move || notes.take_note()));
@@ -2832,6 +2849,7 @@ tool_allowlist = []
             program: program.to_string(),
             args: args.iter().map(|a| a.to_string()).collect(),
             timeout_secs: None,
+            env: Default::default(),
         }
     }
 }

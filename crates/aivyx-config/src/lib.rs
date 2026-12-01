@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -1212,6 +1212,15 @@ impl Default for PermissionSettings {
     }
 }
 
+/// Whether `name` can be an environment variable name for a command.
+fn valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AllowedCommand {
     pub name: String,
@@ -1221,6 +1230,11 @@ pub struct AllowedCommand {
     /// Overrides the tool's default timeout for this command when set.
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    /// Environment variables set on the command. Values may contain
+    /// `{{secret:NAME}}`; the secret must be bound to `run_command` (and, with
+    /// `commands`, to this command's name).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
 }
 
 impl PermissionSettings {
@@ -1410,6 +1424,17 @@ impl Settings {
             return Err(<toml::de::Error as serde::de::Error>::custom(message));
         }
         let (mut settings, unknown) = parse_reporting::<Self>(raw)?;
+        for command in &settings.permissions.allowed_commands {
+            for key in command.env.keys() {
+                if !valid_env_name(key) {
+                    return Err(<toml::de::Error as serde::de::Error>::custom(format!(
+                        "allowed_commands `{}`: env key `{key}` is not a valid environment \
+                         variable name (letters, digits and `_`, not starting with a digit)",
+                        command.name
+                    )));
+                }
+            }
+        }
         let table = raw.parse::<toml::Table>()?;
         let deprecated = deprecated::resolve(&mut settings, &table);
         Ok((settings, unknown, deprecated))
@@ -3028,5 +3053,39 @@ mod tests {
         assert_eq!(table.keys().collect::<Vec<_>>(), vec!["backend"]);
         let header_only: toml::Table = toml::from_str(&minimal_config_text(None).unwrap()).unwrap();
         assert!(header_only.is_empty());
+    }
+    #[test]
+    fn allowed_command_env_round_trips_and_empty_env_is_not_written() {
+        let raw = r#"
+[[permissions.allowed_commands]]
+name = "deploy"
+program = "deploy.sh"
+env = { TOKEN = "{{secret:tok}}", MODE = "prod" }
+
+[[permissions.allowed_commands]]
+name = "test"
+program = "cargo"
+"#;
+        let (settings, _, _) = Settings::parse_with_warnings(raw).unwrap();
+        let [deploy, test] = &settings.permissions.allowed_commands[..] else {
+            panic!("two commands")
+        };
+        assert_eq!(deploy.env["TOKEN"], "{{secret:tok}}");
+        assert!(test.env.is_empty());
+        let written = toml::to_string(&settings).unwrap();
+        assert_eq!(written.matches("allowed_commands.env]").count(), 1, "{written}");
+        let (again, _, _) = Settings::parse_with_warnings(&written).unwrap();
+        assert_eq!(again.permissions.allowed_commands, settings.permissions.allowed_commands);
+    }
+
+    #[test]
+    fn an_env_key_that_is_not_a_variable_name_is_refused_at_load() {
+        for key in ["1BAD", "A-B", "A B", ""] {
+            let raw = format!(
+                "[[permissions.allowed_commands]]\nname = \"x\"\nprogram = \"y\"\nenv = {{ \"{key}\" = \"v\" }}\n"
+            );
+            let err = Settings::parse_with_warnings(&raw).unwrap_err().to_string();
+            assert!(err.contains("not a valid environment"), "{key}: {err}");
+        }
     }
 }
