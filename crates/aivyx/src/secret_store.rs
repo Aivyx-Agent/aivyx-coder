@@ -134,6 +134,8 @@ impl CoderSecretStore {
         mode: Mode,
         keyring: Box<dyn KeyringBackend>,
     ) -> Self {
+        // The lock in config_dir guards both files, so the two dirs are
+        // expected to belong to the same installation.
         CoderSecretStore {
             inner: Arc::new(Inner {
                 meta_path: config_dir.join(META_FILE),
@@ -291,7 +293,17 @@ fn keyring_entry(name: &str) -> Result<keyring::Entry, StoreError> {
 impl Inner {
     fn put_value(&self, name: &str, value: &str) -> Result<(), StoreError> {
         match self.mode {
-            Mode::Keyring => self.keyring.put(name, value),
+            Mode::Keyring => {
+                self.keyring.put(name, value)?;
+                // Drop a superseded plaintext copy from the vault.
+                if self.vault_path.exists() {
+                    let mut vault = read_vault(&self.vault_path)?;
+                    if vault.0.remove(name).is_some() {
+                        write_vault(&self.vault_path, &vault)?;
+                    }
+                }
+                Ok(())
+            }
             Mode::File => {
                 let mut vault = read_vault(&self.vault_path)?;
                 vault.0.insert(name.to_string(), value.to_string());
@@ -613,6 +625,22 @@ mod tests {
         assert_eq!(kr.get("new").await.unwrap().unwrap().1.expose(), "in-the-keyring");
         assert!(kr.remove("old").await.unwrap());
         assert!(files.get("old").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn keyring_set_drops_the_stale_vault_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, state) = (dir.path().join("cfg"), dir.path().join("state"));
+        let files = CoderSecretStore::file_only(&cfg, &state);
+        let v = SecretValue::new("stale-plaintext".into()).unwrap();
+        files.set("k", v, bind_to("t")).await.unwrap();
+        let stub = Box::new(StubKeyring::default());
+        let kr = CoderSecretStore::with_mode(&cfg, &state, Mode::Keyring, stub);
+        let v = SecretValue::new("fresh-value".into()).unwrap();
+        kr.set("k", v, bind_to("t")).await.unwrap();
+        let vault = fs::read_to_string(state.join("secrets.vault")).unwrap();
+        assert!(!vault.contains("stale-plaintext") && !vault.contains("k ="), "{vault}");
+        assert_eq!(kr.get("k").await.unwrap().unwrap().1.expose(), "fresh-value");
     }
 
     #[test]
