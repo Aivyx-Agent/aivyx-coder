@@ -12,6 +12,9 @@ mod agent_builder;
 mod headless;
 mod packs;
 mod routing;
+// Wired into the CLI and dispatch by later secret-handle tasks.
+#[allow(dead_code)]
+mod secret_store;
 mod setup_wizard;
 
 /// `[mcp_server].session_ttl_secs`/`.max_concurrent_sessions` accepting `0`
