@@ -34,6 +34,9 @@ council.members[].model: string
 council.tail_budget_tokens = 3072
 editor_approval.enabled = true
 editor_context.enabled = true
+field_notes.projects = []
+field_notes.projects[].path: string
+field_notes.projects[].targets: [string]
 git.checkpoints = true
 git.ignore = ["__pycache__/","*.pyc","*.pyo",".pytest_cache/",".mypy_cache/",".ruff_cache/","node_modules/",".venv/","target/",".DS_Store"]
 kvcache.max_bytes = 10737418240

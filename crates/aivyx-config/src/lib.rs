@@ -87,6 +87,9 @@ pub struct Settings {
     pub persona: PersonaSettings,
     pub repl: ReplSettings,
     pub skills: SkillsSettings,
+    /// Field notes: which operator-approved targets (hosts, services, ...)
+    /// each project directory may see. See docs/manual.
+    pub field_notes: FieldNotesSettings,
     /// Config packs: which publishers' packs `aivyx-coder pack install`
     /// accepts. See docs/manual/guide/16-packs.md.
     pub pack: PackSettings,
@@ -1304,6 +1307,45 @@ impl Settings {
         let mut paths = self.permissions.resolved_deny_paths();
         paths.push(self.kvcache.resolved_store_path());
         paths
+    }
+}
+
+/// `[field_notes]`: which field-notes targets each project directory may see.
+/// A session sees the targets of every entry whose `path` is its working
+/// directory or an ancestor of it; with no matching entry it sees none.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct FieldNotesSettings {
+    /// One entry per granted project directory (`[[field_notes.projects]]`).
+    pub projects: Vec<FieldNotesProject>,
+}
+
+/// One `[[field_notes.projects]]` entry: a directory and the targets it sees.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FieldNotesProject {
+    /// The project directory (or an ancestor of several); `~` is expanded.
+    pub path: String,
+    /// Target names visible to sessions rooted at or under `path`.
+    pub targets: Vec<String>,
+}
+
+impl FieldNotesSettings {
+    /// Targets granted to a session rooted at `cwd` (canonicalised by the
+    /// caller), deduplicated and sorted.
+    pub fn targets_for(&self, cwd: &Path) -> Vec<String> {
+        let mut out = Vec::new();
+        for project in &self.projects {
+            let expanded = resolve_tilde_paths(std::slice::from_ref(&project.path));
+            let Some(entry) = expanded.first().and_then(|p| p.canonicalize().ok()) else {
+                continue;
+            };
+            if cwd.starts_with(&entry) {
+                out.extend(project.targets.iter().cloned());
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
     }
 }
 
@@ -3088,5 +3130,54 @@ program = "cargo"
             let err = Settings::parse_with_warnings(&raw).unwrap_err().to_string();
             assert!(err.contains("not a valid environment"), "{key}: {err}");
         }
+    }
+
+    #[test]
+    fn field_notes_targets_for_matches_dir_and_ancestors_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (a, b, sib) = (root.join("a"), root.join("a/b"), root.join("sib"));
+        for d in [&a, &b, &sib] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let proj = |p: &Path, t: &[&str]| FieldNotesProject {
+            path: p.display().to_string(),
+            targets: t.iter().map(|s| s.to_string()).collect(),
+        };
+        let fns = FieldNotesSettings {
+            projects: vec![
+                proj(&a, &["web", "db"]),
+                proj(&b, &["db", "cache"]),
+                proj(&sib, &["other"]),
+                proj(&root.join("missing"), &["ghost"]),
+            ],
+        };
+        // exact dir
+        assert_eq!(fns.targets_for(&sib), vec!["other"]);
+        // ancestor entry covers a child; union of two entries, sorted, deduped
+        assert_eq!(fns.targets_for(&b), vec!["cache", "db", "web"]);
+        assert_eq!(fns.targets_for(&a), vec!["db", "web"]);
+        // sibling / parent not matched
+        assert!(fns.targets_for(&root).is_empty());
+        assert!(fns.targets_for(Path::new("/nonexistent-elsewhere")).is_empty());
+    }
+
+    #[test]
+    fn field_notes_targets_for_expands_tilde() {
+        let home = directories::UserDirs::new().unwrap().home_dir().canonicalize().unwrap();
+        let fns = FieldNotesSettings {
+            projects: vec![FieldNotesProject { path: "~".into(), targets: vec!["h".into()] }],
+        };
+        assert_eq!(fns.targets_for(&home.join("anything/deep")), vec!["h"]);
+    }
+
+    #[test]
+    fn field_notes_section_parses_and_defaults_empty() {
+        let s: Settings = toml::from_str(
+            "[[field_notes.projects]]\npath = \"/x\"\ntargets = [\"t\"]",
+        )
+        .unwrap();
+        assert_eq!(s.field_notes.projects.len(), 1);
+        assert!(Settings::default().field_notes.projects.is_empty());
     }
 }

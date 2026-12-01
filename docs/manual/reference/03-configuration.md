@@ -188,6 +188,20 @@ The shared library of `SKILL.md` capability packages the model can load. Aivyx P
 | `project_dir` | string | `".aivyx/skills"` | An extra skills directory for this project, holding one `<skill-name>/SKILL.md` per skill. |
 | `user_dir` | string | `"~/.config/aivyx-coder/skills"` | An extra personal skills directory, same layout. |
 
+### `[field_notes]`
+
+Which field-notes targets (operator-approved facts about hosts, services and the like) each project directory may see. A session sees the targets of every `[[field_notes.projects]]` entry whose `path` is its working directory or an ancestor of it; with no matching entry it sees none.
+
+
+#### `[[field_notes.projects]]`
+
+One entry per granted project directory (`[[field_notes.projects]]`).
+
+| Key | Type | Example | Meaning |
+|---|---|---|---|
+| `path` | string |  | The project directory (or an ancestor of several); `~` is expanded. |
+| `targets` | list of string |  | Target names visible to sessions rooted at or under `path`. |
+
 ### `[pack]`
 
 Config packs: whose signed packs `aivyx-coder pack install` accepts. See [Packs](../guide/16-packs.md).

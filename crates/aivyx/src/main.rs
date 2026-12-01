@@ -10,6 +10,8 @@ use tracing_subscriber::EnvFilter;
 
 mod agent_builder;
 mod headless;
+mod locked_file;
+mod notes_store;
 mod packs;
 mod routing;
 mod secret_cli;

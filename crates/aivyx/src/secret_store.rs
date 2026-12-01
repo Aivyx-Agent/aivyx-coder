@@ -7,10 +7,10 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::locked_file::{FileLock, write_private};
 use aivyx_secrets::store::{check_new, now_ms};
 use aivyx_secrets::{Binding, SecretInfo, SecretStore, SecretValue, StoreError};
 use serde::{Deserialize, Serialize};
@@ -197,41 +197,11 @@ impl CoderSecretStore {
         let inner = Arc::clone(&self.inner);
         tokio::task::spawn_blocking(move || {
             let _guard = inner.lock.lock().unwrap_or_else(|e| e.into_inner());
-            let _file_lock = FileLock::acquire(&inner.lock_path)?;
+            let _file_lock = FileLock::acquire(&inner.lock_path).map_err(backend)?;
             f(&inner)
         })
         .await
         .map_err(|e| backend(format!("secret store task failed: {e}")))?
-    }
-}
-
-/// An exclusive advisory lock on a sibling lock file, held for a whole
-/// read-modify-write so two processes never lose each other's update.
-/// Released when dropped (closing the file also releases it).
-struct FileLock(fs::File);
-
-impl FileLock {
-    fn acquire(path: &Path) -> Result<FileLock, StoreError> {
-        let err = |e: std::io::Error| backend(format!("locking {}: {e}", path.display()));
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(err)?;
-        }
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let file = opts.open(path).map_err(err)?;
-        file.lock().map_err(err)?;
-        Ok(FileLock(file))
-    }
-}
-
-impl Drop for FileLock {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
     }
 }
 
@@ -270,7 +240,7 @@ fn read_meta(path: &Path) -> Result<MetaFile, StoreError> {
 
 fn write_meta(path: &Path, meta: &MetaFile) -> Result<(), StoreError> {
     let text = toml::to_string_pretty(meta).map_err(backend)?;
-    write_private(path, &text)
+    write_private(path, text.as_bytes()).map_err(backend)
 }
 
 fn read_vault(path: &Path) -> Result<VaultFile, StoreError> {
@@ -283,48 +253,7 @@ fn read_vault(path: &Path) -> Result<VaultFile, StoreError> {
 
 fn write_vault(path: &Path, vault: &VaultFile) -> Result<(), StoreError> {
     let text = toml::to_string_pretty(vault).map_err(backend)?;
-    write_private(path, &text)
-}
-
-/// Writes `text` to `path` owner-only: a 0600 temp file in the same
-/// directory, synced, then renamed over the target.
-fn write_private(path: &Path, text: &str) -> Result<(), StoreError> {
-    let err = |e: std::io::Error| backend(format!("writing {}: {e}", path.display()));
-    let parent = path
-        .parent()
-        .ok_or_else(|| backend(format!("{} has no parent directory", path.display())))?;
-    fs::create_dir_all(parent).map_err(err)?;
-    let tmp = parent.join(format!(
-        ".{}.tmp-{}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("secrets"),
-        std::process::id()
-    ));
-    let _ = fs::remove_file(&tmp);
-    #[cfg(unix)]
-    let mut file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(err)?
-    };
-    #[cfg(not(unix))]
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .map_err(err)?;
-    let written = file
-        .write_all(text.as_bytes())
-        .and_then(|()| file.sync_all())
-        .and_then(|()| fs::rename(&tmp, path));
-    if let Err(e) = written {
-        let _ = fs::remove_file(&tmp);
-        return Err(err(e));
-    }
-    Ok(())
+    write_private(path, text.as_bytes()).map_err(backend)
 }
 
 fn keyring_entry(name: &str) -> Result<keyring::Entry, StoreError> {

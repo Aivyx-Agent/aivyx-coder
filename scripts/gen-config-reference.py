@@ -74,7 +74,7 @@ PRIMITIVES = {
 GROUPS = [
     ("The model", ["backend", "broker", "kvcache", "routing"]),
     ("Safety", ["permissions", "sandbox", "git"]),
-    ("Context the model gets", ["repo_map", "agents_file", "editor_context", "skills", "pack"]),
+    ("Context the model gets", ["repo_map", "agents_file", "editor_context", "skills", "field_notes", "pack"]),
     ("Ways of working", ["verification", "autonomous", "architect", "council", "sub_agent", "team"]),
     ("Tools", ["web", "lsp", "repl", "vision", "mcp", "persona"]),
     ("Running inside other tools", ["mcp_server", "editor_approval"]),
@@ -91,6 +91,7 @@ INTROS = {
     "repo_map": "The token-budgeted map of the repository's symbols added to every turn.",
     "agents_file": f"Project and personal instructions (`AGENTS.md`) loaded into every turn. See [Memory and learning]({GUIDE}/07-memory-and-learning.md).",
     "editor_context": f"Your editor's open file, cursor and selection, read from a small JSON file. See [Editor integration]({GUIDE}/12-editor-integration.md).",
+    "field_notes": "Which field-notes targets (operator-approved facts about hosts, services and the like) each project directory may see. A session sees the targets of every `[[field_notes.projects]]` entry whose `path` is its working directory or an ancestor of it; with no matching entry it sees none.",
     "skills": "The shared library of `SKILL.md` capability packages the model can load. Aivyx PA spells this section `[skill_defaults]`; its own `[skills]` is something else (skills the agent learns).",
     "pack": f"Config packs: whose signed packs `aivyx-coder pack install` accepts. See [Packs]({GUIDE}/16-packs.md).",
     "verification": f"Check the work after edits by running a test command before a turn may end. See [Undo, diff, commit and test]({GUIDE}/05-undo-diff-commit-test.md).",
