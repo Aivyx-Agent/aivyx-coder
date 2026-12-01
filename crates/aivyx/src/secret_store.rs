@@ -37,6 +37,21 @@ fn forced_mode(env_value: Option<&str>) -> Option<Mode> {
     }
 }
 
+/// The one-time note for the operator when values go to the file: names the
+/// cause, so a deliberate choice isn't reported as a missing keyring.
+fn file_mode_note(forced: bool, vault_path: &Path) -> String {
+    let path = vault_path.display();
+    if forced {
+        format!(
+            "`AIVYX_CODER_SECRETS=file`: secret values are kept in {path} (owner-only file, not encrypted)."
+        )
+    } else {
+        format!(
+            "No usable OS keyring: secret values are kept in {path} (owner-only file, not encrypted)."
+        )
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct Meta {
     binding: Binding,
@@ -321,7 +336,8 @@ impl Inner {
     fn mode(&self) -> Mode {
         *self.mode.get_or_init(|| {
             let env = std::env::var("AIVYX_CODER_SECRETS").ok();
-            let mode = match forced_mode(env.as_deref()) {
+            let forced = forced_mode(env.as_deref());
+            let mode = match forced {
                 Some(m) => m,
                 // Runs under the store lock and the file lock: a keyring unlock
                 // prompt here holds other processes' store operations.
@@ -329,10 +345,8 @@ impl Inner {
                 None => Mode::File,
             };
             if mode == Mode::File {
-                *self.note.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!(
-                    "No OS keyring here: secrets are kept in {} (owner-only file).",
-                    self.vault_path.display()
-                ));
+                *self.note.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(file_mode_note(forced.is_some(), &self.vault_path));
             }
             mode
         })
@@ -719,6 +733,19 @@ mod tests {
         let note = s.take_note().expect("fallback note");
         assert!(note.contains("secrets.vault"), "{note}");
         assert!(s.take_note().is_none(), "the note is handed back once");
+    }
+
+    #[test]
+    fn the_file_note_names_its_cause() {
+        let path = Path::new("/state/secrets.vault");
+        let forced = file_mode_note(true, path);
+        assert!(forced.contains("AIVYX_CODER_SECRETS=file"), "{forced}");
+        assert!(!forced.contains("No usable OS keyring"), "{forced}");
+        assert!(forced.contains("/state/secrets.vault") && forced.contains("not encrypted"));
+        let probed = file_mode_note(false, path);
+        assert!(probed.starts_with("No usable OS keyring"), "{probed}");
+        assert!(!probed.contains("AIVYX_CODER_SECRETS"), "{probed}");
+        assert!(probed.contains("/state/secrets.vault") && probed.contains("not encrypted"));
     }
 
     #[test]
