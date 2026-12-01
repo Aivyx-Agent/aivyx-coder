@@ -1001,9 +1001,10 @@ pub struct BackendSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
     /// How long a streamed reply may send nothing before the request is
-    /// dropped, in seconds. Unset: 60. Raise it for a server that is silent
-    /// while it reads a long prompt (Strata sends no bytes then); values
-    /// under 10 are read as 10. Applies to this `[backend]` model only.
+    /// dropped, in seconds. Unset: 60, floor 10 (lower values are read as
+    /// 10), `[backend]` only. Raise it for a server that is silent while
+    /// it reads a long prompt (Strata sends no bytes then). Applies to this
+    /// `[backend]` model only, not to `[architect]` or other routed models.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_timeout_secs: Option<u64>,
 }

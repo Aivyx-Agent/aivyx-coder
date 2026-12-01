@@ -24,5 +24,5 @@ inside it) and `AIVYX_CODER_SECRETS=file`, against the local llama-server
 Seen in passing: the model copied the goal, handle included, into
 `set_tasks`, which was refused because the secret isn't bound to it. That
 is fail-closed and the model recovered, but handles in prose are noisy.
-With `AIVYX_CODER_SECRETS=file` set, the note still says "No OS keyring
-here", which is slightly wrong.
+With `AIVYX_CODER_SECRETS=file` set, the note said "No OS keyring here",
+which was slightly wrong; it now names the cause.

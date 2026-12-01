@@ -45,7 +45,7 @@ pick up changes.
 A secret works only where its **binding** allows:
 
 - `--tools` (required): the tools it may be used with, as exact names or a
-  name ending in `*` (`run_command`, `http.*`).
+  name ending in `*` (`run_command`, `git_*`).
 - `--host`, `--url-prefix`, `--path`, `--command` (each optional, repeatable)
   narrow it further. Repeat the flag for several entries (`--host a --host b`);
   a comma inside one of them is refused. Only `--tools` takes a comma list.
@@ -85,7 +85,7 @@ asks you to unlock it.
 With no usable keyring (a server, a container), or with
 `AIVYX_CODER_SECRETS=file`, values go in an owner-only file, `secrets.vault`
 in the state directory. The file is not encrypted; its protection is the
-file mode. aivyx-coder says so, once, when it falls back.
+file mode. aivyx-coder says so, once, naming the cause, when it uses the file.
 
 ## What is refused
 
@@ -99,16 +99,27 @@ file mode. aivyx-coder says so, once, when it falls back.
 
 ## What scrubbing can and can't do
 
-Output is scrubbed of each value that was filled in, and of the handle's
-value in the text the model sees. This is best effort. It does not catch a
+The output of a call is scrubbed of each value that was filled in (its plain
+text, base64 and percent-encoded forms) before the model reads it, and before
+any tool cuts a long output down, so a value split by the cut leaves no
+fragment. This is best effort. It does not catch a
 value that has been **transformed** (encoded, hashed, split or reformatted),
 one inside an **image**, or one in **JSON-escaped** text. A command that
 runs project code can re-encode a value and print it: that is why a
 secret should only be bound to commands and tools you trust with it.
 
+Only the call that used a secret is scrubbed. A later call can read what an
+earlier one left behind (a file it wrote, a REPL buffer, a checkpoint of a file
+that held the value), and a value base64-encoded inside a larger blob (Basic
+auth) isn't recognised. So never bind a secret to `write_file`, `edit_file` or
+`repl_*`. Prefer an `allowed_commands` `env` handle over one inside a shell
+command line, where quoting changes what runs. The `/test` command and scoped
+verification run a command without its `env`.
+
 ## Not yet: delegates and specialists
 
-Delegated sub-agents, specialists and `--mcp-server` sessions have no secret
-store. A handle in their calls fails closed (the call is refused), and they
-are not told which secrets exist. Secrets work in the main agent's session,
+Delegated sub-agents, specialists, team members and `--mcp-server` sessions
+have no secret store. A handle in their calls, or in an allowed command's
+`env`, fails closed (the call is refused), and they are not told which
+secrets exist. Secrets work in the main agent's session,
 including `--auto` and `--acp`.

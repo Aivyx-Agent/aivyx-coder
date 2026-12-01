@@ -334,17 +334,30 @@ check.
 **Dispatch order.** For each call: the handle is parsed, the binding is
 checked, the value is resolved, and only then does the permission prompt run.
 The prompt, errors, gate reasons and the tool output are all
-scrubbed. The scrubber matches the plain value and its base64 forms (four
-alignments) and percent-encoded forms. A secret in a file path is refused
-outright.
+scrubbed. The scrubber matches the plain value, its base64 forms (standard
+and URL-safe alphabets, padded and unpadded) and its percent-encoded forms.
+A value base64-encoded *inside a larger blob* (HTTP Basic auth, `user:value`)
+is not caught. A secret in a file path is refused outright: by the secrets
+library when the tool reports the path, and again by the executor for what
+the library cannot see (the other side of a move, tools that report no
+target).
+
+**Output caps.** Every tool that caps its output (`run_command`, `run_shell`,
+the git tools, `web_fetch`, the REPL) scrubs it *before* it cuts it, so a value
+split by the cap is replaced whole and leaves no fragment.
 
 **Command environment.** `allowed_commands` entries may hold handles in their
-env; their output is scrubbed before truncation. Bind such a secret with
+env; their output is scrubbed before truncation. Only `run_command` resolves
+them (the `/test` command and scoped verification run a command without its
+env, so a command that needs a secret fails there rather than getting it).
+Bind such a secret with
 `commands` only to commands that don't run project code, since project code
 could read its own environment.
 
-**Fail closed.** Delegates, specialists and MCP-server sessions can't use
-secrets at all: a handle there is refused, not passed through. The same goes
+**Fail closed.** Delegates, specialists, team members and MCP-server sessions
+have no secret store: a handle in their tool input is refused, not passed
+through, and their `run_command` is a copy with no store, so a handle in an
+allowed command's env is refused there too. The same goes
 for an unknown name, a binding mismatch, an unreadable backend, or a handle in
 a path. The system-prompt block listing secret names is fixed at session
 start. Packs may declare `requires_secrets` (names only); `pack use` notes any
@@ -353,5 +366,19 @@ that are missing and never ships values.
 **Limits.** Scrubbing is best-effort. A tool can transform a value (hash it,
 reverse it, split it, JSON-escape it, draw it into an image) so the scrubber
 no longer recognises it. And a secret bound to a file-writing tool lands in
-that file as plain text. Bind narrowly, and prefer secrets that can be
-revoked.
+that file as plain text: never bind a secret to `write_file`, `edit_file`,
+`patch_file` or `repl_*`. Bind narrowly, and prefer secrets that can be
+revoked. Also not covered:
+
+- **Read-back across calls.** Only the call that used a secret is scrubbed. A
+  later call can read what an earlier one left behind: a file the command
+  wrote, shell history, a REPL buffer still holding an echo, a checkpoint
+  (git ref) that snapshotted a file after it was written.
+- **Stateful MCP servers** that remember what they were sent.
+- **Shell quoting.** A handle inside `run_shell` quoting is substituted as
+  text before the shell parses it; a value with quotes or `$` changes what
+  runs. Prefer an `allowed_commands` `env` handle over a handle in a command
+  line.
+- **Memory.** Values are zeroized where they are stored (`SecretValue`), but
+  the resolved tool input and the scrubber's patterns are plain strings that
+  are dropped, not wiped, after the call. Wiping them is a follow-up.
