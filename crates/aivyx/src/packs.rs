@@ -680,6 +680,45 @@ pub fn use_pack(
     Ok(new_use)
 }
 
+/// The note `pack use` ends with when the pack's coder part names secrets
+/// (`requires_secrets`) that aren't in the secret store yet. `None` when
+/// nothing is missing. Names the pack gives that aren't valid secret names
+/// are skipped (they could never be set, and are printed nowhere).
+pub fn missing_secrets_note(required: &[String], existing: &[String]) -> Option<String> {
+    let missing: Vec<&str> = required
+        .iter()
+        .map(String::as_str)
+        .filter(|n| aivyx_secrets::is_valid_name(n) && !existing.iter().any(|e| e == n))
+        .collect();
+    let first = missing.first()?;
+    Some(format!(
+        "This pack uses secrets you haven't set: {} \u{2014} `aivyx-coder secret set {first} --tools \u{2026}`",
+        missing.join(", ")
+    ))
+}
+
+/// What to print after `pack use` about the secrets pack `name` needs.
+/// Never touches the keyring (`list` reads only `secrets.toml`) and never
+/// fails the `use`: an unreadable store is reported as such.
+pub async fn secrets_note_for(
+    packs: &PacksDir,
+    name: &str,
+    store: &dyn aivyx_secrets::SecretStore,
+) -> Option<String> {
+    let installed = packs.find(name)?;
+    let required = &installed.manifest.coder.as_ref()?.requires_secrets;
+    if required.is_empty() {
+        return None;
+    }
+    match store.list().await {
+        Ok(listed) => {
+            let existing: Vec<String> = listed.into_iter().map(|i| i.name).collect();
+            missing_secrets_note(required, &existing)
+        }
+        Err(_) => Some("could not check the pack's secrets (secrets.toml unreadable)".to_string()),
+    }
+}
+
 /// Switch off whatever `scope` uses. `false` = nothing was on there.
 pub fn off(packs: &PacksDir, scope: &str) -> Result<bool, String> {
     let mut state = ActiveState::load(packs);
@@ -1334,6 +1373,40 @@ Then `read_fil` it, and `read_fil` again.
         rewrite(&d, "manifest.toml", |t| t.replace(r#"min_version = "0.4.0""#, r#"min_version = "99.0.0""#));
         let (bundle, key) = signed(&d);
         assert!(install(&packs, &bundle, &[key]).unwrap_err().contains("upgrade"));
+    }
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn the_secrets_note_lists_only_the_missing_names() {
+        let note = missing_secrets_note(&names(&["registry-token", "db-pass", "api-key"]), &names(&["db-pass"])).unwrap();
+        assert!(note.starts_with("This pack uses secrets you haven't set: registry-token, api-key"), "{note}");
+        assert!(note.contains("`aivyx-coder secret set registry-token --tools \u{2026}`"), "{note}");
+        assert!(!note.contains("db-pass"), "{note}");
+    }
+
+    #[test]
+    fn no_secrets_note_when_all_are_set_or_none_are_required() {
+        assert_eq!(missing_secrets_note(&names(&["a-key"]), &names(&["a-key", "other"])), None);
+        assert_eq!(missing_secrets_note(&[], &names(&["a-key"])), None);
+    }
+
+    #[test]
+    fn invalid_secret_names_are_never_printed() {
+        assert_eq!(missing_secrets_note(&names(&["Bad Name\n"]), &[]), None);
+    }
+
+    /// A pack with `requires_secrets` needs aivyx-coder 2.2.0 (the pack
+    /// format's own gate), so a installed one can't exist yet; this covers
+    /// the lookup path for a pack that names none.
+    #[tokio::test]
+    async fn a_pack_without_required_secrets_prints_no_note() {
+        let packs = installed_packs("secrets-none");
+        let store = aivyx_secrets::MemoryStore::default();
+        assert_eq!(secrets_note_for(&packs, "business-manager", &store).await, None);
+        assert_eq!(secrets_note_for(&packs, "not-installed", &store).await, None);
     }
 
     #[test]

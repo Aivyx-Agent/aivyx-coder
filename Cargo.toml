@@ -45,7 +45,7 @@ aivyx-skills = { git = "https://github.com/Aivyx-Agent/aivyx-skills", rev = "ffa
 aivyx-route = { git = "https://github.com/Aivyx-Agent/aivyx-route", rev = "8f806d8d7618235a17236da35e3b5aaf7b9ff52e" }
 # The signed pack format shared with aivyx-pa (config packs). Not on
 # crates.io -- pinned by commit SHA like the others; MUST stay public.
-aivyx-pack = { git = "https://github.com/Aivyx-Agent/aivyx-pack", rev = "5865f02211c96293c2c713f13b84ab5dccfb71a9" }
+aivyx-pack = { git = "https://github.com/Aivyx-Agent/aivyx-pack", rev = "5c1866c327ae7c673c8102e890fa5024e869bf2f" }
 # Not on crates.io -- pinned by commit SHA, same as aivyx-checkpoint/
 # aivyx-confine/aivyx-injection-guard above. No platform-specific
 # backend, so no target-gating needed. All three pinned to the same rev

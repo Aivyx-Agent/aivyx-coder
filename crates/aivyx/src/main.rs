@@ -1117,6 +1117,19 @@ fn run_pack(action: PackAction) -> anyhow::Result<()> {
             let mcp = if with.is_empty() { String::new() } else { format!(" with {}", with.join(" and ")) };
             let place = if global { "every project" } else { "this project" };
             println!("Using pack {name}{mcp} in {place}. It applies next time aivyx-coder starts.");
+            if let Some((config_dir, state_dir)) = secret_store::store_dirs() {
+                let store = secret_store::CoderSecretStore::open(&config_dir, &state_dir);
+                // This handler is sync, so the store's async `list` gets a
+                // throwaway runtime; failing to build one just skips the note.
+                let note = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .ok()
+                    .and_then(|rt| rt.block_on(packs::secrets_note_for(&packs, &name, &store)));
+                if let Some(note) = note {
+                    println!("{note}");
+                }
+            }
         }
         PackAction::Off { global } => {
             let scope = if global {
