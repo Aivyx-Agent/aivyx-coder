@@ -396,8 +396,14 @@ impl ToolExecutor {
 
     /// Records `output` for citation when it is a success. The one place
     /// that decides what is citable: an error or a denial can echo the
-    /// model's own input, so it never is.
+    /// model's own input, so it never is. Nor is a field-notes tool's own
+    /// output: a fact read back from the notebook is not evidence for it,
+    /// and citing it would let a read-then-propose refresh a stale fact
+    /// without the operator.
     fn record_citation(&self, call: &ToolCall, output: &ToolOutput) {
+        if call.name.starts_with("field_notes_") {
+            return;
+        }
         if let (Some((log, session)), ToolOutput::Ok(text)) = (&self.citations, output) {
             log.record(session, &call.name, text, aivyx_fieldnotes::now_secs());
         }
@@ -2882,6 +2888,50 @@ mod secret_tests {
         let nb = aivyx_fieldnotes::NotesStore::load(notes.as_ref()).await.unwrap();
         assert_eq!(nb.queue[0].value, "admin {{secret:tok}}");
         assert!(!format!("{nb:?}").contains(VALUE), "the value was stored");
+    }
+
+    #[tokio::test]
+    async fn a_field_notes_read_is_never_a_citation() {
+        // Reading a fact back must not let the same value be "cited" and
+        // so refresh the fact with no fresh evidence.
+        use aivyx_fieldnotes::{NotesStore, Op, TargetKind};
+        let notes = Arc::new(aivyx_fieldnotes::MemoryStore::default());
+        let none = aivyx_secrets::Scrubber::default();
+        notes
+            .apply(
+                Op::UpsertTarget { name: "web".into(), kind: TargetKind::Host, description: None, default_ttl_days: None },
+                &none,
+                1,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        notes
+            .apply(Op::SetFact { target: "web".into(), key: "address".into(), value: "10.0.0.9".into() }, &none, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        let log = Arc::new(aivyx_fieldnotes::CitationLog::default());
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(crate::FieldNotesReadTool::new(
+            notes.clone(),
+            aivyx_fieldnotes::Visibility::Only(vec!["web".into()]),
+        )));
+        let exec = ToolExecutor::new(
+            registry,
+            Arc::new(Recording(Arc::new(Mutex::new(Vec::new())), false)),
+            Arc::new(aivyx_sandbox::NoopConfiner),
+        )
+        .with_citations(Arc::clone(&log), "sess".to_string());
+        let call = ToolCall {
+            id: aivyx_types::ToolCallId("c1".to_string()),
+            name: "field_notes_read".to_string(),
+            arguments: json!({"target": "web"}),
+            source: aivyx_types::ToolCallSource::Native,
+        };
+        let out = exec.dispatch(call, Path::new("/w"), CancellationToken::new()).await.output;
+        assert!(matches!(&out, ToolOutput::Ok(s) if s.contains("10.0.0.9")), "{out:?}");
+        assert!(log.cite("sess", "10.0.0.9").is_none(), "the read was recorded as evidence");
     }
 
     #[tokio::test]
