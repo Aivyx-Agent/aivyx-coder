@@ -2640,6 +2640,37 @@ mod secret_tests {
         assert!(f.tool.got().is_empty(), "the tool ran");
     }
 
+    /// A tool that reports a path `secret_target` is refused by the crate's
+    /// `resolve` (`Refusal::InPath`, naming the secret); the executor's own
+    /// check stays for what `resolve` cannot see (the other side of a move,
+    /// tools without a `secret_target`).
+    #[tokio::test]
+    async fn a_secret_in_a_write_file_path_is_refused_by_the_crate_and_nothing_is_written() {
+        let f = fixture(&["write_file"], false, true).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(WriteFileTool));
+        let exec = ToolExecutor::new(
+            registry,
+            Arc::new(Recording(Arc::clone(&f.prompts), false)),
+            Arc::new(aivyx_sandbox::NoopConfiner),
+        )
+        .with_secrets(f.store.clone());
+        let call = ToolCall {
+            id: aivyx_types::ToolCallId("c1".to_string()),
+            name: "write_file".to_string(),
+            arguments: json!({ "path": "{{secret:tok}}.txt", "content": "x" }),
+            source: aivyx_types::ToolCallSource::Native,
+        };
+        let out = exec.dispatch(call, dir.path(), CancellationToken::new()).await.output;
+        assert!(
+            matches!(&out, ToolOutput::Denied(m) if m == "secret tok can't be used in a file path"),
+            "{out:?}"
+        );
+        assert!(f.prompts.lock().unwrap().is_empty(), "the gate was consulted");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "a file was written");
+    }
+
     #[tokio::test]
     async fn a_path_without_a_secret_still_goes_through_with_a_secret_elsewhere() {
         let f = fixture_with(&["echo"], false, true, "path", false, false).await;
