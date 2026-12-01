@@ -19,6 +19,7 @@ const SERVICE: &str = "aivyx-coder";
 const PROBE_NAME: &str = ".probe";
 const META_FILE: &str = "secrets.toml";
 const VAULT_FILE: &str = "secrets.vault";
+const LOCK_FILE: &str = ".secrets.lock";
 
 /// Where secret values live.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,11 +54,46 @@ struct MetaFile {
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct VaultFile(BTreeMap<String, String>);
 
+/// The OS keyring, behind a trait so tests can stub it.
+trait KeyringBackend: Send + Sync {
+    fn get(&self, name: &str) -> Result<Option<String>, StoreError>;
+    fn put(&self, name: &str, value: &str) -> Result<(), StoreError>;
+    fn delete(&self, name: &str) -> Result<(), StoreError>;
+}
+
+struct OsKeyring;
+
+impl KeyringBackend for OsKeyring {
+    fn get(&self, name: &str) -> Result<Option<String>, StoreError> {
+        match keyring_entry(name)?.get_password() {
+            Ok(v) => Ok(Some(v)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(backend(format!("OS keyring: {e}"))),
+        }
+    }
+
+    fn put(&self, name: &str, value: &str) -> Result<(), StoreError> {
+        keyring_entry(name)?
+            .set_password(value)
+            .map_err(|e| backend(format!("OS keyring: {e}")))
+    }
+
+    fn delete(&self, name: &str) -> Result<(), StoreError> {
+        match keyring_entry(name)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(backend(format!("OS keyring: {e}"))),
+        }
+    }
+}
+
 struct Inner {
     meta_path: PathBuf,
     vault_path: PathBuf,
+    lock_path: PathBuf,
     mode: Mode,
-    /// Serialises read-modify-write cycles on the two files.
+    keyring: Box<dyn KeyringBackend>,
+    /// Serialises read-modify-write cycles within this process; the lock
+    /// file does the same across processes.
     lock: std::sync::Mutex<()>,
 }
 
@@ -68,14 +104,16 @@ pub struct CoderSecretStore {
 impl CoderSecretStore {
     /// Opens the store, probing the OS keyring; falls back to the file vault
     /// when it is unusable. The note (if any) is for the operator at startup.
-    pub fn open(config_dir: &Path, state_dir: &Path) -> (Self, Option<String>) {
+    pub async fn open(config_dir: &Path, state_dir: &Path) -> (Self, Option<String>) {
         let env = std::env::var("AIVYX_CODER_SECRETS").ok();
         let mode = match forced_mode(env.as_deref()) {
             Some(m) => m,
-            None if probe_keyring() => Mode::Keyring,
-            None => Mode::File,
+            None => match tokio::task::spawn_blocking(probe_keyring).await {
+                Ok(true) => Mode::Keyring,
+                _ => Mode::File,
+            },
         };
-        let store = Self::with_mode(config_dir, state_dir, mode);
+        let store = Self::with_mode(config_dir, state_dir, mode, Box::new(OsKeyring));
         let note = (mode == Mode::File).then(|| {
             format!(
                 "No OS keyring here: secrets are kept in {} (owner-only file).",
@@ -87,15 +125,22 @@ impl CoderSecretStore {
 
     /// File-backed values only: tests, and `AIVYX_CODER_SECRETS=file`.
     pub fn file_only(config_dir: &Path, state_dir: &Path) -> Self {
-        Self::with_mode(config_dir, state_dir, Mode::File)
+        Self::with_mode(config_dir, state_dir, Mode::File, Box::new(OsKeyring))
     }
 
-    fn with_mode(config_dir: &Path, state_dir: &Path, mode: Mode) -> Self {
+    fn with_mode(
+        config_dir: &Path,
+        state_dir: &Path,
+        mode: Mode,
+        keyring: Box<dyn KeyringBackend>,
+    ) -> Self {
         CoderSecretStore {
             inner: Arc::new(Inner {
                 meta_path: config_dir.join(META_FILE),
                 vault_path: state_dir.join(VAULT_FILE),
+                lock_path: config_dir.join(LOCK_FILE),
                 mode,
+                keyring,
                 lock: std::sync::Mutex::new(()),
             }),
         }
@@ -109,10 +154,41 @@ impl CoderSecretStore {
         let inner = Arc::clone(&self.inner);
         tokio::task::spawn_blocking(move || {
             let _guard = inner.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _file_lock = FileLock::acquire(&inner.lock_path)?;
             f(&inner)
         })
         .await
         .map_err(|e| backend(format!("secret store task failed: {e}")))?
+    }
+}
+
+/// An exclusive advisory lock on a sibling lock file, held for a whole
+/// read-modify-write so two processes never lose each other's update.
+/// Released when dropped (closing the file also releases it).
+struct FileLock(fs::File);
+
+impl FileLock {
+    fn acquire(path: &Path) -> Result<FileLock, StoreError> {
+        let err = |e: std::io::Error| backend(format!("locking {}: {e}", path.display()));
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(err)?;
+        }
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(path).map_err(err)?;
+        file.lock().map_err(err)?;
+        Ok(FileLock(file))
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
     }
 }
 
@@ -157,8 +233,8 @@ fn write_meta(path: &Path, meta: &MetaFile) -> Result<(), StoreError> {
 fn read_vault(path: &Path) -> Result<VaultFile, StoreError> {
     match read_text(path)? {
         None => Ok(VaultFile::default()),
-        Some(t) => toml::from_str(&t)
-            .map_err(|e| backend(format!("{} is not valid: {e}", path.display()))),
+        // No parser detail: it can quote the line holding a value.
+        Some(t) => toml::from_str(&t).map_err(|_| backend("secrets.vault is not valid TOML")),
     }
 }
 
@@ -215,9 +291,7 @@ fn keyring_entry(name: &str) -> Result<keyring::Entry, StoreError> {
 impl Inner {
     fn put_value(&self, name: &str, value: &str) -> Result<(), StoreError> {
         match self.mode {
-            Mode::Keyring => keyring_entry(name)?
-                .set_password(value)
-                .map_err(|e| backend(format!("OS keyring: {e}"))),
+            Mode::Keyring => self.keyring.put(name, value),
             Mode::File => {
                 let mut vault = read_vault(&self.vault_path)?;
                 vault.0.insert(name.to_string(), value.to_string());
@@ -227,30 +301,30 @@ impl Inner {
     }
 
     fn get_value(&self, name: &str) -> Result<Option<String>, StoreError> {
-        match self.mode {
-            Mode::Keyring => match keyring_entry(name)?.get_password() {
-                Ok(v) => Ok(Some(v)),
-                Err(keyring::Error::NoEntry) => Ok(None),
-                Err(e) => Err(backend(format!("OS keyring: {e}"))),
-            },
-            Mode::File => Ok(read_vault(&self.vault_path)?.0.remove(name)),
+        if self.mode == Mode::Keyring {
+            if let Some(v) = self.keyring.get(name)? {
+                return Ok(Some(v));
+            }
+            // Saved while no keyring was available: still usable.
+            if !self.vault_path.exists() {
+                return Ok(None);
+            }
         }
+        Ok(read_vault(&self.vault_path)?.0.remove(name))
     }
 
     fn delete_value(&self, name: &str) -> Result<(), StoreError> {
-        match self.mode {
-            Mode::Keyring => match keyring_entry(name)?.delete_credential() {
-                Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-                Err(e) => Err(backend(format!("OS keyring: {e}"))),
-            },
-            Mode::File => {
-                let mut vault = read_vault(&self.vault_path)?;
-                if vault.0.remove(name).is_some() {
-                    write_vault(&self.vault_path, &vault)?;
-                }
-                Ok(())
+        if self.mode == Mode::Keyring {
+            self.keyring.delete(name)?;
+            if !self.vault_path.exists() {
+                return Ok(());
             }
         }
+        let mut vault = read_vault(&self.vault_path)?;
+        if vault.0.remove(name).is_some() {
+            write_vault(&self.vault_path, &vault)?;
+        }
+        Ok(())
     }
 }
 
@@ -335,11 +409,13 @@ impl SecretStore for CoderSecretStore {
         let name = name.to_string();
         self.blocking(move |i| {
             let mut meta = read_meta(&i.meta_path)?;
+            // Value first: a failure leaves a listed secret with no value,
+            // not an invisible orphan.
+            i.delete_value(&name)?;
             let existed = meta.secret.remove(&name).is_some();
             if existed {
                 write_meta(&i.meta_path, &meta)?;
             }
-            i.delete_value(&name)?;
             Ok(existed)
         })
         .await
@@ -463,6 +539,80 @@ mod tests {
             s.set("k", v, bind_to("t")).await,
             Err(StoreError::Backend(_))
         ));
+    }
+
+    #[derive(Default)]
+    struct StubKeyring(std::sync::Mutex<BTreeMap<String, String>>);
+
+    impl KeyringBackend for StubKeyring {
+        fn get(&self, name: &str) -> Result<Option<String>, StoreError> {
+            Ok(self.0.lock().unwrap().get(name).cloned())
+        }
+        fn put(&self, name: &str, value: &str) -> Result<(), StoreError> {
+            self.0.lock().unwrap().insert(name.into(), value.into());
+            Ok(())
+        }
+        fn delete(&self, name: &str) -> Result<(), StoreError> {
+            self.0.lock().unwrap().remove(name);
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_stores_on_the_same_dirs_lose_no_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, state) = (dir.path().join("cfg"), dir.path().join("state"));
+        let a = Arc::new(CoderSecretStore::file_only(&cfg, &state));
+        let b = Arc::new(CoderSecretStore::file_only(&cfg, &state));
+        let mut tasks = Vec::new();
+        for n in 0..40 {
+            for (tag, s) in [("a", &a), ("b", &b)] {
+                let s = Arc::clone(s);
+                tasks.push(tokio::spawn(async move {
+                    let v = SecretValue::new("hunter22".into()).unwrap();
+                    s.set(&format!("{tag}-{n}"), v, bind_to("t")).await.unwrap();
+                }));
+            }
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        assert_eq!(a.list().await.unwrap().len(), 80);
+        for n in 0..40 {
+            assert!(a.get(&format!("b-{n}")).await.unwrap().is_some());
+            assert!(b.get(&format!("a-{n}")).await.unwrap().is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_vault_error_does_not_quote_the_value() {
+        let (d, s) = store();
+        let v = SecretValue::new("hunter22".into()).unwrap();
+        s.set("k", v, bind_to("t")).await.unwrap();
+        fs::write(d.path().join("state/secrets.vault"), "k = \"UNIQUE-VALUE-123\" oops").unwrap();
+        let err = s.get("k").await.err().unwrap().to_string();
+        assert!(!err.contains("UNIQUE-VALUE-123"), "{err}");
+        assert!(err.contains("not valid TOML"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn keyring_mode_falls_back_to_the_vault_and_remove_cleans_both() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, state) = (dir.path().join("cfg"), dir.path().join("state"));
+        // Saved while no keyring was available.
+        let files = CoderSecretStore::file_only(&cfg, &state);
+        let v = SecretValue::new("from-the-vault".into()).unwrap();
+        files.set("old", v, bind_to("t")).await.unwrap();
+
+        let stub = Box::new(StubKeyring::default());
+        let kr = CoderSecretStore::with_mode(&cfg, &state, Mode::Keyring, stub);
+        let (_, v) = kr.get("old").await.unwrap().unwrap();
+        assert_eq!(v.expose(), "from-the-vault");
+        let v = SecretValue::new("in-the-keyring".into()).unwrap();
+        kr.set("new", v, bind_to("t")).await.unwrap();
+        assert_eq!(kr.get("new").await.unwrap().unwrap().1.expose(), "in-the-keyring");
+        assert!(kr.remove("old").await.unwrap());
+        assert!(files.get("old").await.unwrap().is_none());
     }
 
     #[test]
