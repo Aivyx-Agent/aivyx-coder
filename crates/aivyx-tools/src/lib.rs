@@ -55,8 +55,7 @@ pub use path_resolve::{missing_leading_slash, resolve};
 pub use process::{
     CommandSpec, ParentDeathGuard, ProcessGroup, SANDBOX_DENIAL_NOTE, SANDBOX_FAILURE_NOTE,
     die_with_parent, kill_all_process_groups, kill_process_group, mentions_permission_error,
-    OutputScrub, output_in_group, run, run_noting_sandbox, run_noting_sandbox_scrubbing,
-    run_scrubbing, sandbox_note,
+    OutputScrub, output_in_group, run, run_noting_sandbox, sandbox_note,
 };
 pub use tools::{
     CoderTextCompleter, DeleteFileTool, EditFileTool, FindReferencesTool, GenerateImageTool,
@@ -82,9 +81,20 @@ pub enum ToolError {
 }
 
 pub struct ToolExecutionContext {
+    /// Set when the call used secrets: every tool that caps its output
+    /// scrubs it first (`output_scrub`), so a value cut by the cap leaves
+    /// no fragment. `None` for a call with no secret handle.
+    pub scrubber: Option<Arc<aivyx_secrets::Scrubber>>,
     pub cwd: PathBuf,
     pub confiner: Arc<dyn ExecutionConfiner>,
     pub cancellation: CancellationToken,
+}
+
+impl ToolExecutionContext {
+    /// The scrub a capping tool applies before it cuts its output.
+    pub fn output_scrub(&self) -> Option<OutputScrub<'_>> {
+        self.scrubber.as_deref().map(OutputScrub::new)
+    }
 }
 
 #[async_trait]
@@ -730,13 +740,13 @@ impl ToolExecutor {
         // touched.
         let mut resolved_args = None;
         let mut used: Vec<String> = Vec::new();
-        let mut scrubber = aivyx_secrets::Scrubber::default();
+        let mut scrubber = Arc::new(aivyx_secrets::Scrubber::default());
         if aivyx_secrets::contains_handle(&call.arguments) {
             match self.resolve_secrets(tool.as_ref(), call, cwd).await {
                 Ok(Some(r)) => {
                     resolved_args = Some(r.input);
                     used = r.used;
-                    scrubber = r.scrubber;
+                    scrubber = Arc::new(r.scrubber);
                 }
                 Ok(None) => {}
                 Err(text) => return Ok(ToolOutput::Denied(text)),
@@ -816,6 +826,7 @@ impl ToolExecutor {
         }
 
         let ctx = ToolExecutionContext {
+            scrubber: (!used.is_empty()).then(|| Arc::clone(&scrubber)),
             cwd: cwd.to_path_buf(),
             confiner: Arc::clone(&self.confiner),
             cancellation,
@@ -2563,6 +2574,38 @@ mod secret_tests {
             "{out:?}"
         );
         assert!(f.tool.got().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_capped_tool_output_is_scrubbed_before_the_cap_cuts_the_value() {
+        // The shell prints 60000 `x`, then the resolved value, then filler so
+        // the 50 KiB cap lands 6 bytes before the value's end.
+        let f = fixture(&["run_shell"], false, true).await;
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(RunShellTool));
+        let exec = ToolExecutor::new(
+            registry,
+            Arc::new(Recording(Arc::clone(&f.prompts), false)),
+            Arc::new(aivyx_sandbox::NoopConfiner),
+        )
+        .with_secrets(f.store.clone());
+        let command = format!(
+            "head -c 60000 /dev/zero | tr '\\0' x; printf %s '{{{{secret:tok}}}}'; \
+             head -c {} /dev/zero | tr '\\0' y",
+            51200 - 6
+        );
+        let call = ToolCall {
+            id: aivyx_types::ToolCallId("c1".to_string()),
+            name: "run_shell".to_string(),
+            arguments: json!({ "command": command }),
+            source: aivyx_types::ToolCallSource::Native,
+        };
+        let out = exec.dispatch(call, Path::new("/tmp"), CancellationToken::new()).await.output;
+        let ToolOutput::Ok(text) = out else { panic!("expected Ok output: {out:?}") };
+        assert!(text.contains("bytes truncated"), "expected a cut stream");
+        for piece in ["t-value", "-value", "value", "alue"] {
+            assert!(!text.contains(piece), "fragment {piece:?} leaked");
+        }
     }
 
     #[tokio::test]

@@ -390,6 +390,7 @@ mod mission_tools_tests {
 
     fn ctx() -> aivyx_tools::ToolExecutionContext {
         aivyx_tools::ToolExecutionContext {
+            scrubber: None,
             cwd: std::path::PathBuf::from("."),
             confiner: Arc::new(aivyx_sandbox::NoopConfiner),
             cancellation: tokio_util::sync::CancellationToken::new(),

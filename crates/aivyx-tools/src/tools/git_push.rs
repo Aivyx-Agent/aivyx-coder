@@ -113,6 +113,7 @@ impl Tool for GitPushTool {
             git_command(&argv, ctx),
             GIT_PUSH_TIMEOUT,
             ctx.cancellation.clone(),
+            ctx.output_scrub().as_ref(),
         )
         .await
     }
@@ -197,6 +198,7 @@ mod tests {
 
     fn ctx(dir: &Path) -> ToolExecutionContext {
         ToolExecutionContext {
+            scrubber: None,
             cwd: dir.to_path_buf(),
             confiner: std::sync::Arc::new(aivyx_sandbox::NoopConfiner),
             cancellation: tokio_util::sync::CancellationToken::new(),
@@ -227,6 +229,7 @@ mod tests {
 
     fn ctx_with_confiner(dir: &Path, confiner: std::sync::Arc<dyn ExecutionConfiner>) -> ToolExecutionContext {
         ToolExecutionContext {
+            scrubber: None,
             cwd: dir.to_path_buf(),
             confiner,
             cancellation: tokio_util::sync::CancellationToken::new(),

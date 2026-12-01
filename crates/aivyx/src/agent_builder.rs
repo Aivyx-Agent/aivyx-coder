@@ -2126,6 +2126,7 @@ mod tests {
         fail_closed_run_command(&mut sub, &tool);
 
         let ctx = aivyx_tools::ToolExecutionContext {
+            scrubber: None,
             cwd: dir.path().to_path_buf(),
             confiner: Arc::new(aivyx_sandbox::NoopConfiner),
             cancellation: tokio_util::sync::CancellationToken::new(),

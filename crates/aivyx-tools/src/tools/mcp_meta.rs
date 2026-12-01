@@ -398,6 +398,7 @@ mod tests {
 
     fn ctx() -> ToolExecutionContext {
         ToolExecutionContext {
+            scrubber: None,
             cwd: std::path::PathBuf::from("."),
             confiner: Arc::new(aivyx_sandbox::NoopConfiner),
             cancellation: tokio_util::sync::CancellationToken::new(),

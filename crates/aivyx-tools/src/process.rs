@@ -33,51 +33,50 @@ pub struct CommandSpec {
 /// `MAX_OUTPUT_BYTES`, so a value straddling the cut leaves no fragment.
 pub struct OutputScrub<'a> {
     pub scrubber: &'a aivyx_secrets::Scrubber,
-    /// Longer than any form of any value (e.g. `4 * value length + 16`):
-    /// the drain keeps this much extra, so a value cut at its front is
-    /// recognisable as a fragment and dropped.
-    pub margin: usize,
-    /// The handle texts the scrubber writes, e.g. `{{secret:tok}}`.
-    pub handles: Vec<String>,
 }
 
-impl OutputScrub<'_> {
+impl<'a> OutputScrub<'a> {
+    pub fn new(scrubber: &'a aivyx_secrets::Scrubber) -> Self {
+        Self { scrubber }
+    }
+
+    /// How much more than the cap a drain keeps, so a value cut at its
+    /// front is recognisable as a fragment and dropped.
+    fn margin(&self) -> usize {
+        self.scrubber.edge_margin()
+    }
+
     /// What a drain read, scrubbed and cut to the cap, with the true total
     /// adjusted so the truncation marker still counts what was dropped.
     fn finish(&self, (data, total): (Vec<u8>, usize)) -> (Vec<u8>, usize) {
+        use aivyx_secrets::Keep;
         let drain_cut = total > data.len();
-        let mut text = self.scrubber.scrub_str(&String::from_utf8_lossy(&data));
+        let text = self.scrubber.scrub_str(&String::from_utf8_lossy(&data));
         let scrubbed_len = text.len();
-        let mut start = 0;
-        if drain_cut {
-            // A fragment of a value cut by the drain sits within the first
-            // `margin` bytes (no match precedes it, so scrubbing left them
-            // alone).
-            start = self.margin.min(text.len());
-        }
-        if text.len() - start > MAX_OUTPUT_BYTES {
-            start = text.len() - MAX_OUTPUT_BYTES;
-        }
-        if start > 0 {
-            while !text.is_char_boundary(start) {
-                start += 1;
-            }
-            // The cut may leave the tail of a handle.
-            let rest = &text[start..];
-            let partial = self
-                .handles
-                .iter()
-                .flat_map(|h| (1..h.len()).filter(|k| h.is_char_boundary(*k)).map(move |k| &h[k..]))
-                .filter(|suffix| rest.starts_with(suffix))
-                .map(str::len)
-                .max()
-                .unwrap_or(0);
-            start += partial;
-        }
-        let kept = text.split_off(start);
+        // A fragment of a value cut by the drain sits within the first
+        // `margin` bytes (no match precedes it, so scrubbing left them alone).
+        let text = if drain_cut {
+            self.scrubber.strip_leading_fragment(&text, self.margin())
+        } else {
+            &text
+        };
+        let kept = self.scrubber.cut_scrubbed(text, MAX_OUTPUT_BYTES, Keep::Tail, "");
         // `total - data.len()` bytes were cut by the drain, the rest by us.
         let total = total - data.len() + scrubbed_len;
         (kept.into_bytes(), total)
+    }
+
+    /// Scrubs `text` that a reader may have cut at its start (`head_dropped`)
+    /// and cuts it to `MAX_OUTPUT_BYTES`, keeping the end.
+    pub(crate) fn scrub_tail(&self, text: &str, head_dropped: bool) -> String {
+        use aivyx_secrets::Keep;
+        let scrubbed = self.scrubber.scrub_str(text);
+        let scrubbed = if head_dropped {
+            self.scrubber.strip_leading_fragment(&scrubbed, self.margin())
+        } else {
+            &scrubbed
+        };
+        self.scrubber.cut_scrubbed(scrubbed, MAX_OUTPUT_BYTES, Keep::Tail, "")
     }
 }
 
@@ -244,23 +243,18 @@ pub fn die_with_parent(
 /// (`cargo run &`, a daemonised grandchild) outlives the tool call, and a
 /// background job still holding the stdout/stderr pipes can't keep the
 /// call waiting until the timeout.
+///
+/// With `scrub` (a call that used secrets) the output is scrubbed of secret
+/// values before it is cut to size, so a value cut by the cap leaves no
+/// fragment. Pass `ctx.output_scrub().as_ref()`; there is no default, so a
+/// new caller has to decide.
 pub async fn run(
-    command: tokio::process::Command,
-    timeout: Duration,
-    cancellation: tokio_util::sync::CancellationToken,
-) -> Result<ToolOutput, ToolError> {
-    run_scrubbing(command, timeout, cancellation, None).await
-}
-
-/// `run`, with the output scrubbed of secret values before it is cut to
-/// size (see `OutputScrub`).
-pub async fn run_scrubbing(
     mut command: tokio::process::Command,
     timeout: Duration,
     cancellation: tokio_util::sync::CancellationToken,
     scrub: Option<&OutputScrub<'_>>,
 ) -> Result<ToolOutput, ToolError> {
-    let drain_cap = MAX_OUTPUT_BYTES + scrub.map_or(0, |s| s.margin);
+    let drain_cap = MAX_OUTPUT_BYTES + scrub.map_or(0, OutputScrub::margin);
     let finish = |drained: (Vec<u8>, usize)| match scrub {
         Some(s) => s.finish(drained),
         None => drained,
@@ -431,19 +425,10 @@ pub async fn run_noting_sandbox(
     command: tokio::process::Command,
     timeout: Duration,
     cancellation: tokio_util::sync::CancellationToken,
-) -> Result<ToolOutput, ToolError> {
-    run_noting_sandbox_scrubbing(command, timeout, cancellation, None).await
-}
-
-/// `run_noting_sandbox` with `run_scrubbing`'s output scrubbing.
-pub async fn run_noting_sandbox_scrubbing(
-    command: tokio::process::Command,
-    timeout: Duration,
-    cancellation: tokio_util::sync::CancellationToken,
     scrub: Option<&OutputScrub<'_>>,
 ) -> Result<ToolOutput, ToolError> {
     let sandboxed = aivyx_sandbox::is_sandboxed(&command);
-    let output = run_scrubbing(command, timeout, cancellation, scrub).await?;
+    let output = run(command, timeout, cancellation, scrub).await?;
     Ok(match output {
         ToolOutput::Ok(text) if sandboxed => match note_for_output(&text) {
             Some(note) => ToolOutput::Ok(format!("{text}\n--- {note}")),
@@ -869,6 +854,7 @@ warning: `vaops` (test \"api\") generated 1 warning\n";
             ),
             Duration::from_millis(500),
             tokio_util::sync::CancellationToken::new(),
+            None,
         )
         .await
         .unwrap_err();
@@ -890,6 +876,7 @@ warning: `vaops` (test \"api\") generated 1 warning\n";
             sh("sleep 30", dir.path()),
             Duration::from_millis(300),
             tokio_util::sync::CancellationToken::new(),
+            None,
         )
         .await
         .unwrap_err();
@@ -906,6 +893,7 @@ warning: `vaops` (test \"api\") generated 1 warning\n";
             sh("yes flood | head -c 200000; sleep 30", dir.path()),
             Duration::from_millis(1500),
             tokio_util::sync::CancellationToken::new(),
+            None,
         )
         .await
         .unwrap_err();
@@ -925,6 +913,7 @@ warning: `vaops` (test \"api\") generated 1 warning\n";
             sh(LATE_WRITER, dir.path()),
             Duration::from_secs(20),
             tokio_util::sync::CancellationToken::new(),
+            None,
         )
         .await
         .unwrap();
@@ -946,6 +935,7 @@ warning: `vaops` (test \"api\") generated 1 warning\n";
             sh("sleep 30 & echo started", dir.path()),
             Duration::from_secs(20),
             tokio_util::sync::CancellationToken::new(),
+            None,
         )
         .await
         .unwrap();
@@ -968,7 +958,7 @@ warning: `vaops` (test \"api\") generated 1 warning\n";
             tokio::time::sleep(Duration::from_millis(200)).await;
             cancel.cancel();
         });
-        let result = run(sh(script, dir.path()), Duration::from_secs(20), cancellation).await;
+        let result = run(sh(script, dir.path()), Duration::from_secs(20), cancellation, None).await;
         assert!(result.is_err());
 
         tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -983,6 +973,7 @@ warning: `vaops` (test \"api\") generated 1 warning\n";
             sh(script, dir.path()),
             Duration::from_secs(20),
             tokio_util::sync::CancellationToken::new(),
+            None,
         );
         // Dropped mid-run, the way an aborted turn drops it.
         assert!(tokio::time::timeout(Duration::from_millis(200), call).await.is_err());
@@ -1016,8 +1007,13 @@ warning: `vaops` (test \"api\") generated 1 warning\n";
     #[tokio::test]
     async fn a_command_with_the_parent_death_watcher_starts_and_runs() {
         let dir = tempfile::tempdir().unwrap();
-        let out = run(sh("sleep 0.3; echo ran", dir.path()), Duration::from_secs(10), Default::default())
-            .await;
+        let out = run(
+            sh("sleep 0.3; echo ran", dir.path()),
+            Duration::from_secs(10),
+            Default::default(),
+            None,
+        )
+        .await;
         let text = format!("{out:?}");
         assert!(text.contains("ran"), "{text}");
     }
@@ -1082,5 +1078,78 @@ warning: `vaops` (test \"api\") generated 1 warning\n";
         assert_eq!(total, total_written + 3);
         assert_eq!(data.len(), cap);
         assert!(data.ends_with(b"END"));
+    }
+}
+
+/// Shared by every capping tool's straddle tests: output shaped so that the
+/// cap (or the drain's own cut) lands inside a secret's value.
+#[cfg(test)]
+pub(crate) mod straddle {
+    use std::sync::Arc;
+
+    pub struct Case {
+        pub value: &'static str,
+        /// What the output prints: the value, or an encoded form of it.
+        pub form: &'static str,
+        pub scrubber: Arc<aivyx_secrets::Scrubber>,
+        /// Filler after the form so the cut lands `k` bytes before its end.
+        pub y: usize,
+    }
+
+    /// Plain, multibyte and percent-encoded; each cut at several offsets,
+    /// both at the final cap and at the drain's (cap + margin) cut. `after`
+    /// is how many bytes the tool prints after the filler.
+    pub fn cases(after: usize) -> Vec<Case> {
+        let mut out = Vec::new();
+        for (value, form) in [
+            ("s3cr3t-value-123", "s3cr3t-value-123"),
+            ("sécrèt-välue-ü9", "sécrèt-välue-ü9"),
+            ("p@ss/w0rd!s3cret", "p%40ss%2Fw0rd%21s3cret"),
+        ] {
+            let scrubber = Arc::new(aivyx_secrets::Scrubber::new(&[("tok", value)]));
+            let margin = scrubber.edge_margin();
+            for k in [4, 9, form.len() - 2] {
+                for cap in [super::MAX_OUTPUT_BYTES, super::MAX_OUTPUT_BYTES + margin] {
+                    out.push(Case {
+                        value,
+                        form,
+                        scrubber: Arc::clone(&scrubber),
+                        y: cap - k - after,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// `text` holds no 4-byte-or-longer piece of the value or its form.
+    pub fn assert_clean(text: &str, case: &Case) {
+        for secret in [case.value, case.form] {
+            for start in (0..secret.len()).filter(|i| secret.is_char_boundary(*i)) {
+                let mut end = start + 4;
+                if end > secret.len() {
+                    break;
+                }
+                while !secret.is_char_boundary(end) {
+                    end += 1;
+                }
+                let piece = &secret[start..end];
+                assert!(
+                    !text.contains(piece),
+                    "fragment {piece:?} of {secret:?} leaked (y = {}):\n{}",
+                    case.y,
+                    &text[text.len().saturating_sub(300)..]
+                );
+            }
+        }
+    }
+
+    /// A shell script printing 60000 `x`, the form, then `y` filler.
+    pub fn script(case: &Case) -> String {
+        format!(
+            "{{ head -c 60000 /dev/zero | tr '\\0' x; printf %s '{}'; \
+             head -c {} /dev/zero | tr '\\0' y; }}",
+            case.form, case.y
+        )
     }
 }

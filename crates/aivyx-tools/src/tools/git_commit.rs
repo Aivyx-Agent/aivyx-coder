@@ -145,6 +145,7 @@ impl Tool for GitCommitTool {
             git_command(&add_args, ctx),
             GIT_COMMIT_TIMEOUT,
             ctx.cancellation.clone(),
+            ctx.output_scrub().as_ref(),
         )
         .await?;
         if let ToolOutput::Ok(text) = &add_output
@@ -160,6 +161,7 @@ impl Tool for GitCommitTool {
             git_command(&commit_args, ctx),
             GIT_COMMIT_TIMEOUT,
             ctx.cancellation.clone(),
+            ctx.output_scrub().as_ref(),
         )
         .await
     }
@@ -238,9 +240,39 @@ mod tests {
 
     fn ctx(dir: &Path) -> ToolExecutionContext {
         ToolExecutionContext {
+            scrubber: None,
             cwd: dir.to_path_buf(),
             confiner: std::sync::Arc::new(aivyx_sandbox::NoopConfiner),
             cancellation: tokio_util::sync::CancellationToken::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_value_straddling_the_cap_leaves_no_fragment() {
+        use std::os::unix::fs::PermissionsExt;
+        // A pre-commit hook's stdout is part of the commit's output.
+        for case in crate::process::straddle::cases(0) {
+            let dir = tempfile::tempdir().unwrap();
+            init_repo(dir.path()).await;
+            let hook = dir.path().join(".git/hooks/pre-commit");
+            std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+            std::fs::write(
+                &hook,
+                format!("#!/bin/sh\n{}\n", crate::process::straddle::script(&case)),
+            )
+            .unwrap();
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(dir.path().join("tracked.txt"), "edited\n").unwrap();
+            let mut ctx = ctx(dir.path());
+            ctx.scrubber = Some(std::sync::Arc::clone(&case.scrubber));
+
+            let output = GitCommitTool::new(vec![])
+                .execute(json!({ "message": "straddle" }), &ctx)
+                .await
+                .unwrap();
+            let ToolOutput::Ok(text) = output else { panic!("expected Ok output") };
+            assert!(text.contains("bytes truncated"), "expected a cut stream");
+            crate::process::straddle::assert_clean(&text, &case);
         }
     }
 
@@ -264,6 +296,7 @@ mod tests {
         let cwd = dir.path().canonicalize().unwrap();
         std::fs::write(cwd.join("tracked.txt"), "edited\n").unwrap();
         let ctx = ToolExecutionContext {
+            scrubber: None,
             cwd: cwd.clone(),
             confiner: aivyx_sandbox::build_confiner(&cwd, &[], &[], aivyx_sandbox::ConfineOptions::new()),
             cancellation: tokio_util::sync::CancellationToken::new(),

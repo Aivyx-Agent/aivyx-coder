@@ -2622,9 +2622,13 @@ impl Agent {
             .kill_on_drop(true);
         let command = scoped.confiner.confine(command);
 
-        let output =
-            aivyx_tools::run_noting_sandbox(command, scoped.spec.timeout, cancellation.clone())
-                .await;
+        let output = aivyx_tools::run_noting_sandbox(
+            command,
+            scoped.spec.timeout,
+            cancellation.clone(),
+            None,
+        )
+        .await;
         let mut result = ToolResult {
             call_id: call.id.clone(),
             output: output.unwrap_or_else(|err| ToolOutput::Error(err.to_string())),

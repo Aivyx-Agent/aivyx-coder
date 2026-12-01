@@ -504,6 +504,7 @@ mod tests {
 
     fn ctx() -> ToolExecutionContext {
         ToolExecutionContext {
+            scrubber: None,
             cwd: std::env::temp_dir(),
             confiner: Arc::new(aivyx_sandbox::NoopConfiner),
             cancellation: tokio_util::sync::CancellationToken::new(),
@@ -803,6 +804,7 @@ mod tests {
         let provider = Arc::new(provider);
         let tool = GenerateImageTool::new(provider.clone(), vec![]);
         let ctx = ToolExecutionContext {
+            scrubber: None,
             cwd: dir.path().to_path_buf(),
             confiner: Arc::new(aivyx_sandbox::NoopConfiner),
             cancellation: tokio_util::sync::CancellationToken::new(),
@@ -836,6 +838,7 @@ mod tests {
         let provider = Arc::new(provider);
         let tool = GenerateImageTool::new(provider.clone(), vec![secret.canonicalize().unwrap()]);
         let ctx = ToolExecutionContext {
+            scrubber: None,
             cwd: dir.path().to_path_buf(),
             confiner: Arc::new(aivyx_sandbox::NoopConfiner),
             cancellation: tokio_util::sync::CancellationToken::new(),

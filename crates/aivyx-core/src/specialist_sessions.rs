@@ -1205,6 +1205,7 @@ mod specialist_session_tests {
 
     fn exec_ctx(cwd: &std::path::Path) -> ToolExecutionContext {
         ToolExecutionContext {
+            scrubber: None,
             cwd: cwd.to_path_buf(),
             confiner: Arc::new(NoopConfiner),
             cancellation: CancellationToken::new(),

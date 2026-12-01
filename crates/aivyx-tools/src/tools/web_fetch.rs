@@ -214,7 +214,7 @@ impl Tool for WebFetchTool {
                 return Err(ToolError::ExecutionFailed("fetch was cancelled".to_string()));
             }
         };
-        let mut out = head_truncate(&text);
+        let mut out = head_truncate(&text, ctx.output_scrub().as_ref());
         if cut {
             out.push_str(&format!(
                 "\n\n[... the page is larger than {} MiB; the rest was not read ...]",
@@ -301,19 +301,34 @@ fn break_long_runs(html: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
-fn head_truncate(text: &str) -> String {
+/// The head of `text`, cut on a char boundary with a note of how much was
+/// dropped. With `scrub` the whole text is scrubbed first, so a secret's
+/// value straddling the cut is replaced whole, never left as a fragment.
+fn head_truncate(text: &str, scrub: Option<&crate::process::OutputScrub<'_>>) -> String {
+    let scrubbed;
+    let text = match scrub {
+        Some(scrub) => {
+            scrubbed = scrub.scrubber.scrub_str(text);
+            scrubbed.as_str()
+        }
+        None => text,
+    };
     if text.len() <= MAX_FETCH_OUTPUT_BYTES {
         return text.to_string();
     }
-    let mut end = MAX_FETCH_OUTPUT_BYTES;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!(
-        "{}\n\n[... {} more bytes truncated ...]",
-        &text[..end],
-        text.len() - end
-    )
+    let kept = match scrub {
+        Some(scrub) => {
+            scrub.scrubber.cut_scrubbed(text, MAX_FETCH_OUTPUT_BYTES, aivyx_secrets::Keep::Head, "")
+        }
+        None => {
+            let mut end = MAX_FETCH_OUTPUT_BYTES;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text[..end].to_string()
+        }
+    };
+    format!("{kept}\n\n[... {} more bytes truncated ...]", text.len() - kept.len())
 }
 
 #[cfg(test)]
@@ -330,6 +345,7 @@ mod tests {
 
     fn ctx(cancellation: tokio_util::sync::CancellationToken) -> ToolExecutionContext {
         ToolExecutionContext {
+            scrubber: None,
             cwd: std::env::temp_dir(),
             confiner: std::sync::Arc::new(aivyx_sandbox::NoopConfiner),
             cancellation,
@@ -347,15 +363,60 @@ mod tests {
     }
 
     #[test]
+    fn head_truncate_scrubs_before_cutting() {
+        for case in crate::process::straddle::cases(0) {
+            // Cut on the head: the filler first, the form across the cap.
+            let k = case.form.len() / 2;
+            let text = format!(
+                "{}{}{}",
+                "y".repeat(MAX_FETCH_OUTPUT_BYTES - k),
+                case.form,
+                "z".repeat(1000)
+            );
+            let scrub = crate::process::OutputScrub::new(&case.scrubber);
+            let out = head_truncate(&text, Some(&scrub));
+            assert!(out.contains("more bytes truncated"), "expected a cut");
+            crate::process::straddle::assert_clean(&out, &case);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fetched_value_straddling_the_cap_leaves_no_fragment() {
+        let case = &crate::process::straddle::cases(0)[0];
+        // Words of 3 bytes: sweeping the count moves the value across the cap.
+        for words in 16990..17075 {
+            let body = format!(
+                "<html><body><p>{}{} tail</p></body></html>",
+                "ab ".repeat(words),
+                case.form
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let addr = spawn_mock_http_server(Box::leak(response.into_boxed_str())).await;
+            let mut ctx = ctx(tokio_util::sync::CancellationToken::new());
+            ctx.scrubber = Some(std::sync::Arc::clone(&case.scrubber));
+            let output = WebFetchTool::new(5, true)
+                .execute(json!({ "url": format!("http://{addr}/") }), &ctx)
+                .await
+                .unwrap();
+            let ToolOutput::Ok(text) = output else { panic!("expected Ok output") };
+            crate::process::straddle::assert_clean(&text, case);
+        }
+    }
+
+    #[test]
     fn head_truncate_leaves_short_text_untouched() {
         let text = "short text";
-        assert_eq!(head_truncate(text), text);
+        assert_eq!(head_truncate(text, None), text);
     }
 
     #[test]
     fn head_truncate_cuts_long_text_and_notes_how_much() {
         let text = "x".repeat(MAX_FETCH_OUTPUT_BYTES + 500);
-        let result = head_truncate(&text);
+        let result = head_truncate(&text, None);
         assert!(result.contains("truncated"));
         assert!(result.contains("500 more bytes"));
         assert!(result.starts_with(&"x".repeat(100)));
@@ -371,7 +432,7 @@ mod tests {
         let mut text = "a".repeat(MAX_FETCH_OUTPUT_BYTES - 1);
         text.push('€');
         text.push_str("more text after");
-        let result = head_truncate(&text); // must not panic
+        let result = head_truncate(&text, None); // must not panic
         assert!(result.contains("truncated"));
     }
 
@@ -498,6 +559,7 @@ mod audit_probes {
         });
         let tool = WebFetchTool::new(30, true);
         let ctx = ToolExecutionContext {
+            scrubber: None,
             cwd: std::env::temp_dir(),
             confiner: std::sync::Arc::new(aivyx_sandbox::NoopConfiner),
             cancellation: tokio_util::sync::CancellationToken::new(),
@@ -538,6 +600,7 @@ mod audit_probes {
         });
         let tool = WebFetchTool::new(30, true);
         let ctx = ToolExecutionContext {
+            scrubber: None,
             cwd: std::env::temp_dir(),
             confiner: std::sync::Arc::new(aivyx_sandbox::NoopConfiner),
             cancellation: tokio_util::sync::CancellationToken::new(),

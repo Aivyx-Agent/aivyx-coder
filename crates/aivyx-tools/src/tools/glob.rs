@@ -168,6 +168,7 @@ mod tests {
 
     async fn run(tool: &GlobTool, dir: &Path, arguments: serde_json::Value) -> ToolOutput {
         let ctx = ToolExecutionContext {
+            scrubber: None,
             cwd: dir.to_path_buf(),
             confiner: std::sync::Arc::new(aivyx_sandbox::NoopConfiner),
             cancellation: tokio_util::sync::CancellationToken::new(),

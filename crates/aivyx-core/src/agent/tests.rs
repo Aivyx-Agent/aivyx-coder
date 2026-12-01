@@ -7842,6 +7842,7 @@ async fn clear_conversation_closes_all_open_specialist_sessions_when_a_pool_is_s
     };
     let spawn_tool = SpawnSpecialistTool::new(cfg);
     let ctx = ToolExecutionContext {
+        scrubber: None,
         cwd: Path::new(".").to_path_buf(),
         confiner: Arc::new(NoopConfiner),
         cancellation: CancellationToken::new(),

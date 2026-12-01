@@ -186,7 +186,13 @@ impl Tool for GitReadTool {
             .stderr(Stdio::piped());
         let command = ctx.confiner.confine(command);
 
-        run(command, GIT_READ_TIMEOUT, ctx.cancellation.clone()).await
+        run(
+            command,
+            GIT_READ_TIMEOUT,
+            ctx.cancellation.clone(),
+            ctx.output_scrub().as_ref(),
+        )
+        .await
     }
 }
 
@@ -250,6 +256,7 @@ mod tests {
 
     fn ctx(dir: &Path) -> ToolExecutionContext {
         ToolExecutionContext {
+            scrubber: None,
             cwd: dir.to_path_buf(),
             confiner: std::sync::Arc::new(aivyx_sandbox::NoopConfiner),
             cancellation: tokio_util::sync::CancellationToken::new(),
@@ -262,6 +269,27 @@ mod tests {
             panic!("expected Ok output")
         };
         text
+    }
+
+    #[tokio::test]
+    async fn a_value_straddling_the_cap_leaves_no_fragment() {
+        // The diff's one long added line ends in `\n` after the filler.
+        for case in crate::process::straddle::cases(1) {
+            let dir = tempfile::tempdir().unwrap();
+            init_repo(dir.path()).await;
+            let line = format!("{}{}{}\n", "x".repeat(60000), case.form, "y".repeat(case.y));
+            std::fs::write(dir.path().join("tracked.txt"), line).unwrap();
+            let mut ctx = ctx(dir.path());
+            ctx.scrubber = Some(std::sync::Arc::clone(&case.scrubber));
+
+            let output = GitReadTool::new(vec![])
+                .execute(json!({ "mode": "diff" }), &ctx)
+                .await
+                .unwrap();
+            let ToolOutput::Ok(text) = output else { panic!("expected Ok output") };
+            assert!(text.contains("bytes truncated"), "expected a cut stream");
+            crate::process::straddle::assert_clean(&text, &case);
+        }
     }
 
     #[tokio::test]

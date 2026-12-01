@@ -10,7 +10,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::process::{CommandSpec, OutputScrub, run_noting_sandbox_scrubbing};
+use crate::process::{CommandSpec, OutputScrub, run_noting_sandbox};
 use crate::{SecretNoticeSlot, SecretNotes, Tool, ToolError, ToolExecutionContext};
 
 #[derive(Deserialize, JsonSchema)]
@@ -212,14 +212,13 @@ impl Tool for RunCommandTool {
                 Err(refusal) => return Ok(ToolOutput::Denied(refusal)),
             }
         }
-        // The cut keeps this much extra, so a value split by the cap is
-        // recognised: longer than any encoded form of any value.
-        let margin = env.values().map(|v| 4 * v.len() + 16).max().unwrap_or(0);
-        let scrub = (!used.is_empty()).then(|| OutputScrub {
-            scrubber: &scrubber,
-            margin,
-            handles: used.iter().map(|n| aivyx_secrets::handle(n)).collect(),
-        });
+        // The env's own secrets first; else the call's (handles in the model's
+        // arguments), whose scrubber the executor put in the context.
+        let scrub = if used.is_empty() {
+            ctx.output_scrub()
+        } else {
+            Some(OutputScrub::new(&scrubber))
+        };
 
         let mut command = tokio::process::Command::new(&spec.program);
         command
@@ -243,7 +242,7 @@ impl Tool for RunCommandTool {
                 }
             }
         }
-        let result = run_noting_sandbox_scrubbing(
+        let result = run_noting_sandbox(
             command,
             spec.timeout,
             ctx.cancellation.clone(),
@@ -251,7 +250,7 @@ impl Tool for RunCommandTool {
         )
         .await;
         drop(env);
-        if scrub.is_none() {
+        if used.is_empty() {
             return result;
         }
         // The cut is already scrubbed; this catches what the tool itself
@@ -290,6 +289,7 @@ mod tests {
 
     async fn run_tool(tool: &RunCommandTool, command: &str) -> Result<ToolOutput, ToolError> {
         let ctx = ToolExecutionContext {
+            scrubber: None,
             cwd: std::env::temp_dir(),
             confiner: std::sync::Arc::new(aivyx_sandbox::NoopConfiner),
             cancellation: tokio_util::sync::CancellationToken::new(),
@@ -564,6 +564,7 @@ mod tests {
         )]);
         let cancellation = tokio_util::sync::CancellationToken::new();
         let ctx = ToolExecutionContext {
+            scrubber: None,
             cwd: std::env::temp_dir(),
             confiner: std::sync::Arc::new(aivyx_sandbox::NoopConfiner),
             cancellation: cancellation.clone(),

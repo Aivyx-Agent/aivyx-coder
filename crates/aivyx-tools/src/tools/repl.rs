@@ -191,10 +191,24 @@ async fn wait_for_quiet(
 /// Takes everything currently buffered, leaving the buffer empty — a
 /// "drain," never a "peek," so output is never reported twice across
 /// calls.
-fn drain_output(output: &Arc<std::sync::Mutex<VecDeque<u8>>>) -> String {
+///
+/// With `scrub` (the call used secrets) the text is scrubbed before it is
+/// cut: the buffer evicts its oldest bytes at `MAX_OUTPUT_BYTES`, and a
+/// buffer at the cap is taken as having lost its head, so what a value's
+/// cut-off front left there is dropped too.
+fn drain_output(
+    output: &Arc<std::sync::Mutex<VecDeque<u8>>>,
+    scrub: Option<&crate::process::OutputScrub<'_>>,
+) -> String {
     let mut buf = output.lock().unwrap();
     let drained: VecDeque<u8> = std::mem::take(&mut *buf);
-    plain_text(&String::from_utf8_lossy(&drained.into_iter().collect::<Vec<u8>>()))
+    drop(buf);
+    let head_dropped = drained.len() >= crate::process::MAX_OUTPUT_BYTES;
+    let text = plain_text(&String::from_utf8_lossy(&drained.into_iter().collect::<Vec<u8>>()));
+    match scrub {
+        Some(scrub) => scrub.scrub_tail(&text, head_dropped),
+        None => text,
+    }
 }
 
 /// What the model should read from a terminal: the text without control
@@ -508,7 +522,7 @@ impl Tool for ReplStartTool {
         tokio::spawn(idle_watcher(Arc::clone(&self.session), self.idle_timeout));
 
         wait_for_quiet(&output, self.quiet_window, self.max_wait, &ctx.cancellation).await;
-        let initial_output = drain_output(&output);
+        let initial_output = drain_output(&output, ctx.output_scrub().as_ref());
 
         Ok(ToolOutput::Ok(format!(
             "started `{} {}`\n{initial_output}",
@@ -639,7 +653,7 @@ impl Tool for ReplSendTool {
             // read and this `try_wait()` observation aren't atomic, so the
             // very last bytes written right before exit can occasionally
             // be missed.
-            let final_output = drain_output(&session.output);
+            let final_output = drain_output(&session.output, ctx.output_scrub().as_ref());
             *guard = None;
             return Ok(ToolOutput::Ok(format!(
                 "process exited with status {}\n{final_output}",
@@ -667,7 +681,7 @@ impl Tool for ReplSendTool {
             if session.pty_master.write_all(line.as_bytes()).await.is_err() {
                 // Most likely a broken pipe in the narrow window since the
                 // try_wait() check above — the process exited right then.
-                let final_output = drain_output(&session.output);
+                let final_output = drain_output(&session.output, ctx.output_scrub().as_ref());
                 *guard = None;
                 return Ok(ToolOutput::Ok(format!(
                     "process exited (broken pipe while sending input)\n{final_output}"
@@ -676,7 +690,7 @@ impl Tool for ReplSendTool {
         }
 
         wait_for_quiet(&session.output, self.quiet_window, self.max_wait, &ctx.cancellation).await;
-        let output = drain_output(&session.output);
+        let output = drain_output(&session.output, ctx.output_scrub().as_ref());
         Ok(ToolOutput::Ok(output))
     }
 }
@@ -739,7 +753,7 @@ impl Tool for ReplStopTool {
     async fn execute(
         &self,
         _arguments: serde_json::Value,
-        _ctx: &ToolExecutionContext,
+        ctx: &ToolExecutionContext,
     ) -> Result<ToolOutput, ToolError> {
         let mut guard = self.session.lock().await;
         let Some(mut session) = guard.take() else {
@@ -750,7 +764,7 @@ impl Tool for ReplStopTool {
         drop(guard);
 
         if let Ok(Some(status)) = session.child.try_wait() {
-            let final_output = drain_output(&session.output);
+            let final_output = drain_output(&session.output, ctx.output_scrub().as_ref());
             return Ok(ToolOutput::Ok(format!(
                 "process had already exited with status {} before repl_stop was called\n{final_output}",
                 format_exit_status(status)
@@ -759,13 +773,32 @@ impl Tool for ReplStopTool {
 
         session.group.kill();
         let _ = session.child.wait().await;
-        let final_output = drain_output(&session.output);
+        let final_output = drain_output(&session.output, ctx.output_scrub().as_ref());
         Ok(ToolOutput::Ok(format!("process stopped\n{final_output}")))
     }
 }
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_drain_scrubs_before_the_buffers_cap_cut_the_value() {
+        for case in crate::process::straddle::cases(0) {
+            // The reader evicted the front: the buffer starts inside the
+            // form and is exactly at the cap.
+            let k = case.form.len() / 2;
+            let mut tail = case.form.as_bytes()[case.form.len() - k..].to_vec();
+            tail.extend(std::iter::repeat_n(b'y', crate::process::MAX_OUTPUT_BYTES - tail.len()));
+            let output = Arc::new(std::sync::Mutex::new(VecDeque::from(tail)));
+            let scrub = crate::process::OutputScrub::new(&case.scrubber);
+
+            let text = drain_output(&output, Some(&scrub));
+            crate::process::straddle::assert_clean(&text, &case);
+            // Without secrets the drain is the plain text, unchanged.
+            let plain = Arc::new(std::sync::Mutex::new(VecDeque::from(b"a\r\nb".to_vec())));
+            assert_eq!(drain_output(&plain, None), "a\nb");
+        }
+    }
     use super::*;
     use std::path::PathBuf;
 
@@ -779,6 +812,7 @@ mod tests {
 
     fn ctx() -> ToolExecutionContext {
         ToolExecutionContext {
+            scrubber: None,
             cwd: PathBuf::from("."),
             confiner: Arc::new(aivyx_sandbox::NoopConfiner),
             cancellation: tokio_util::sync::CancellationToken::new(),
@@ -835,6 +869,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().canonicalize().unwrap();
         let ctx = ToolExecutionContext {
+            scrubber: None,
             cwd: cwd.clone(),
             confiner: Arc::new(aivyx_sandbox::LandlockConfiner::new(&cwd, &[], &[], true)),
             cancellation: tokio_util::sync::CancellationToken::new(),
@@ -1167,6 +1202,7 @@ mod tests {
         }
 
         let ctx_in_repo = ToolExecutionContext {
+            scrubber: None,
             cwd: cwd.clone(),
             confiner: Arc::new(aivyx_sandbox::NoopConfiner),
             cancellation: tokio_util::sync::CancellationToken::new(),
@@ -1296,6 +1332,7 @@ mod tests {
         }
 
         let ctx_in_repo = ToolExecutionContext {
+            scrubber: None,
             cwd: cwd.clone(),
             confiner: Arc::new(aivyx_sandbox::NoopConfiner),
             cancellation: tokio_util::sync::CancellationToken::new(),

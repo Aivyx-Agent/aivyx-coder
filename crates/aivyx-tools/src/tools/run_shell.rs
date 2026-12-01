@@ -93,7 +93,13 @@ impl Tool for RunShellTool {
             .kill_on_drop(true);
         let command = ctx.confiner.confine(command);
 
-        run_noting_sandbox(command, SHELL_TIMEOUT, ctx.cancellation.clone()).await
+        run_noting_sandbox(
+            command,
+            SHELL_TIMEOUT,
+            ctx.cancellation.clone(),
+            ctx.output_scrub().as_ref(),
+        )
+        .await
     }
 }
 
@@ -103,6 +109,7 @@ mod tests {
 
     async fn run_tool(command: &str) -> Result<ToolOutput, ToolError> {
         let ctx = ToolExecutionContext {
+            scrubber: None,
             cwd: std::env::temp_dir(),
             confiner: std::sync::Arc::new(aivyx_sandbox::NoopConfiner),
             cancellation: tokio_util::sync::CancellationToken::new(),
@@ -110,6 +117,28 @@ mod tests {
         RunShellTool
             .execute(json!({ "command": command }), &ctx)
             .await
+    }
+
+    #[tokio::test]
+    async fn a_value_straddling_the_cap_leaves_no_fragment() {
+        for case in crate::process::straddle::cases(0) {
+            for redirect in ["", ">&2"] {
+                let ctx = ToolExecutionContext {
+                    scrubber: Some(std::sync::Arc::clone(&case.scrubber)),
+                    cwd: std::env::temp_dir(),
+                    confiner: std::sync::Arc::new(aivyx_sandbox::NoopConfiner),
+                    cancellation: tokio_util::sync::CancellationToken::new(),
+                };
+                let command = format!("{} {redirect}", crate::process::straddle::script(&case));
+                let ToolOutput::Ok(text) =
+                    RunShellTool.execute(json!({ "command": command }), &ctx).await.unwrap()
+                else {
+                    panic!("expected Ok output")
+                };
+                assert!(text.contains("bytes truncated"), "expected a cut stream");
+                crate::process::straddle::assert_clean(&text, &case);
+            }
+        }
     }
 
     #[tokio::test]
@@ -137,6 +166,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().canonicalize().unwrap();
         let ctx = ToolExecutionContext {
+            scrubber: None,
             cwd: cwd.clone(),
             confiner: aivyx_sandbox::build_confiner(
                 &cwd,
@@ -175,6 +205,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().canonicalize().unwrap();
         let ctx = ToolExecutionContext {
+            scrubber: None,
             cwd: cwd.clone(),
             confiner: aivyx_sandbox::build_confiner(
                 &cwd,

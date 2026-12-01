@@ -537,6 +537,7 @@ mod delegation_tests {
 
     fn exec_ctx(cwd: &std::path::Path) -> ToolExecutionContext {
         ToolExecutionContext {
+            scrubber: None,
             cwd: cwd.to_path_buf(),
             confiner: Arc::new(NoopConfiner),
             cancellation: CancellationToken::new(),
@@ -664,6 +665,7 @@ mod delegation_tests {
 
         let tool = DelegateToSpecialistTool::new(config);
         let ctx = ToolExecutionContext {
+            scrubber: None,
             cwd: dir.path().to_path_buf(),
             confiner: Arc::new(NoopConfiner),
             cancellation: CancellationToken::new(),
@@ -727,6 +729,7 @@ mod delegation_tests {
 
         let tool = DelegateToSpecialistTool::new(config);
         let ctx = ToolExecutionContext {
+            scrubber: None,
             cwd: dir.path().to_path_buf(),
             confiner: Arc::new(NoopConfiner),
             cancellation: CancellationToken::new(),

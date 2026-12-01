@@ -181,6 +181,7 @@ mod tests {
 
     fn ctx() -> ToolExecutionContext {
         ToolExecutionContext {
+            scrubber: None,
             cwd: std::env::temp_dir(),
             confiner: std::sync::Arc::new(aivyx_sandbox::NoopConfiner),
             cancellation: tokio_util::sync::CancellationToken::new(),

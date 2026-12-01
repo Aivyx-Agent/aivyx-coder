@@ -523,6 +523,7 @@ mod tests {
 
     fn exec_ctx(cwd: &Path) -> ToolExecutionContext {
         ToolExecutionContext {
+            scrubber: None,
             cwd: cwd.to_path_buf(),
             confiner: Arc::new(NoopConfiner),
             cancellation: CancellationToken::new(),
