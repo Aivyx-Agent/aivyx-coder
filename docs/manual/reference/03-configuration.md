@@ -127,7 +127,7 @@ Fixed set of commands the `run_command` tool may execute — the model selects o
 | `program` | string | `"cargo"` | The program to run. |
 | `args` | list of string | `["test"]` | Its fixed arguments. The model can't add to them. |
 | `timeout_secs` | integer | `600` | Overrides the tool's default timeout for this command when set. |
-| `env` | table of string |  | Environment variables set on the command. A value may contain a secret handle such as `{{secret:NAME}}`: it is filled in from the secret store on each run, the secret must be bound to `run_command` (and, if it lists `commands`, to this command's name), and the command's output is scrubbed of it. |
+| `env` | table of string |  | Environment variables set on the command. A value may contain a secret handle such as `{{secret:NAME}}`: it is filled in from the secret store on each run, the secret must be bound to `run_command` (and, if it lists `commands`, to this command's name), and the command's output is scrubbed of it (best effort: a command can still print the value in a form that isn't recognised). Bind a secret with `commands` only to commands that don't run project code, such as a deploy script; a build or test command runs code that could send the value anywhere. |
 
 ### `[sandbox]`
 

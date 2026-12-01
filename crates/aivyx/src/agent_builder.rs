@@ -1020,6 +1020,7 @@ pub(crate) async fn build_agent(
     // touches nothing: the keyring is only probed when a call first needs a
     // value, and the file-vault note is handed to the agent then
     // (`ToolExecutor::take_secret_notice`).
+    let secret_notice = aivyx_tools::SecretNoticeSlot::default();
     let secret_store = crate::secret_store::store_dirs().map(|(config_dir, state_dir)| {
         let store = Arc::new(crate::secret_store::CoderSecretStore::open(
             &config_dir,
@@ -1032,14 +1033,16 @@ pub(crate) async fn build_agent(
     });
     if !command_specs.is_empty() {
         let mut run_command = RunCommandTool::new(command_specs.clone()).with_env(
-            allowed_commands
-                .iter()
-                .filter(|c| !c.env.is_empty())
-                .map(|c| (c.name.clone(), c.env.clone()))
-                .collect(),
+            allowed_commands.iter().map(|c| c.env.clone()).collect(),
         );
-        if let Some((store, _)) = &secret_store {
-            run_command = run_command.with_secrets(Arc::clone(store));
+        if let Some((store, notes)) = &secret_store {
+            let notes = Arc::clone(notes);
+            run_command = run_command
+                .with_secrets(Arc::clone(store))
+                .with_secret_notes(
+                    Arc::new(move || notes.take_note()),
+                    secret_notice.clone(),
+                );
         }
         registry.register(Arc::new(run_command));
     }
@@ -1519,6 +1522,7 @@ pub(crate) async fn build_agent(
     let mut executor = ToolExecutor::new(registry, Arc::clone(&gate), Arc::clone(&confiner));
     if let Some((store, notes)) = secret_store {
         executor = executor
+            .with_secret_notice_slot(secret_notice)
             .with_secrets(store)
             .with_secret_notes(Arc::new(move || notes.take_note()));
     }

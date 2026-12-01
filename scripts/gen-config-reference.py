@@ -134,7 +134,7 @@ MEANINGS = {
     "permissions.allowed_commands.name": "The name the model uses to ask for this command.",
     "permissions.allowed_commands.program": "The program to run.",
     "permissions.allowed_commands.args": "Its fixed arguments. The model can't add to them.",
-    "permissions.allowed_commands.env": "Environment variables set on the command. A value may contain a secret handle such as `{{secret:NAME}}`: it is filled in from the secret store on each run, the secret must be bound to `run_command` (and, if it lists `commands`, to this command's name), and the command's output is scrubbed of it.",
+    "permissions.allowed_commands.env": "Environment variables set on the command. A value may contain a secret handle such as `{{secret:NAME}}`: it is filled in from the secret store on each run, the secret must be bound to `run_command` (and, if it lists `commands`, to this command's name), and the command's output is scrubbed of it (best effort: a command can still print the value in a form that isn't recognised). Bind a secret with `commands` only to commands that don't run project code, such as a deploy script; a build or test command runs code that could send the value anywhere.",
     "web.search_base_url": "Your SearXNG instance. Without it, `web_search` explains that it isn't set up.",
     "lsp.timeout_secs": "Longest wait for one language-server request, in seconds. Default 60 — the first call in a big project may index for a while.",
     "broker.base_url": "Address of a running aivyx-broker, e.g. `http://127.0.0.1:8899`. Required for `[backend] kind = \"llama_server_broker\"`, and then the address chat connects to. The image tools use it too, or `http://127.0.0.1:8899` when unset.",

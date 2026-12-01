@@ -29,6 +29,58 @@ pub struct CommandSpec {
     pub timeout: Duration,
 }
 
+/// Scrubs a command's output of secret values *before* it is cut to
+/// `MAX_OUTPUT_BYTES`, so a value straddling the cut leaves no fragment.
+pub struct OutputScrub<'a> {
+    pub scrubber: &'a aivyx_secrets::Scrubber,
+    /// Longer than any form of any value (e.g. `4 * value length + 16`):
+    /// the drain keeps this much extra, so a value cut at its front is
+    /// recognisable as a fragment and dropped.
+    pub margin: usize,
+    /// The handle texts the scrubber writes, e.g. `{{secret:tok}}`.
+    pub handles: Vec<String>,
+}
+
+impl OutputScrub<'_> {
+    /// What a drain read, scrubbed and cut to the cap, with the true total
+    /// adjusted so the truncation marker still counts what was dropped.
+    fn finish(&self, (data, total): (Vec<u8>, usize)) -> (Vec<u8>, usize) {
+        let drain_cut = total > data.len();
+        let mut text = self.scrubber.scrub_str(&String::from_utf8_lossy(&data));
+        let scrubbed_len = text.len();
+        let mut start = 0;
+        if drain_cut {
+            // A fragment of a value cut by the drain sits within the first
+            // `margin` bytes (no match precedes it, so scrubbing left them
+            // alone).
+            start = self.margin.min(text.len());
+        }
+        if text.len() - start > MAX_OUTPUT_BYTES {
+            start = text.len() - MAX_OUTPUT_BYTES;
+        }
+        if start > 0 {
+            while !text.is_char_boundary(start) {
+                start += 1;
+            }
+            // The cut may leave the tail of a handle.
+            let rest = &text[start..];
+            let partial = self
+                .handles
+                .iter()
+                .flat_map(|h| (1..h.len()).filter(|k| h.is_char_boundary(*k)).map(move |k| &h[k..]))
+                .filter(|suffix| rest.starts_with(suffix))
+                .map(str::len)
+                .max()
+                .unwrap_or(0);
+            start += partial;
+        }
+        let kept = text.split_off(start);
+        // `total - data.len()` bytes were cut by the drain, the rest by us.
+        let total = total - data.len() + scrubbed_len;
+        (kept.into_bytes(), total)
+    }
+}
+
 enum RunOutcome {
     /// The output is in the drains (`take_drained`).
     Exited { status: ExitStatus },
@@ -193,10 +245,26 @@ pub fn die_with_parent(
 /// background job still holding the stdout/stderr pipes can't keep the
 /// call waiting until the timeout.
 pub async fn run(
-    mut command: tokio::process::Command,
+    command: tokio::process::Command,
     timeout: Duration,
     cancellation: tokio_util::sync::CancellationToken,
 ) -> Result<ToolOutput, ToolError> {
+    run_scrubbing(command, timeout, cancellation, None).await
+}
+
+/// `run`, with the output scrubbed of secret values before it is cut to
+/// size (see `OutputScrub`).
+pub async fn run_scrubbing(
+    mut command: tokio::process::Command,
+    timeout: Duration,
+    cancellation: tokio_util::sync::CancellationToken,
+    scrub: Option<&OutputScrub<'_>>,
+) -> Result<ToolOutput, ToolError> {
+    let drain_cap = MAX_OUTPUT_BYTES + scrub.map_or(0, |s| s.margin);
+    let finish = |drained: (Vec<u8>, usize)| match scrub {
+        Some(s) => s.finish(drained),
+        None => drained,
+    };
     // Makes the child its own process-group leader (`LandlockConfiner`
     // already does; `NoopConfiner` doesn't), so the group can be killed
     // as a whole instead of only the direct child.
@@ -235,9 +303,9 @@ pub async fn run(
     // drain that finished before a timeout is neither polled again nor
     // lost.
     let mut stdout_drain =
-        futures::future::maybe_done(tokio::spawn(drain_capped_tail(stdout, MAX_OUTPUT_BYTES)));
+        futures::future::maybe_done(tokio::spawn(drain_capped_tail(stdout, drain_cap)));
     let mut stderr_drain =
-        futures::future::maybe_done(tokio::spawn(drain_capped_tail(stderr, MAX_OUTPUT_BYTES)));
+        futures::future::maybe_done(tokio::spawn(drain_capped_tail(stderr, drain_cap)));
     // Once the direct child exits, kill the rest of its group: whatever
     // it left behind holds no claim on the call, and killing it closes
     // any pipe ends it inherited, so the drains above can finish.
@@ -267,8 +335,8 @@ pub async fn run(
     match outcome {
         RunOutcome::Exited { status } => Ok(ToolOutput::Ok(format_output(
             status,
-            take_drained(&mut stdout_drain),
-            take_drained(&mut stderr_drain),
+            finish(take_drained(&mut stdout_drain)),
+            finish(take_drained(&mut stderr_drain)),
         ))),
         RunOutcome::TimedOut => {
             // The group is dead, so its pipe ends are closed and the drains
@@ -281,8 +349,8 @@ pub async fn run(
             .await;
             Err(ToolError::ExecutionFailed(timed_out_message(
                 timeout,
-                take_drained(&mut stdout_drain),
-                take_drained(&mut stderr_drain),
+                finish(take_drained(&mut stdout_drain)),
+                finish(take_drained(&mut stderr_drain)),
             )))
         }
         RunOutcome::Cancelled => {
@@ -364,8 +432,18 @@ pub async fn run_noting_sandbox(
     timeout: Duration,
     cancellation: tokio_util::sync::CancellationToken,
 ) -> Result<ToolOutput, ToolError> {
+    run_noting_sandbox_scrubbing(command, timeout, cancellation, None).await
+}
+
+/// `run_noting_sandbox` with `run_scrubbing`'s output scrubbing.
+pub async fn run_noting_sandbox_scrubbing(
+    command: tokio::process::Command,
+    timeout: Duration,
+    cancellation: tokio_util::sync::CancellationToken,
+    scrub: Option<&OutputScrub<'_>>,
+) -> Result<ToolOutput, ToolError> {
     let sandboxed = aivyx_sandbox::is_sandboxed(&command);
-    let output = run(command, timeout, cancellation).await?;
+    let output = run_scrubbing(command, timeout, cancellation, scrub).await?;
     Ok(match output {
         ToolOutput::Ok(text) if sandboxed => match note_for_output(&text) {
             Some(note) => ToolOutput::Ok(format!("{text}\n--- {note}")),

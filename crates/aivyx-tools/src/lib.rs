@@ -55,7 +55,8 @@ pub use path_resolve::{missing_leading_slash, resolve};
 pub use process::{
     CommandSpec, ParentDeathGuard, ProcessGroup, SANDBOX_DENIAL_NOTE, SANDBOX_FAILURE_NOTE,
     die_with_parent, kill_all_process_groups, kill_process_group, mentions_permission_error,
-    output_in_group, run, run_noting_sandbox, sandbox_note,
+    OutputScrub, output_in_group, run, run_noting_sandbox, run_noting_sandbox_scrubbing,
+    run_scrubbing, sandbox_note,
 };
 pub use tools::{
     CoderTextCompleter, DeleteFileTool, EditFileTool, FindReferencesTool, GenerateImageTool,
@@ -291,10 +292,24 @@ pub struct ToolExecutor {
     /// Asked after a call fetched values; whatever it returns (the store's
     /// one-time "no keyring" note) waits in `secret_notice`.
     secret_notes: Option<SecretNotes>,
-    secret_notice: std::sync::Mutex<Option<String>>,
+    secret_notice: SecretNoticeSlot,
 }
 
-type SecretNotes = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+pub type SecretNotes = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+/// Where a store's one-time note waits for the agent
+/// (`ToolExecutor::take_secret_notice`). Shared with tools that resolve
+/// secrets themselves (`run_command`'s `env`).
+pub type SecretNoticeSlot = Arc<std::sync::Mutex<Option<String>>>;
+
+/// Moves the store's note, if it has one now, into `slot`.
+pub(crate) fn deliver_secret_note(notes: Option<&SecretNotes>, slot: &SecretNoticeSlot) {
+    if let Some(notes) = notes
+        && let Some(note) = notes()
+    {
+        *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(note);
+    }
+}
 
 /// See `ToolExecutor::checkpoint_health`.
 #[derive(Default)]
@@ -329,7 +344,7 @@ impl ToolExecutor {
             images: std::sync::Mutex::default(),
             secrets: None,
             secret_notes: None,
-            secret_notice: std::sync::Mutex::default(),
+            secret_notice: SecretNoticeSlot::default(),
         }
     }
 
@@ -345,6 +360,14 @@ impl ToolExecutor {
     #[must_use]
     pub fn with_secret_notes(mut self, notes: SecretNotes) -> Self {
         self.secret_notes = Some(notes);
+        self
+    }
+
+    /// Delivers the store's operator note into `slot` (shared with tools
+    /// that resolve secrets themselves) instead of an executor-owned one.
+    #[must_use]
+    pub fn with_secret_notice_slot(mut self, slot: SecretNoticeSlot) -> Self {
+        self.secret_notice = slot;
         self
     }
 
@@ -369,14 +392,7 @@ impl ToolExecutor {
             tool.secret_target(v, cwd)
         })
         .await;
-        if let Some(notes) = &self.secret_notes
-            && let Some(note) = notes()
-        {
-            *self
-                .secret_notice
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(note);
-        }
+        deliver_secret_note(self.secret_notes.as_ref(), &self.secret_notice);
         result
     }
 
@@ -923,7 +939,6 @@ pub(crate) async fn resolve_with_store(
     tracing::info!(tool = %tool_name, secret = ?refusal.secret(), reason = refusal.reason(), "secret refused");
     Err(refusal_scrub.scrub_str(&refusal.to_string()))
 }
-
 
 /// Re-wraps `err` with its message scrubbed (a tool error can quote the
 /// resolved arguments).
