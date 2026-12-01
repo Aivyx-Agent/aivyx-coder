@@ -133,7 +133,7 @@ impl CoderSecretStore {
     }
 
     /// File-backed values only: tests, and `AIVYX_CODER_SECRETS=file`.
-    #[allow(dead_code)] // for the secret CLI (a later task) and tests
+    #[allow(dead_code)] // used by tests
     pub fn file_only(config_dir: &Path, state_dir: &Path) -> Self {
         Self::with_mode(config_dir, state_dir, Mode::File, Box::new(OsKeyring))
     }

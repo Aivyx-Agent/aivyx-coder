@@ -22,7 +22,7 @@ aivyx-coder secret set deploy-token --tools run_command --command deploy
 # Value: (typed, hidden)
 
 aivyx-coder secret list
-aivyx-coder secret bind deploy-token --tools run_command --command deploy,release
+aivyx-coder secret bind deploy-token --tools run_command --command deploy --command release
 aivyx-coder secret remove deploy-token
 ```
 
@@ -36,7 +36,9 @@ printf '%s' "$TOKEN" | aivyx-coder secret set deploy-token --tools run_command
 It is never an argument or an environment variable, so it doesn't end up in
 your shell history or a process list. A value must be at least 6 characters.
 Inside a session, `/secrets` shows the names and bindings (never values), and
-the agent is told which handles exist and where each may go.
+the agent is told which handles exist and where each may go. The agent's list
+is fixed when the session starts (`/secrets` is always current): restart to
+pick up changes.
 
 ## Bindings: where a secret may be used
 
@@ -45,7 +47,8 @@ A secret works only where its **binding** allows:
 - `--tools` (required): the tools it may be used with, as exact names or a
   name ending in `*` (`run_command`, `http.*`).
 - `--host`, `--url-prefix`, `--path`, `--command` (each optional, repeatable)
-  narrow it further.
+  narrow it further. Repeat the flag for several entries (`--host a --host b`);
+  a comma inside one of them is refused. Only `--tools` takes a comma list.
 
 With `--tools` alone, the secret works with those tools for any target. Once
 you add a narrowing list, a call must match **at least one entry of every

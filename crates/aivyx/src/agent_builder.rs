@@ -1537,7 +1537,17 @@ pub(crate) async fn build_agent(
     // keyring probe. Built once, so the prompt is identical on every turn
     // and in the kvcache prefix hash until the operator changes a secret.
     let secret_infos = match &secret_store {
-        Some((store, _)) => store.list().await.unwrap_or_default(),
+        Some((store, _)) => match store.list().await {
+            Ok(list) => list,
+            Err(_) => {
+                // No backend text: it could quote a line of the file.
+                let _ = events_tx.send(aivyx_core::AgentEvent::Warning(
+                    "secrets.toml could not be read; secrets are unavailable this session"
+                        .to_string(),
+                ));
+                Vec::new()
+            }
+        },
         None => Vec::new(),
     };
     let secrets_for_commands = secret_store.as_ref().map(|(store, _)| Arc::clone(store));

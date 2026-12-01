@@ -403,6 +403,23 @@ mod tests {
     }
 
     #[test]
+    fn every_secret_parse_error_is_free_of_raw_arguments() {
+        for args in [
+            vec!["aivyx-coder", "secret", "hunter2hunter2"],
+            vec!["aivyx-coder", "--plan", "secret", "set", "x", "hunter2hunter2"],
+            vec!["aivyx-coder", "secret", "set", "x"],
+            vec!["aivyx-coder", "secret", "set", "x", "--tools", "t", "--bogus=hunter2hunter2"],
+        ] {
+            let err = Cli::try_parse_from(&args).unwrap_err();
+            let shown = secret_cli::sanitized_parse_error(&err).unwrap();
+            assert!(!shown.contains("hunter2"), "{args:?}: {shown}");
+            assert!(
+                secret_cli::is_secret_invocation(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+            );
+        }
+    }
+
+    #[test]
     fn pack_subcommands_parse() {
         let cli = Cli::try_parse_from(["aivyx-coder", "pack", "use", "bm", "--global"]).unwrap();
         assert!(matches!(
@@ -1233,7 +1250,8 @@ fn main() -> anyhow::Result<()> {
         Err(err) => {
             // `secret …` mistakes must not echo a raw argument (it may be a
             // value typed where a prompt belongs).
-            if std::env::args().nth(1).as_deref() == Some("secret")
+            let args: Vec<String> = std::env::args().collect();
+            if secret_cli::is_secret_invocation(&args)
                 && let Some(message) = secret_cli::sanitized_parse_error(&err)
             {
                 eprintln!("error: {message}\n\nFor more information, try '--help'.");

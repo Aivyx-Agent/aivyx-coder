@@ -28,6 +28,19 @@ pub(crate) struct BindingArgs {
 }
 
 impl BindingArgs {
+    /// `--tools` takes a comma list; the other flags are repeated, so a comma
+    /// in one is almost surely a list typed into a single entry.
+    fn check_no_commas(&self) -> Result<(), String> {
+        for (flag, list) in [("--host", &self.host), ("--path", &self.path), ("--command", &self.command)] {
+            if list.iter().any(|v| v.contains(',')) {
+                return Err(format!(
+                    "a {flag} entry contains a comma; repeat the flag instead ({flag} a {flag} b)"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn into_binding(self) -> Binding {
         Binding {
             tools: self
@@ -114,13 +127,29 @@ fn printable(s: &str) -> String {
     s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
 }
 
-/// A clap error with no raw argument in it: an unknown option shows only the
-/// option name (`--foo=bar` -> `--foo`), and an unexpected bare word -- which
-/// may be a value typed where a prompt belongs -- is not echoed at all.
+/// Whether the command line is a `secret …` one. Any `secret` word counts, so
+/// a global flag before it cannot bypass the sanitizing (over-matching only
+/// makes an error message plainer).
+pub(crate) fn is_secret_invocation(args: &[String]) -> bool {
+    args.iter().skip(1).any(|a| a == "secret")
+}
+
+/// A clap error with no raw argument in it, for any error kind: an unknown
+/// option shows only the option name (`--foo=bar` -> `--foo`); everything
+/// else is the kind's generic message. `None` for `--help`/`--version`.
 pub(crate) fn sanitized_parse_error(err: &clap::Error) -> Option<String> {
     use clap::error::{ContextKind, ContextValue, ErrorKind};
-    if err.kind() != ErrorKind::UnknownArgument {
-        return None;
+    match err.kind() {
+        ErrorKind::DisplayHelp
+        | ErrorKind::DisplayVersion
+        | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => return None,
+        ErrorKind::UnknownArgument => {}
+        kind => {
+            return Some(format!(
+                "{} (see `aivyx-coder secret --help`)",
+                kind.as_str().unwrap_or("invalid arguments")
+            ));
+        }
     }
     let raw = match err.get(ContextKind::InvalidArg) {
         Some(ContextValue::String(s)) => s.clone(),
@@ -146,6 +175,7 @@ pub(crate) async fn execute(
     match action {
         SecretAction::Set { name, binding } => {
             // Validate the name and binding before asking for the value.
+            binding.check_no_commas()?;
             let binding = binding.into_binding();
             aivyx_secrets::store::check_new(&name, &binding).map_err(e)?;
             let value = SecretValue::new(value()?).map_err(e)?;
@@ -157,6 +187,7 @@ pub(crate) async fn execute(
             &store.list().await.map_err(e)?,
         )),
         SecretAction::Bind { name, binding } => {
+            binding.check_no_commas()?;
             let binding = binding.into_binding();
             let summary = summary(&binding);
             store.bind(&name, binding).await.map_err(e)?;
@@ -306,6 +337,36 @@ mod tests {
                 .find("hunter2")
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn a_comma_in_host_path_or_command_is_refused_with_a_hint() {
+        let store = MemoryStore::default();
+        for flag in ["host", "path", "command"] {
+            let mut b = BindingArgs { tools: vec!["x".into()], ..Default::default() };
+            let v = vec!["a,b".to_string()];
+            match flag {
+                "host" => b.host = v,
+                "path" => b.path = v,
+                _ => b.command = v,
+            }
+            let err = execute(&store, SecretAction::Set { name: "kvm".into(), binding: b.clone() }, || unreachable!())
+                .await
+                .unwrap_err();
+            assert!(err.contains(&format!("--{flag}")) && err.contains("repeat"), "{err}");
+            let err = execute(&store, SecretAction::Bind { name: "kvm".into(), binding: b }, || unreachable!())
+                .await
+                .unwrap_err();
+            assert!(err.contains("repeat"), "{err}");
+        }
+    }
+
+    #[test]
+    fn secret_invocation_is_found_past_global_flags() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(is_secret_invocation(&a(&["aivyx-coder", "secret", "hunter2"])));
+        assert!(is_secret_invocation(&a(&["aivyx-coder", "--plan", "secret", "set"])));
+        assert!(!is_secret_invocation(&a(&["aivyx-coder", "pack", "list"])));
     }
 
     #[tokio::test]
