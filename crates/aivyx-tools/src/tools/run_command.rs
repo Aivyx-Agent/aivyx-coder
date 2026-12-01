@@ -55,6 +55,15 @@ impl Tool for RunCommandTool {
         "run_command"
     }
 
+    fn secret_target(
+        &self,
+        arguments: &serde_json::Value,
+        _cwd: &std::path::Path,
+    ) -> Option<aivyx_secrets::SecretTarget> {
+        let command = arguments.get("command")?.as_str()?;
+        Some(aivyx_secrets::SecretTarget::Command(command.to_string()))
+    }
+
     fn definition(&self) -> ToolDefinition {
         let names = self
             .commands
@@ -124,6 +133,14 @@ impl Tool for RunCommandTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secret_target_is_the_command_name() {
+        let tool = RunCommandTool::new(vec![]);
+        let args = serde_json::json!({ "command": "deploy" });
+        let t = tool.secret_target(&args, std::path::Path::new("/w"));
+        assert_eq!(t, Some(aivyx_secrets::SecretTarget::Command("deploy".into())));
+    }
     use std::time::Duration;
 
     fn spec(name: &str, program: &str, args: &[&str], timeout: Duration) -> CommandSpec {

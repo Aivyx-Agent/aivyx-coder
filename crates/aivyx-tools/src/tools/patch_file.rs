@@ -55,6 +55,14 @@ impl Tool for PatchFileTool {
         "patch_file"
     }
 
+    fn secret_target(
+        &self,
+        arguments: &serde_json::Value,
+        cwd: &std::path::Path,
+    ) -> Option<aivyx_secrets::SecretTarget> {
+        crate::path_resolve::secret_path_target(arguments, "path", cwd)
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: self.name().to_string(),

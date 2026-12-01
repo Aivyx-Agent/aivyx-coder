@@ -28,6 +28,14 @@ impl Tool for WriteFileTool {
         "write_file"
     }
 
+    fn secret_target(
+        &self,
+        arguments: &serde_json::Value,
+        cwd: &std::path::Path,
+    ) -> Option<aivyx_secrets::SecretTarget> {
+        crate::path_resolve::secret_path_target(arguments, "path", cwd)
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: self.name().to_string(),
@@ -110,6 +118,22 @@ impl Tool for WriteFileTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secret_target_joins_a_relative_path_onto_cwd() {
+        let args = serde_json::json!({ "path": "a/.env" });
+        let t = WriteFileTool.secret_target(&args, std::path::Path::new("/w"));
+        assert_eq!(t, Some(aivyx_secrets::SecretTarget::Path("/w/a/.env".into())));
+    }
+
+    #[test]
+    fn secret_target_keeps_dotdot_and_absolute_paths_as_given() {
+        let cwd = std::path::Path::new("/w");
+        let t = WriteFileTool.secret_target(&serde_json::json!({ "path": "a/../b" }), cwd);
+        assert_eq!(t, Some(aivyx_secrets::SecretTarget::Path("/w/a/../b".into())));
+        let t = WriteFileTool.secret_target(&serde_json::json!({ "path": "/x/y" }), cwd);
+        assert_eq!(t, Some(aivyx_secrets::SecretTarget::Path("/x/y".into())));
+    }
 
     #[test]
     fn a_project_path_missing_its_leading_slash_is_refused_with_a_hint() {

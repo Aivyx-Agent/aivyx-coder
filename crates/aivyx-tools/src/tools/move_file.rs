@@ -61,6 +61,14 @@ impl Tool for MoveFileTool {
         "move_file"
     }
 
+    fn secret_target(
+        &self,
+        arguments: &serde_json::Value,
+        cwd: &std::path::Path,
+    ) -> Option<aivyx_secrets::SecretTarget> {
+        crate::path_resolve::secret_path_target(arguments, "to", cwd)
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: self.name().to_string(),
@@ -270,6 +278,13 @@ fn directory_listing(root: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secret_target_is_the_destination() {
+        let args = serde_json::json!({ "from": "a", "to": "d/.env" });
+        let t = MoveFileTool::new(vec![]).secret_target(&args, std::path::Path::new("/w"));
+        assert_eq!(t, Some(aivyx_secrets::SecretTarget::Path("/w/d/.env".into())));
+    }
 
     #[test]
     fn a_move_refuses_a_slipped_project_path_at_either_end() {

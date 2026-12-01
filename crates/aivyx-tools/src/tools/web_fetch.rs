@@ -55,6 +55,15 @@ impl Tool for WebFetchTool {
         "web_fetch"
     }
 
+    fn secret_target(
+        &self,
+        arguments: &serde_json::Value,
+        _cwd: &std::path::Path,
+    ) -> Option<aivyx_secrets::SecretTarget> {
+        let url = arguments.get("url")?.as_str()?;
+        Some(aivyx_secrets::SecretTarget::Url(url.to_string()))
+    }
+
     // No `mutates_outside_session` override: the trait's fail-closed
     // default (`true`) is correct here. Before the 2026-09-16 security
     // audit fix (Task 1), this returned `false`, offering web_fetch to the
@@ -310,6 +319,13 @@ fn head_truncate(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secret_target_is_the_url() {
+        let args = serde_json::json!({ "url": "https://api.x.com/a" });
+        let t = WebFetchTool::new(5, false).secret_target(&args, std::path::Path::new("/w"));
+        assert_eq!(t, Some(aivyx_secrets::SecretTarget::Url("https://api.x.com/a".into())));
+    }
     use crate::web::test_support::spawn_mock_http_server;
 
     fn ctx(cancellation: tokio_util::sync::CancellationToken) -> ToolExecutionContext {

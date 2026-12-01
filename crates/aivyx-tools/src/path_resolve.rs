@@ -343,3 +343,16 @@ mod tests {
         assert!(!resolved.starts_with(cwd_dir.path().canonicalize().unwrap()));
     }
 }
+
+/// The `SecretTarget::Path` for a tool's string path argument `field`:
+/// absolute input as given, relative input joined onto `cwd`. No filesystem
+/// access and no normalisation — the binding check refuses `.`/`..`
+/// components itself. One helper for every path tool so they cannot drift.
+pub(crate) fn secret_path_target(
+    arguments: &serde_json::Value,
+    field: &str,
+    cwd: &Path,
+) -> Option<aivyx_secrets::SecretTarget> {
+    let raw = arguments.get(field)?.as_str()?;
+    Some(aivyx_secrets::SecretTarget::Path(cwd.join(raw)))
+}

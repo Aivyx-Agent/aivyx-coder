@@ -91,6 +91,18 @@ pub trait Tool: Send + Sync {
     fn name(&self) -> &str;
     fn definition(&self) -> ToolDefinition;
 
+    /// Where this call is aimed, for secret bindings. Return the target as
+    /// given: an absolute path (relative paths joined onto `cwd`) without
+    /// normalising — the binding check refuses paths with `.`/`..`
+    /// components.
+    fn secret_target(
+        &self,
+        _arguments: &serde_json::Value,
+        _cwd: &std::path::Path,
+    ) -> Option<aivyx_secrets::SecretTarget> {
+        None
+    }
+
     /// Whether this tool can mutate anything outside the agent's own
     /// session state (filesystem, processes, network). Decides whether the
     /// tool is offered to the model at all while plan mode is active — the

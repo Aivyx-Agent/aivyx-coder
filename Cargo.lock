@@ -425,6 +425,7 @@ dependencies = [
  "aivyx-llm",
  "aivyx-recall",
  "aivyx-sandbox",
+ "aivyx-secrets",
  "aivyx-skills",
  "aivyx-types",
  "aivyx-vision-core",
