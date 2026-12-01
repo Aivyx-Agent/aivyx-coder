@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- Field notes: facts about the hosts and services you work on (`address`, `ssh_user`, `compose_root`...), per named target, that the agent reads with `field_notes_read` instead of guessing. The agent can only propose a fact with `field_notes_propose`; it waits in a queue until you approve it (`aivyx-coder notes queue|approve|reject`, or `/notes` in the TUI: `y` approve, `r` reject, `e` edit). A proposal is labelled cited when the value appeared in a recent tool output in the session. A project sees only the targets you grant its directory in `[[field_notes.projects]]`. Facts go stale after 90 days (still shown, marked stale). Values containing a secret are refused; handles are kept. `aivyx-coder notes export|import` moves notes to and from Aivyx PA. The status line counts waiting proposals, and `--report` lists them. See the field notes guide page and the security model.
+
 ## [2.2.0] - 2026-12-01
 
 ### Added

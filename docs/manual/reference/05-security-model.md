@@ -382,3 +382,43 @@ revoked. Also not covered:
 - **Memory.** Values are zeroized where they are stored (`SecretValue`), but
   the resolved tool input and the scrubber's patterns are plain strings that
   are dropped, not wiped, after the call. Wiping them is a follow-up.
+
+## Field notes
+
+Field notes are facts about the hosts and services you work on that the
+agent may read. Day-to-day use is in [Field notes](../guide/18-field-notes.md);
+this section is the security contract.
+
+**Only you write facts.** The agent has two tools: `field_notes_read` and
+`field_notes_propose`. A proposal waits in a queue (at most 50) until you
+approve it with `aivyx-coder notes approve` or `/notes`; it is never shown to
+the model as a fact, and the reply to a proposal says only "queued",
+"refreshed" or why it was refused. Only you add, change, remove or expire
+facts and targets, import, export, approve or reject. The propose call asks
+no permission (`ActionKind::Internal`): the queue is the approval, and it
+changes nothing in the project.
+
+**Grants are yours.** A session sees only the targets that
+`[[field_notes.projects]]` in your user config grants to its working
+directory or a directory above it (absolute paths only). Nothing in a
+repository can grant targets. With no grant there are no tools and no list
+of targets. Delegated sub-agents may read but not propose; the MCP server and
+specialist teams get neither tool.
+
+**Citations are a hint.** A proposal is labelled cited when its value appears,
+as a word of its own (parts around a secret handle in order), in the output
+of a successful tool call in the same session (the last 50, 64 KiB each,
+after secret scrubbing). Errors, denials and the field-notes tools' own
+output are never recorded. A cited value can still be wrong: a file or web
+page can plant one. A value or reason that trips the injection scan is
+flagged. A cited proposal of a fact's current value refreshes its check date
+without asking; any other change waits for you.
+
+**No secret values.** A value, target name, key or description that contains
+one of your secrets (in any form the scrubber recognises) is refused, and the
+refusal never repeats it. Handles are stored as written: `field_notes_propose`
+receives `{{secret:NAME}}` unresolved.
+
+**Storage.** One JSON file, `field-notes.json` in coder's state directory,
+mode 0600, written through a temp file and rename under a cross-process
+lock. A damaged file is an error and is never overwritten.

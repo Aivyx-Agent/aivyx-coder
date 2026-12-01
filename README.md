@@ -65,9 +65,11 @@ and command waits for your approval (`y` to allow).
   `/test` review, commit and check the work.
   [Undo, diff, commit and test](docs/manual/guide/05-undo-diff-commit-test.md)
 - **Remembers** — saved conversations, `AGENTS.md` instructions, learned
-  preferences, notes and a project wiki.
+  preferences, notes, a project wiki, and field notes about your hosts that
+  you approve.
   [Sessions](docs/manual/guide/06-sessions.md) ·
-  [Memory and learning](docs/manual/guide/07-memory-and-learning.md)
+  [Memory and learning](docs/manual/guide/07-memory-and-learning.md) ·
+  [Field notes](docs/manual/guide/18-field-notes.md)
 - **Uses the right model** — routing across several local models, KV-cache
   persistence, GPU sharing with aivyx-broker, an embedded engine.
   [Models and routing](docs/manual/guide/08-models-and-routing.md) ·
