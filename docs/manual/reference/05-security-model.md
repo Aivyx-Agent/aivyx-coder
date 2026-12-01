@@ -305,3 +305,53 @@ captured output to the last 50 KiB per
 stream during collection (so a runaway `yes`-style command can't exhaust
 memory); and reports a non-zero exit as normal output, not a tool failure.
 
+
+## Secret handles
+
+A secret never needs to appear in the model's context. The model writes a
+handle, `{{secret:NAME}}`, in any tool input; aivyx-coder substitutes the value
+only when the call runs. Setup and day-to-day use are in
+[Secrets](../guide/17-secrets.md); this section is the security contract.
+
+**Storage.** Values live in the OS keyring (service `aivyx-coder`), or in a
+`secrets.vault` file with mode 0600 when `AIVYX_CODER_SECRETS=file` is set or
+the keyring can't be reached. The backend is probed lazily, on first use.
+
+**Binding.** Each secret carries a binding saying where it may be used:
+
+- `tools` — tool names, exact or with a trailing `*`.
+- `hosts` and `url_prefixes` — for network tools; prefixes are origin-aware
+  (scheme, host and port must match, not just the string prefix).
+- `paths` — segment globs, checked against the path as written after `~`
+  expansion. They are **not** resolved through symlinks, and `.`/`..`
+  segments are refused.
+- `commands` — for command tools.
+
+A narrowed binding (one that sets hosts, URL prefixes, paths or commands)
+refuses any tool that reports no target of that kind, rather than skipping the
+check.
+
+**Dispatch order.** For each call: the handle is parsed, the binding is
+checked, the value is resolved, and only then does the permission prompt run.
+The prompt, errors, gate reasons and the tool output are all
+scrubbed. The scrubber matches the plain value and its base64 forms (four
+alignments) and percent-encoded forms. A secret in a file path is refused
+outright.
+
+**Command environment.** `allowed_commands` entries may hold handles in their
+env; their output is scrubbed before truncation. Bind such a secret with
+`commands` only to commands that don't run project code, since project code
+could read its own environment.
+
+**Fail closed.** Delegates, specialists and MCP-server sessions can't use
+secrets at all: a handle there is refused, not passed through. The same goes
+for an unknown name, a binding mismatch, an unreadable backend, or a handle in
+a path. The system-prompt block listing secret names is fixed at session
+start. Packs may declare `requires_secrets` (names only); `pack use` notes any
+that are missing and never ships values.
+
+**Limits.** Scrubbing is best-effort. A tool can transform a value (hash it,
+reverse it, split it, JSON-escape it, draw it into an image) so the scrubber
+no longer recognises it. And a secret bound to a file-writing tool lands in
+that file as plain text. Bind narrowly, and prefer secrets that can be
+revoked.

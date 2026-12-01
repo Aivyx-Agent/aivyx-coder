@@ -67,10 +67,17 @@ version = 2
 yanked = "deny"
 unmaintained = "all"
 ignore = [
-    # chrono — RUSTSEC-2026-0543 / chrono-tz — RUSTSEC-2026-0555 (accepted
-    # 2026-11-18): unmaintained, not vulnerable, no safe upgrade exists.
+    # curve25519-dalek 4.1.3 — RUSTSEC-2026-0620 (the AVX-512 backend gives
+    # wrong scalar-mult results on attacker-chosen points). Pulled via
+    # ed25519-dalek 2 (pack signing), which can't take the 5.x fix. Only
+    # nightly builds with AVX-512 enabled reach that backend; this crate
+    # builds on stable. Accepted 2026-12-01, as in aivyx-pa (2026-11-30).
+    # Remove when ed25519-dalek 3 / curve25519-dalek 5.1 replace the 4.x line.
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 (ed25519-dalek 2): affected only on nightly AVX-512 builds; built on stable" },
+    # chrono — RUSTSEC-2026-0543 (accepted 2026-11-18): unmaintained, not
+    # vulnerable, no safe upgrade exists. (chrono-tz's RUSTSEC-2026-0555
+    # entry was removed 2026-12-01: no crate in the tree matches it now.)
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, not vulnerable; no safe upgrade exists; revisit when a successor is adopted" },
-    { id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained, not vulnerable; no safe upgrade exists; revisit with chrono" },
     # zip 7.x — RUSTSEC-2026-0545..0548 (accepted 2026-11-18), fixed in zip
     # 9.x. Reachable only through the opt-in in-process mistralrs provider
     # (mistralrs 0.8.1 -> candle 0.10 -> zip 7), which no shipped build
