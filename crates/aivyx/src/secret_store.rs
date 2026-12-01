@@ -97,6 +97,17 @@ struct Inner {
     lock: std::sync::Mutex<()>,
 }
 
+/// The config and state directories the store lives in: the same ones
+/// `config.toml` and the sessions use. `None` when no home can be found.
+pub fn store_dirs() -> Option<(PathBuf, PathBuf)> {
+    let dirs = directories::ProjectDirs::from("", "", "aivyx-coder")?;
+    let state = dirs
+        .state_dir()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| dirs.data_local_dir().to_path_buf());
+    Some((dirs.config_dir().to_path_buf(), state))
+}
+
 pub struct CoderSecretStore {
     inner: Arc<Inner>,
 }
@@ -124,6 +135,7 @@ impl CoderSecretStore {
     }
 
     /// File-backed values only: tests, and `AIVYX_CODER_SECRETS=file`.
+    #[allow(dead_code)] // for the secret CLI (a later task) and tests
     pub fn file_only(config_dir: &Path, state_dir: &Path) -> Self {
         Self::with_mode(config_dir, state_dir, Mode::File, Box::new(OsKeyring))
     }

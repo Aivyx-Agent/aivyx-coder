@@ -12,8 +12,6 @@ mod agent_builder;
 mod headless;
 mod packs;
 mod routing;
-// Wired into the CLI and dispatch by later secret-handle tasks.
-#[allow(dead_code)]
 mod secret_store;
 mod setup_wizard;
 

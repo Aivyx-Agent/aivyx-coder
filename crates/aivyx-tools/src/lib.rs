@@ -285,6 +285,9 @@ pub struct ToolExecutor {
     /// Images tool calls returned (`Tool::execute_with_images`), by call
     /// id, until the agent takes them (`take_images`).
     images: std::sync::Mutex<std::collections::HashMap<String, Vec<ImageData>>>,
+    /// Where `{{secret:NAME}}` handles in a call's arguments are resolved
+    /// from. `None` = no store: a call carrying a handle is refused.
+    secrets: Option<Arc<dyn aivyx_secrets::SecretStore>>,
 }
 
 /// See `ToolExecutor::checkpoint_health`.
@@ -318,7 +321,74 @@ impl ToolExecutor {
             checkpoint_deny_paths: Vec::new(),
             checkpoint_health: std::sync::Mutex::default(),
             images: std::sync::Mutex::default(),
+            secrets: None,
         }
+    }
+
+    /// Resolves secret handles in tool-call arguments from `store`. The
+    /// resolved arguments live only inside one `dispatch` call.
+    #[must_use]
+    pub fn with_secrets(mut self, store: Arc<dyn aivyx_secrets::SecretStore>) -> Self {
+        self.secrets = Some(store);
+        self
+    }
+
+    /// Fetches every handle's secret and resolves `call.arguments`. `Err` is
+    /// the refusal text for the model (already scrubbed, never a value).
+    async fn resolve_secrets(
+        &self,
+        tool: &dyn Tool,
+        call: &ToolCall,
+        cwd: &Path,
+    ) -> Result<Option<aivyx_secrets::Resolved>, String> {
+        let names = aivyx_secrets::find_handles(&call.arguments)
+            .map_err(|e| aivyx_secrets::Refusal::Malformed(e.to_string()).to_string())?;
+        let mut fetched = std::collections::HashMap::new();
+        let mut infos = Vec::new();
+        if let Some(store) = &self.secrets {
+            infos = store.list().await.unwrap_or_else(|_| {
+                tracing::warn!("secret store: listing failed");
+                Vec::new()
+            });
+            for name in &names {
+                match store.get(name).await {
+                    Ok(Some(entry)) => {
+                        fetched.insert(name.clone(), entry);
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        // The error's text is not logged or shown: a
+                        // backend could quote what it read.
+                        tracing::warn!(secret = %name, "secret store: read failed");
+                        return Err(format!("secret store: reading `{name}` failed"));
+                    }
+                }
+            }
+        }
+        let pairs: Vec<(&str, &str)> = fetched
+            .iter()
+            .map(|(n, (_, v))| (n.as_str(), v.expose()))
+            .collect();
+        let refusal_scrub = aivyx_secrets::Scrubber::new(&pairs);
+        use aivyx_secrets::Refusal;
+        let refusal = match aivyx_secrets::resolve(&call.arguments, &call.name, &fetched, |v| {
+            tool.secret_target(v, cwd)
+        }) {
+            Ok(r) => return Ok(r),
+            Err(Refusal::Unknown { name, tool, .. }) => Refusal::Unknown {
+                bound_here: aivyx_secrets::substitute::bound_here(&infos, &tool),
+                name,
+                tool,
+            },
+            Err(Refusal::Tool { name, tool, .. }) => Refusal::Tool {
+                bound_here: aivyx_secrets::substitute::bound_here(&infos, &tool),
+                name,
+                tool,
+            },
+            Err(other) => other,
+        };
+        tracing::info!(tool = %call.name, secret = ?refusal.secret(), reason = refusal.reason(), "secret refused");
+        Err(refusal_scrub.scrub_str(&refusal.to_string()))
     }
 
     /// The confiner this executor runs tool subprocesses under — so
@@ -643,7 +713,32 @@ impl ToolExecutor {
             .get(&call.name)
             .ok_or_else(|| ToolError::NotFound(call.name.clone()))?;
 
-        let permission_request = tool.permission_request(&call.arguments, cwd)?;
+        // Handles are resolved only for the tool call itself; everything the
+        // tool, the prompt or the gate can say about the resolved arguments
+        // is scrubbed on the way out. The model's original call is never
+        // touched.
+        let mut resolved_args = None;
+        let mut used: Vec<String> = Vec::new();
+        let mut scrubber = aivyx_secrets::Scrubber::default();
+        if aivyx_secrets::contains_handle(&call.arguments) {
+            match self.resolve_secrets(tool.as_ref(), call, cwd).await {
+                Ok(Some(r)) => {
+                    resolved_args = Some(r.input);
+                    used = r.used;
+                    scrubber = r.scrubber;
+                }
+                Ok(None) => {}
+                Err(text) => return Ok(ToolOutput::Denied(text)),
+            }
+        }
+        let arguments = resolved_args.as_ref().unwrap_or(&call.arguments);
+
+        let mut permission_request = tool
+            .permission_request(arguments, cwd)
+            .map_err(|e| scrub_error(&scrubber, e))?;
+        if !scrubber.is_empty() {
+            scrub_request(&scrubber, &mut permission_request);
+        }
 
         use aivyx_sandbox::PermissionDecision;
         let decision = aivyx_sandbox::CURRENT_TOOL_CALL_ID
@@ -655,9 +750,9 @@ impl ToolExecutor {
                 // The gate's reason (plan mode, deny_paths, user refusal)
                 // gives the model something to adapt to; without one, fall
                 // back to the generic message.
-                return Ok(ToolOutput::Denied(reason.unwrap_or_else(|| {
-                    format!("permission denied for tool `{}`", call.name)
-                })));
+                return Ok(ToolOutput::Denied(scrubber.scrub_str(&reason.unwrap_or_else(
+                    || format!("permission denied for tool `{}`", call.name),
+                ))));
             }
         }
 
@@ -707,14 +802,32 @@ impl ToolExecutor {
             cancellation,
         };
 
-        let (output, images) = tool.execute_with_images(call.arguments.clone(), &ctx).await?;
+        let (output, images) = tool
+            .execute_with_images(arguments.clone(), &ctx)
+            .await
+            .map_err(|e| scrub_error(&scrubber, e))?;
+        drop(resolved_args);
         if !images.is_empty() {
             self.images
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(call.id.0.clone(), images.into_iter().take(MAX_TOOL_IMAGES).collect());
         }
-        Ok(output)
+        if used.is_empty() {
+            return Ok(output);
+        }
+        tracing::info!(tool = %call.name, secrets = ?used, "secret used");
+        if let Some(store) = &self.secrets {
+            for name in &used {
+                // Best-effort bookkeeping.
+                let _ = store.touch(name).await;
+            }
+        }
+        Ok(match output {
+            ToolOutput::Ok(s) => ToolOutput::Ok(scrubber.scrub_str(&s)),
+            ToolOutput::Error(s) => ToolOutput::Error(scrubber.scrub_str(&s)),
+            ToolOutput::Denied(s) => ToolOutput::Denied(scrubber.scrub_str(&s)),
+        })
     }
 
     /// The images the call `call_id` returned, if any, removing them.
@@ -724,6 +837,47 @@ impl ToolExecutor {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&call_id.0)
             .unwrap_or_default()
+    }
+}
+
+/// Re-wraps `err` with its message scrubbed (a tool error can quote the
+/// resolved arguments).
+fn scrub_error(scrubber: &aivyx_secrets::Scrubber, err: ToolError) -> ToolError {
+    if scrubber.is_empty() {
+        return err;
+    }
+    match err {
+        ToolError::InvalidArguments(m) => ToolError::InvalidArguments(scrubber.scrub_str(&m)),
+        ToolError::ExecutionFailed(m) => ToolError::ExecutionFailed(scrubber.scrub_str(&m)),
+        ToolError::NotFound(m) => ToolError::NotFound(scrubber.scrub_str(&m)),
+        ToolError::Io(e) => ToolError::Io(std::io::Error::new(
+            e.kind(),
+            scrubber.scrub_str(&e.to_string()),
+        )),
+    }
+}
+
+/// Scrubs what a permission prompt shows: the arguments preview, the
+/// preview text, the diffs and command/other targets. Path targets stay as
+/// they are (a secret in a path shows scrubbed in the preview only).
+fn scrub_request(scrubber: &aivyx_secrets::Scrubber, request: &mut PermissionRequest) {
+    scrubber.scrub_value(&mut request.arguments_preview);
+    if let Some(p) = &mut request.preview {
+        *p = scrubber.scrub_str(p);
+    }
+    if let Some(d) = &mut request.diff {
+        d.old_content = scrubber.scrub_str(&d.old_content);
+        d.new_content = scrubber.scrub_str(&d.new_content);
+    }
+    match &mut request.target {
+        PermissionTarget::Command { program, args } => {
+            *program = scrubber.scrub_str(program);
+            for a in args {
+                *a = scrubber.scrub_str(a);
+            }
+        }
+        PermissionTarget::Other(s) => *s = scrubber.scrub_str(s),
+        PermissionTarget::Path(_) | PermissionTarget::Move { .. } => {}
     }
 }
 
@@ -1977,5 +2131,201 @@ mod audit_probes {
             cwd.join("data/brief.md").exists(),
             "the read-only brief was moved away with its parent directory"
         );
+    }
+}
+
+#[cfg(test)]
+mod secret_tests {
+    use super::*;
+    use aivyx_secrets::{Binding, MemoryStore, SecretStore, SecretValue};
+    use serde_json::{Value, json};
+    use std::sync::Mutex;
+
+    const VALUE: &str = "s3cr3t-value";
+
+    /// Echoes its arguments as output (or fails quoting them), and records
+    /// what it was given.
+    struct EchoTool {
+        got: Mutex<Vec<Value>>,
+        fail: bool,
+    }
+
+    impl EchoTool {
+        fn got(&self) -> Vec<Value> {
+            self.got.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl Tool for Arc<EchoTool> {
+        fn name(&self) -> &str {
+            "echo"
+        }
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: "echo".to_string(),
+                description: "test".to_string(),
+                parameters_schema: json!({}),
+            }
+        }
+        fn permission_request(
+            &self,
+            arguments: &Value,
+            _cwd: &Path,
+        ) -> Result<PermissionRequest, ToolError> {
+            Ok(PermissionRequest {
+                tool_name: "echo".to_string(),
+                action: ActionKind::Read,
+                target: PermissionTarget::Command {
+                    program: "echo".to_string(),
+                    args: vec![arguments["text"].as_str().unwrap_or("").to_string()],
+                },
+                arguments_preview: arguments.clone(),
+                preview: Some(arguments.to_string()),
+                diff: None,
+            })
+        }
+        async fn execute(
+            &self,
+            arguments: Value,
+            _ctx: &ToolExecutionContext,
+        ) -> Result<ToolOutput, ToolError> {
+            self.got.lock().unwrap().push(arguments.clone());
+            if self.fail {
+                return Err(ToolError::ExecutionFailed(format!("bad input {arguments}")));
+            }
+            Ok(ToolOutput::Ok(arguments.to_string()))
+        }
+    }
+
+    struct Recording(Arc<Mutex<Vec<String>>>);
+
+    #[async_trait]
+    impl PermissionGate for Recording {
+        async fn check(&self, request: &PermissionRequest) -> aivyx_sandbox::PermissionDecision {
+            self.0.lock().unwrap().push(format!("{request:?}"));
+            aivyx_sandbox::PermissionDecision::Allow
+        }
+    }
+
+    struct Fixture {
+        exec: ToolExecutor,
+        tool: Arc<EchoTool>,
+        prompts: Arc<Mutex<Vec<String>>>,
+        store: Arc<MemoryStore>,
+    }
+
+    async fn fixture(bound_to: &[&str], fail: bool, with_store: bool) -> Fixture {
+        let tool = Arc::new(EchoTool { got: Mutex::new(Vec::new()), fail });
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(Arc::clone(&tool)));
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let mut exec = ToolExecutor::new(
+            registry,
+            Arc::new(Recording(Arc::clone(&prompts))),
+            Arc::new(aivyx_sandbox::NoopConfiner),
+        );
+        let store = Arc::new(MemoryStore::default());
+        store
+            .set(
+                "tok",
+                SecretValue::new(VALUE.to_string()).unwrap(),
+                Binding {
+                    tools: bound_to.iter().map(|s| (*s).to_string()).collect(),
+                    ..Binding::default()
+                },
+            )
+            .await
+            .unwrap();
+        if with_store {
+            exec = exec.with_secrets(store.clone());
+        }
+        Fixture { exec, tool, prompts, store }
+    }
+
+    fn call(input: Value) -> ToolCall {
+        ToolCall {
+            id: aivyx_types::ToolCallId("c1".to_string()),
+            name: "echo".to_string(),
+            arguments: input,
+            source: aivyx_types::ToolCallSource::Native,
+        }
+    }
+
+    async fn run(f: &Fixture, input: Value) -> ToolOutput {
+        f.exec
+            .dispatch(call(input), Path::new("/w"), CancellationToken::new())
+            .await
+            .output
+    }
+
+    #[tokio::test]
+    async fn handles_are_resolved_for_the_tool_and_scrubbed_from_its_output() {
+        let f = fixture(&["echo"], false, true).await;
+        let out = run(&f, json!({"text": "x {{secret:tok}}"})).await;
+        assert_eq!(f.tool.got()[0]["text"], "x s3cr3t-value");
+        assert!(
+            matches!(&out, ToolOutput::Ok(s) if s == r#"{"text":"x {{secret:tok}}"}"#),
+            "{out:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unbound_tool_is_denied_before_the_gate() {
+        let f = fixture(&["other"], false, true).await;
+        let out = run(&f, json!({"text": "{{secret:tok}}"})).await;
+        assert!(
+            matches!(out, ToolOutput::Denied(ref m) if m.contains("may not be sent to tool echo")),
+            "{out:?}"
+        );
+        assert!(f.tool.got().is_empty());
+        assert!(f.prompts.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_permission_prompt_shows_the_handle() {
+        let f = fixture(&["echo"], false, true).await;
+        run(&f, json!({"text": "{{secret:tok}}"})).await;
+        let shown = format!("{:?}", f.prompts.lock().unwrap());
+        assert!(shown.contains("{{secret:tok}}") && !shown.contains(VALUE), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn a_tool_error_quoting_the_value_comes_back_scrubbed() {
+        let f = fixture(&["echo"], true, true).await;
+        let out = run(&f, json!({"text": "{{secret:tok}}"})).await;
+        let ToolOutput::Error(m) = out else { panic!("{out:?}") };
+        assert!(m.contains("{{secret:tok}}") && !m.contains(VALUE), "{m}");
+    }
+
+    #[tokio::test]
+    async fn without_a_store_a_handle_is_refused() {
+        let f = fixture(&["echo"], false, false).await;
+        let out = run(&f, json!({"text": "{{secret:tok}}"})).await;
+        assert!(
+            matches!(out, ToolOutput::Denied(ref m) if m.contains("no secret named tok")),
+            "{out:?}"
+        );
+        assert!(f.tool.got().is_empty());
+    }
+
+    #[tokio::test]
+    async fn used_secrets_are_touched() {
+        let f = fixture(&["echo"], false, true).await;
+        assert!(f.store.list().await.unwrap()[0].last_used.is_none());
+        run(&f, json!({"text": "{{secret:tok}}"})).await;
+        assert!(f.store.list().await.unwrap()[0].last_used.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_call_without_handles_is_unchanged_and_touches_nothing() {
+        let f = fixture(&["echo"], false, true).await;
+        let out = run(&f, json!({"text": "plain"})).await;
+        assert!(
+            matches!(&out, ToolOutput::Ok(s) if s == r#"{"text":"plain"}"#),
+            "{out:?}"
+        );
+        assert_eq!(f.tool.got(), vec![json!({"text": "plain"})]);
+        assert!(f.store.list().await.unwrap()[0].last_used.is_none());
     }
 }
