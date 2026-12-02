@@ -64,8 +64,10 @@ field-notes tools' own output never counts. Uncited means the agent didn't
 show where the value came from.
 
 Cited does not mean true. A file or web page can contain a value someone
-planted, and the agent may have read it there. A proposal whose value or
-reason looks like a prompt injection is **flagged**. You decide.
+planted, and the agent may have read it there. A proposal is **flagged**
+when its value or reason looks like a prompt injection, or when the tool
+output it was cited from did. An `--auto` run that has read flagged content
+can't propose at all for the rest of the run. You decide.
 
 In the terminal UI, the status line shows how many proposals are waiting;
 `/notes` opens them: `a` approves, `e` edits the value then approves, `r`

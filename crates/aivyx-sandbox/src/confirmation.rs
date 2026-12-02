@@ -10,6 +10,9 @@ use crate::{
     editor_approval, path_is_denied,
 };
 
+/// The one `Internal` tool the autonomous injection pause also stops.
+const FIELD_NOTES_PROPOSE: &str = "field_notes_propose";
+
 /// Told to the model on a plan-mode denial. This is a backstop message: in
 /// plan mode the agent doesn't offer mutating tools at all, so reaching it
 /// means the model invented a call to a tool it wasn't offered.
@@ -397,6 +400,28 @@ impl PermissionGate for ConfirmationGate {
                 "permission denied: target is a read-only fixed input"
             );
             return PermissionDecision::Deny(Some(READ_ONLY_DENIAL.to_string()));
+        }
+
+        // A field-notes proposal is `Internal` (the operator's review of the
+        // queue is its gate), but once an unattended run has ingested
+        // injection-flagged content it is refused like a write: the run is
+        // paused for human review, and what it read since should not reach
+        // the queue either.
+        if request.tool_name == FIELD_NOTES_PROPOSE
+            && self.autonomous_mode.active()
+            && let Some(finding) = self.injection_taint.current()
+        {
+            tracing::warn!(
+                tool = %request.tool_name,
+                source = %finding.source,
+                "permission denied: field-note proposal after injection-flagged content"
+            );
+            return PermissionDecision::Deny(Some(format!(
+                "permission denied: flagged content was ingested this session \
+                 (possible prompt injection from {}) — autonomous mode is \
+                 pausing for human review",
+                finding.source
+            )));
         }
 
         if matches!(request.action, ActionKind::Read | ActionKind::Internal) {
@@ -1033,6 +1058,51 @@ mod tests {
             panic!("expected a denial with a reason, got {decision:?}");
         };
         assert!(reason.contains("notes.txt"), "reason: {reason}");
+        assert_eq!(prompter.calls.load(Ordering::SeqCst), 0);
+    }
+
+    fn propose_request() -> PermissionRequest {
+        PermissionRequest {
+            tool_name: FIELD_NOTES_PROPOSE.to_string(),
+            action: ActionKind::Internal,
+            target: PermissionTarget::Other("field_notes_propose vm.address".to_string()),
+            arguments_preview: serde_json::json!({}),
+            preview: None,
+            diff: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_field_note_proposal_is_allowed_unless_an_autonomous_run_is_tainted() {
+        let prompter = Arc::new(FakePrompter { response: UserResponse::Deny(None), calls: AtomicUsize::new(0) });
+        let autonomous_mode = AutonomousMode::new();
+        let injection_taint = InjectionTaint::new();
+        let gate = ConfirmationGate::new(
+            prompter.clone(),
+            vec![],
+            vec![],
+            PlanMode::new(),
+            autonomous_mode.clone(),
+            PathBuf::from("/home/user/project"),
+            false,
+        )
+        .with_injection_taint(injection_taint.clone());
+        // Interactive, and autonomous before any taint: allowed, no prompt.
+        assert_eq!(gate.check(&propose_request()).await, PermissionDecision::Allow);
+        autonomous_mode.set_active(true);
+        assert_eq!(gate.check(&propose_request()).await, PermissionDecision::Allow);
+        injection_taint.flag(InjectionFinding {
+            source: "read_file: CHANGES.txt".to_string(),
+            matched_pattern: "ignore previous instructions".to_string(),
+            excerpt: "...".to_string(),
+        });
+        let PermissionDecision::Deny(Some(reason)) = gate.check(&propose_request()).await else {
+            panic!("a tainted autonomous run must not queue proposals");
+        };
+        assert!(reason.contains("CHANGES.txt"), "{reason}");
+        // Interactive use after the taint: still allowed (the operator is there).
+        autonomous_mode.set_active(false);
+        assert_eq!(gate.check(&propose_request()).await, PermissionDecision::Allow);
         assert_eq!(prompter.calls.load(Ordering::SeqCst), 0);
     }
 

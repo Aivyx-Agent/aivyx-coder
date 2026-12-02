@@ -396,7 +396,9 @@ the model as a fact, and the reply to a proposal says only "queued",
 "refreshed" or why it was refused. Only you add, change, remove or expire
 facts and targets, import, export, approve or reject. The propose call asks
 no permission (`ActionKind::Internal`): the queue is the approval, and it
-changes nothing in the project.
+changes nothing in the project. The one exception: once an `--auto` run has
+ingested injection-flagged content, the gate refuses `field_notes_propose`
+like a write, for the rest of the run.
 
 **Grants are yours.** A session sees only the targets that
 `[[field_notes.projects]]` in your user config grants to its working
@@ -411,7 +413,9 @@ of a successful tool call in the same session (the last 50, 64 KiB each,
 after secret scrubbing). Errors, denials and the field-notes tools' own
 output are never recorded. A cited value can still be wrong: a file or web
 page can plant one. A value or reason that trips the injection scan is
-flagged. A cited proposal of a fact's current value refreshes its check date
+flagged, and so is a value cited from output that tripped it (each recorded
+output is scanned). An `evidence` that isn't a tool name is dropped, not
+refused. A cited proposal of a fact's current value refreshes its check date
 without asking; any other change waits for you.
 
 **No secret values.** A value, target name, key or description that contains
