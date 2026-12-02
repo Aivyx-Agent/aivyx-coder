@@ -1,9 +1,10 @@
-# Docker
+# Containers (Podman or Docker)
 
 A secondary, optional way to run `aivyx-coder` — the native
 `x86_64-linux-musl`/`darwin-aarch64` binaries (see
 [Install and first run](02-install-and-first-run.md)) stay the primary,
-recommended distribution.
+recommended distribution. The image runs under rootless Podman (shown
+first) or Docker; every command below has both spellings.
 
 ## Build and run
 
@@ -12,8 +13,20 @@ Each release is also published as `ghcr.io/aivyx-agent/aivyx-coder`
 skip the build. Or build it yourself:
 
 ```bash
-docker build -t aivyx-coder .
+podman build -t aivyx-coder .
 mkdir -p ~/.config/aivyx-coder ~/.local/state/aivyx-coder
+podman run -it --rm \
+  --userns=keep-id --user "$(id -u):$(id -g)" \
+  -v "$(pwd)":/workspace -w /workspace \
+  -v "$HOME/.config/aivyx-coder":/home/coder/.config/aivyx-coder \
+  -v "$HOME/.local/state/aivyx-coder":/home/coder/.local/state/aivyx-coder \
+  aivyx-coder
+```
+
+With Docker:
+
+```bash
+docker build -t aivyx-coder .
 docker run -it --rm \
   --user "$(id -u):$(id -g)" \
   --add-host=host.docker.internal:host-gateway \
@@ -25,21 +38,28 @@ docker run -it --rm \
 
 The three `-v` flags bind-mount the project directory being worked on,
 plus `aivyx-coder`'s own config and session-state directories, so
-`config.toml` and session history survive across separate `docker run`
-invocations rather than being lost every time the container exits (each
-run is otherwise a fresh, ephemeral container). Create the two directories
-first, as above — otherwise Docker creates them owned by root.
+`config.toml` and session history survive across separate runs rather than
+being lost every time the container exits (each run is otherwise a fresh,
+ephemeral container). Create the two directories first, as above —
+otherwise the engine creates them owned by root. On a host with SELinux
+enforcing (Fedora, RHEL), add `:Z` to each `-v` so the container may use
+the mounted directories.
 
-`--user` runs it as you, so the files it writes are yours, and git accepts
-the project. As root, git refuses a mounted repository owned by someone
-else ("detected dubious ownership"): checkpoints and `/undo` stop working,
-and `--auto` refuses to start because it finds no git worktree. The image's
-home, `/home/coder`, is writable by any user. If the LLM backend
-(Ollama, llama-server, etc.) runs on the host rather than inside another
-container, set `base_url` in `config.toml` to
-`http://host.docker.internal:<port>/v1` — the `--add-host` flag above is
-required for that hostname to resolve on Linux (confirmed: it does
-**not** resolve by default there, unlike Docker Desktop on Mac/Windows).
+Run it as you, so the files it writes are yours and git accepts the
+project. Under rootless Podman that takes both `--userns=keep-id` (your uid
+is the same uid inside) and `--user`; under Docker, `--user` alone. As
+root, git refuses a mounted repository owned by someone else ("detected
+dubious ownership"): checkpoints and `/undo` stop working, and `--auto`
+refuses to start because it finds no git worktree. The image's home,
+`/home/coder`, is writable by any user.
+
+If the LLM backend (Ollama, llama-server, etc.) runs on the host rather
+than in another container, set `base_url` in `config.toml` to the host's
+name as the container sees it: `http://host.containers.internal:<port>/v1`
+under Podman (Podman adds that name itself), or
+`http://host.docker.internal:<port>/v1` under Docker — on Linux only with
+the `--add-host` flag above (it does **not** resolve by default there,
+unlike Docker Desktop on Mac/Windows).
 
 ## Toolchains
 
@@ -71,14 +91,15 @@ inside the container exactly as on a bare host — confirmed directly
 real container built from this same `Dockerfile`, and via a standalone
 probe confirming a Landlock grant scoped to a bind-mounted directory
 correctly allows reads/writes within it (visible on the real host
-filesystem) while denying reads outside it.
+filesystem) while denying reads outside it. The same holds under rootless
+Podman: `--auto` runs there with the sandbox on.
 
 ## Connecting to Docker Model Runner
 
-If the LLM backend is DMR
-instead of Ollama/llama-server, the same `--add-host` flag above is
-required, but the `base_url` path differs — DMR serves its
-OpenAI-compatible API under `/engines/v1`, not bare `/v1`:
+Docker Model Runner (DMR) is a Docker feature; it needs Docker on the host.
+If the LLM backend is DMR instead of Ollama/llama-server, the same
+`--add-host` flag above is required, but the `base_url` path differs — DMR
+serves its OpenAI-compatible API under `/engines/v1`, not bare `/v1`:
 
 ```toml
 [backend]
@@ -92,25 +113,29 @@ real DMR instance running on the host.
 
 ## Can't reach the host from the container
 
-Symptom: `curl` from inside the
-container times out against `host.docker.internal:<port>`, while the
-same address works fine from the host itself. Cause, confirmed on one
-real machine: a host firewall (`iptables`/`ufw`) with a default-deny
-`INPUT` policy blocks the container→host-gateway path even though
-Docker's own port-publish networking is correctly configured — Docker's
-port-publish DNAT rule deliberately excludes traffic *originating from*
-the bridge network (`docker0`) to avoid a hairpin-NAT loop, so the
-packet is delivered locally instead of NAT'd, and a strict host firewall
-then drops it with no matching rule. Fix (scoped to exactly this
-traffic, on Linux):
+Symptom (Docker): `curl` from inside the container times out against
+`host.docker.internal:<port>`, while the same address works fine from the
+host itself. Cause, confirmed on one real machine: a host firewall
+(`iptables`/`ufw`) with a default-deny `INPUT` policy blocks the
+container→host-gateway path even though Docker's own port-publish
+networking is correctly configured — Docker's port-publish DNAT rule
+deliberately excludes traffic *originating from* the bridge network
+(`docker0`) to avoid a hairpin-NAT loop, so the packet is delivered
+locally instead of NAT'd, and a strict host firewall then drops it with no
+matching rule. Fix (scoped to exactly this traffic, on Linux):
 
 ```
 sudo iptables -I INPUT -i docker0 -p tcp --dport <port> -j ACCEPT
 ```
 
-This is a property of the host's own firewall configuration, not
-something `aivyx-coder`'s `Dockerfile` or config can detect or fix — if
-a `host.docker.internal`-based connection times out (not "connection
-refused"), check the host firewall before assuming the backend is
-misconfigured. See `docs/HISTORY.md`'s Docker Model Runner chapter for
-the full diagnosis.
+Rootless Podman reaches the host through its user-mode network (pasta)
+rather than a `docker0` bridge, so that rule doesn't apply there; if
+`host.containers.internal` times out under Podman, check that the backend
+listens on an address the host can reach itself (not only inside another
+container's network).
+
+This is a property of the host's own configuration, not something
+`aivyx-coder`'s `Dockerfile` or config can detect or fix — if a
+connection to the host times out (not "connection refused"), check the
+host firewall before assuming the backend is misconfigured. See
+`docs/HISTORY.md`'s Docker Model Runner chapter for the full diagnosis.

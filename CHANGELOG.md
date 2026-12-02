@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- Containers: Podman-first. The container guide (`docs/manual/guide/14-docker.md`, now "Containers (Podman or Docker)") leads with rootless Podman (`podman run --userns=keep-id --user …`, `host.containers.internal` for a backend on the host), with the Docker commands beside it; Docker Model Runner is noted as needing Docker. The image publish workflow also runs the published image under rootless Podman.
+
 ## [2.2.0] - 2026-12-01
 
 ### Added

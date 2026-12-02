@@ -24,7 +24,7 @@ looking things up, and a developer part for contributors.
 11. [Specialist teams](guide/11-specialist-teams.md)
 12. [Editor integration](guide/12-editor-integration.md)
 13. [MCP](guide/13-mcp.md)
-14. [Docker](guide/14-docker.md)
+14. [Containers (Podman or Docker)](guide/14-docker.md)
 15. [Troubleshooting](guide/15-troubleshooting.md)
 16. [Packs](guide/16-packs.md)
 17. [Secrets](guide/17-secrets.md)

@@ -13,6 +13,8 @@ permissions:
 jobs:
   docker-publish:
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tags.outputs.primary_tag }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -43,3 +45,15 @@ jobs:
         run: |
           docker tag "ghcr.io/aivyx-agent/aivyx-coder:${{ steps.tags.outputs.primary_tag }}" "ghcr.io/aivyx-agent/aivyx-coder:latest"
           docker push "ghcr.io/aivyx-agent/aivyx-coder:latest"
+
+  # The published image must also run under rootless Podman, the engine the
+  # container guide leads with (docs/manual/guide/14-docker.md).
+  podman-smoke:
+    needs: docker-publish
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Run the published image under rootless Podman
+        run: |
+          podman --version
+          podman run --rm --userns=keep-id --user "$(id -u):$(id -g)" \
+            "ghcr.io/aivyx-agent/aivyx-coder:${{ needs.docker-publish.outputs.tag }}" --version
