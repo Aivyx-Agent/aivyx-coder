@@ -16,7 +16,7 @@ new terminal. Installed an earlier version into `~/.local/bin`? Remove it
 (`rm ~/.local/bin/aivyx-coder`) so the new one is the one you run. To
 build it yourself instead,
 see [Building and testing](../developer/03-building-and-testing.md), or run
-it in a container — see [Docker](14-docker.md).
+it in a container — see [Containers](14-docker.md).
 
 ## 2. Start a local model server
 
@@ -67,11 +67,11 @@ command waits for your approval (`y` to allow). The next chapter,
   checkpoints alone, and aivyx-coder says so when it starts. In `--auto`
   nobody approves anything, so pre-approved commands such as `cargo test`
   run code the model wrote with your full access: run unattended work in a
-  container ([Docker](14-docker.md)) or on Linux. The binary is unsigned and unnotarized; installing
+  container ([Containers](14-docker.md)) or on Linux. The binary is unsigned and unnotarized; installing
   with the command above avoids Gatekeeper's quarantine (a browser
   download may be refused).
 - **Windows** — no native build. WSL2 runs the Linux binary; if its
   kernel lacks Landlock, commands refuse to run rather than run unconfined
   (see `require_enforcement` in the
   [configuration reference](../reference/03-configuration.md)). Or use
-  [Docker](14-docker.md).
+  [Containers](14-docker.md).
