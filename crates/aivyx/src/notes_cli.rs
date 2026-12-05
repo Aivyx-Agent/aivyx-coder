@@ -112,13 +112,14 @@ impl NotesAction {
 }
 
 /// Refuses a change to the notebook when field notes are `off` for this run
-/// (a worker another program spawned: its commands inherit the marker, and
-/// only the operator changes notes). Reading stays allowed.
+/// (a command coder's agent runs, or a worker another program spawned: only
+/// the operator changes notes). Reading stays allowed.
 fn refuse_for_worker(action: &NotesAction, off: bool) -> Result<(), String> {
     if off && action.changes_notes() {
         return Err(format!(
-            "{} is set (a worker started by another program), so field notes can't be changed \
-             from here; run `aivyx-coder notes` yourself in a terminal without it",
+            "{} is set (aivyx-coder sets it on the commands it runs, and programs that start \
+             coder as a worker set it), so field notes can't be changed from here; run \
+             `aivyx-coder notes` yourself in a terminal",
             crate::notes_store::NO_FIELD_NOTES_ENV
         ));
     }

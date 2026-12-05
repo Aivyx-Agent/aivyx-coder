@@ -107,7 +107,8 @@ shows both values and asks; `--force` approves anyway. In `--auto` runs,
 proposals wait in the queue; the closing notice says how many, and the
 `--report` file lists them (`field_note_proposals`: target, key and whether
 cited, never the value). Only you approve or reject: in autonomous mode
-(`--auto`), `/notes approve` and `/notes reject` are refused and `/notes`
+(`--auto`), or a session with no way to ask you, `/notes approve` and
+`/notes reject` are refused and `/notes`
 only lists the queue, so a goal or brief that says `/notes approve 3`
 approves nothing. The same goes for `aivyx-coder notes approve` run as a
 command the agent runs (see the next section). In an editor (ACP) session, `/notes`
@@ -144,8 +145,10 @@ This is a guard against accidental or naive use, not a security boundary:
 a command can unset the variable (`env -u AIVYX_CODER_NO_FIELD_NOTES …`).
 The real barrier is the OS sandbox: on Linux, Landlock lets commands write
 only inside the project, so they can't change the notebook in coder's state
-directory however they're run. On macOS, or a build without the sandbox,
-there is no such barrier, and an approved command could change the notes.
+directory however they're run. On macOS, a build without the sandbox, or
+Linux with `[sandbox] require_enforcement = false` on a kernel without
+Landlock, there is no such barrier, and an approved command could change
+the notes.
 
 ## Going stale
 

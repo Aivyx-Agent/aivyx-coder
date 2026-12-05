@@ -25,8 +25,10 @@ const OPERATOR_ONLY: &str = "Only the operator approves or rejects field notes, 
      has no one to ask (an autonomous run, or no prompt). Use `/notes` in an interactive \
      session, or `aivyx-coder notes approve N` / `reject N` in a terminal.";
 /// `/notes` in a run started with `AIVYX_CODER_NO_FIELD_NOTES` set.
-const OFF_FOR_THIS_RUN: &str = "Field notes are not available in this run \
-     (AIVYX_CODER_NO_FIELD_NOTES is set: a worker started by another program).";
+const OFF_FOR_THIS_RUN: &str = "Field notes are not available in this run: \
+     AIVYX_CODER_NO_FIELD_NOTES is set (aivyx-coder sets it on the commands it runs, and \
+     programs that start coder as a worker set it). Run `aivyx-coder notes` yourself in a \
+     terminal.";
 
 /// What the session needs to review proposals: the store, the targets this
 /// project is granted, and the secret store values are checked against.
@@ -68,12 +70,12 @@ pub fn parse(user_input: &str) -> Option<NotesCommand> {
     })
 }
 
-/// A refusal as the operator reads it. A re-proposal for the same fact
-/// replaces the pending one under a new id, so an id can vanish mid-review.
-fn refusal_text(r: &Refusal) -> String {
+/// A refused approve or reject. A re-proposal for the same fact replaces
+/// the pending one under a new id, so an id can vanish mid-review.
+fn refused(r: Refusal) -> Outcome {
     match r {
-        Refusal::UnknownProposal(id) => gone(*id),
-        r => r.to_string(),
+        Refusal::UnknownProposal(id) => Outcome::Gone(id),
+        r => Outcome::Failed(r.to_string()),
     }
 }
 
@@ -158,6 +160,8 @@ enum Outcome {
     /// The operator chose to edit the value: the review stops (the frontend
     /// put `/notes approve N <value>` in the input box).
     Editing,
+    /// No such proposal (any more): never existed, replaced, or reviewed.
+    Gone(u64),
     Failed(String),
 }
 
@@ -202,11 +206,11 @@ impl Agent {
                 }
                 match access.store.apply(op(true), &scrubber, now_secs()).await {
                     Ok(Ok(_)) => Outcome::Approved,
-                    Ok(Err(r)) => Outcome::Failed(refusal_text(&r)),
+                    Ok(Err(r)) => refused(r),
                     Err(_) => Outcome::Failed("the field notes file could not be read or written".into()),
                 }
             }
-            Ok(Err(r)) => Outcome::Failed(refusal_text(&r)),
+            Ok(Err(r)) => refused(r),
         }
     }
 
@@ -214,7 +218,7 @@ impl Agent {
         let none = aivyx_secrets::Scrubber::default();
         match access.store.apply(Op::Reject { id }, &none, now_secs()).await {
             Ok(Ok(OpResult::Rejected { .. })) | Ok(Ok(_)) => Outcome::Rejected,
-            Ok(Err(r)) => Outcome::Failed(refusal_text(&r)),
+            Ok(Err(r)) => refused(r),
             Err(_) => Outcome::Failed("the field notes file could not be read or written".into()),
         }
     }
@@ -274,7 +278,7 @@ impl Agent {
             Outcome::Approved => self.info(format!("Approved #{id}.")),
             Outcome::Rejected => self.info(format!("Rejected #{id}.")),
             Outcome::Left | Outcome::Editing => self.info(format!("#{id} is still in the queue.")),
-            Outcome::Failed(e) if e.starts_with("No proposal #") => self.info(e),
+            Outcome::Gone(gone_id) => self.info(gone(gone_id)),
             Outcome::Failed(e) => self.info(format!("#{id}: {e}")),
         }
     }
@@ -328,13 +332,13 @@ impl Agent {
                     left += queue.len() - (approved + rejected + left);
                     break;
                 }
+                Outcome::Gone(id) => {
+                    left += 1;
+                    self.info(gone(id));
+                }
                 Outcome::Failed(e) => {
                     left += 1;
-                    if e.starts_with("No proposal #") {
-                        self.info(e);
-                    } else {
-                        self.info(format!("#{}: {e}", p.id));
-                    }
+                    self.info(format!("#{}: {e}", p.id));
                 }
             }
         }

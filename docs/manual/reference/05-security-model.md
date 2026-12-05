@@ -401,7 +401,8 @@ exception: once an `--auto` run has ingested injection-flagged content, the
 gate refuses `field_notes_propose` like a write, for the rest of the run.
 
 **Only an operator approves.** `/notes approve` and `/notes reject` are
-refused in autonomous mode, and `/notes` there only lists the queue: an `--auto` goal (or a spawned
+refused in autonomous mode and in any session with no command prompter
+(nobody to ask), and `/notes` there only lists the queue: an `--auto` goal (or a spawned
 worker's model-written brief) of `/notes approve 3` approves nothing.
 
 **Approval binds to what you saw.** A new proposal for a target and key
@@ -428,9 +429,12 @@ secret handle can override it.
 This marker is a guard against accidental or naive use (a model that runs
 `aivyx-coder notes approve 3`), not a boundary: a process can unset it
 (`env -u`). The boundary is OS confinement: Landlock grants commands write
-access only to the project and a private temp dir, so no command can write
-`field-notes.json`. On macOS, or with the sandbox compiled out, commands
-are not confined and an approved command could change the notebook.
+access only to the project and a temp dir (a private one, or the shared
+`/tmp` with `[sandbox] share_system_tmp = true`), never coder's state
+directory, so no command can write `field-notes.json`. On macOS, with the
+sandbox compiled out, or on Linux with `require_enforcement = false` on a
+kernel without Landlock (commands then run unconfined), there is no such
+barrier and an approved command could change the notebook.
 
 **Grants are yours.** A session sees only the targets that
 `[[field_notes.projects]]` in your user config grants to its working
