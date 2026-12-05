@@ -265,7 +265,8 @@ unknown name is an error (exit status non-zero).
 (Every `notes` command that changes the notebook — `add`, `set`, `rm`,
 `expiry`, `approve`, `reject`, `import` — is refused when
 `AIVYX_CODER_NO_FIELD_NOTES` is set, as it is for a worker another program
-started; reading still works.)
+started and for every command coder's agent runs; reading still works. A
+guard against accidental use, not a boundary: see the security model.)
 
 `aivyx-coder notes list` — one line per target: its name, kind, how many
 facts it has and how many are stale, then how many proposals are waiting.
@@ -326,8 +327,9 @@ leaves the proposal in the queue and exits non-zero.
 
 A new proposal for a target and key that already has one waiting replaces
 it under a new id, so what you approve is what you last saw. Approving or
-rejecting the old id says it was replaced (or already reviewed); run
-`notes queue` for the current ids.
+rejecting an id that isn't waiting says "No proposal #N here: it doesn't
+exist, was replaced by a newer proposal for the same fact, or was already
+reviewed"; run `notes queue` for the current ids.
 
 ### `notes export`
 

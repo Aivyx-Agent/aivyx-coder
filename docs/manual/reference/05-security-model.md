@@ -401,13 +401,13 @@ exception: once an `--auto` run has ingested injection-flagged content, the
 gate refuses `field_notes_propose` like a write, for the rest of the run.
 
 **Only an operator approves.** `/notes approve` and `/notes reject` are
-refused in autonomous mode and in any session without a command prompter,
-and `/notes` there only lists the queue: an `--auto` goal (or a spawned
+refused in autonomous mode, and `/notes` there only lists the queue: an `--auto` goal (or a spawned
 worker's model-written brief) of `/notes approve 3` approves nothing.
 
 **Approval binds to what you saw.** A new proposal for a target and key
 with one already waiting replaces it under a new id; the old id is refused
-(`UnknownProposal`, shown as "replaced or already reviewed"), so a model
+(`UnknownProposal`, shown as "No proposal #N here: it doesn't exist, was
+replaced by a newer proposal for the same fact, or was already reviewed"), so a model
 can't swap the value under a review the operator has already opened.
 
 **The queue is global.** At most 50 proposals wait, across every project on
@@ -419,7 +419,18 @@ blocks the others, never their facts.
 `0`), as Aivyx PA sets it for the aivyx-coder workers it starts, the run
 wires no field notes: no tools, no index, no citation log, and `/notes`
 says they are unavailable. The `aivyx-coder notes` commands that change the
-notebook refuse with it set too, since a worker's commands inherit it.
+notebook (`add`, `set`, `rm`, `expiry`, `approve`, `reject`, `import`)
+refuse with it set. `build_confiner` sets it to `1` on every command it
+confines — everything the model or the project runs, in every mode — after
+the command's own `env`, so neither an `allowed_commands` `env` entry nor a
+secret handle can override it.
+
+This marker is a guard against accidental or naive use (a model that runs
+`aivyx-coder notes approve 3`), not a boundary: a process can unset it
+(`env -u`). The boundary is OS confinement: Landlock grants commands write
+access only to the project and a private temp dir, so no command can write
+`field-notes.json`. On macOS, or with the sandbox compiled out, commands
+are not confined and an approved command could change the notebook.
 
 **Grants are yours.** A session sees only the targets that
 `[[field_notes.projects]]` in your user config grants to its working
@@ -438,8 +449,9 @@ never recorded: the field-notes tools, `delegate_task`, the specialist tools
 `set_tasks` and the mission tools (`decompose_task`, `verify_output`,
 `synthesize_results`), the file-edit tools (`write_file`, `edit_file`,
 `patch_file`, `delete_file`, `move_file`), `git_commit`, `git_pr`, and the
-generation tools (`generate_svg`, `generate_image`, `upscale_image`) —
-`NOT_CITABLE` in `aivyx-tools`. A cited value can still be wrong: a file or
+generation tools (`generate_svg`, `generate_image`, `generate_3d`,
+`upscale_image`) — `NOT_CITABLE` and `NOT_CITABLE_PREFIXES` in
+`aivyx-tools` (a test checks every name is a real coder tool). A cited value can still be wrong: a file or
 web page can plant one, and the model can produce one itself (read back a
 file it wrote, run a command that echoes it). A value or reason that trips
 the injection scan is flagged, and so is a value cited from output that

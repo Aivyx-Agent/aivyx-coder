@@ -97,7 +97,8 @@ aivyx-coder notes reject 5
 
 If the agent proposes the same target and key again before you review it,
 the new proposal replaces the old one under a **new number**: approving the
-old number is refused ("replaced … run /notes again"), so you never approve
+old number is refused ("No proposal #N here: it doesn't exist, was
+replaced …"), so you never approve
 a value you didn't see. A `/notes` review that hits a replaced proposal says
 so and moves on; run `/notes` again to see the new one.
 
@@ -105,10 +106,11 @@ If you changed or removed the fact after the agent proposed it, approving
 shows both values and asks; `--force` approves anyway. In `--auto` runs,
 proposals wait in the queue; the closing notice says how many, and the
 `--report` file lists them (`field_note_proposals`: target, key and whether
-cited, never the value). Only you approve or reject: in an `--auto` run (or
-any session with no one to ask), `/notes approve` and `/notes reject` are
-refused and `/notes` only lists the queue, so a goal or brief that says
-`/notes approve 3` approves nothing. In an editor (ACP) session, `/notes`
+cited, never the value). Only you approve or reject: in autonomous mode
+(`--auto`), `/notes approve` and `/notes reject` are refused and `/notes`
+only lists the queue, so a goal or brief that says `/notes approve 3`
+approves nothing. The same goes for `aivyx-coder notes approve` run as a
+command the agent runs (see the next section). In an editor (ACP) session, `/notes`
 asks through the editor's permission prompt.
 
 If the agent proposes a fact's current value and a tool output in the
@@ -128,10 +130,22 @@ A program that starts aivyx-coder as a worker (Aivyx PA's board does) sets
 field notes off for that run: no tools, no list of targets, no citations,
 and `/notes` says field notes are not available in this run. The worker's
 brief is written by a model, and the operator reviewing proposals is the
-one who started the other program, not this run. The worker's commands
-inherit the variable, so `aivyx-coder notes` there can read the notes but
-not change them (no `approve`, `reject`, `add`, `set`, `rm`, `expiry` or
-`import`).
+one who started the other program, not this run.
+
+With the variable set, `aivyx-coder notes` can read the notes but not
+change them (no `approve`, `reject`, `add`, `set`, `rm`, `expiry` or
+`import`). coder also sets it on **every** command the agent or the project
+runs, in every mode — `run_command`, `run_shell`, the REPL, git tools and
+their hooks, MCP and LSP servers, tests and checks — after the command's
+own `env`, so an `allowed_commands` entry or a secret can't turn it off. An
+agent that runs `aivyx-coder notes approve 3` is refused.
+
+This is a guard against accidental or naive use, not a security boundary:
+a command can unset the variable (`env -u AIVYX_CODER_NO_FIELD_NOTES …`).
+The real barrier is the OS sandbox: on Linux, Landlock lets commands write
+only inside the project, so they can't change the notebook in coder's state
+directory however they're run. On macOS, or a build without the sandbox,
+there is no such barrier, and an approved command could change the notes.
 
 ## Going stale
 

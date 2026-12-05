@@ -113,7 +113,7 @@ granted, one at a time: `y` approves, `r` rejects, `e` puts
 first, `n` (or `Esc`) leaves it in the queue. If the fact changed or was
 removed since the proposal, approving asks again with both values.
 `/notes approve N [value]` and `/notes reject N` act on one proposal. With no
-targets granted it says so. In an `--auto` run, approve and reject are
+targets granted it says so. In autonomous mode (`--auto`), approve and reject are
 refused and `/notes` only lists the queue; with `AIVYX_CODER_NO_FIELD_NOTES`
 set it says field notes are unavailable. See
 [Field notes](../guide/18-field-notes.md).
