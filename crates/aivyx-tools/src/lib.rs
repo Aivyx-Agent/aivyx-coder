@@ -363,6 +363,57 @@ struct CheckpointHealth {
     failures: u32,
 }
 
+/// Tools whose successful output is model-written, or the model's own
+/// input echoed back, so a value in it is no evidence for a field note:
+/// - `delegate_task`, `delegate_to_specialist`, `spawn_specialist`,
+///   `query_specialist`, `close_specialist`: another model's answer;
+/// - `memory_read`, `memory_write`, `memory_forget`, `remember_preference`:
+///   memory the model wrote (or is writing);
+/// - `set_tasks`, `decompose_task`, `verify_output`, `synthesize_results`:
+///   the model's own plan and verdicts;
+/// - `write_file`, `edit_file`, `patch_file`, `delete_file`, `move_file`:
+///   echo the model's edit (a diff, a path);
+/// - `git_commit`, `git_pr`: echo a model-written message or PR body;
+/// - `generate_svg`, `generate_image`, `upscale_image`: a model-prompted
+///   generation and its prompt.
+///
+/// A file the model wrote and then read back, or a command that echoes its
+/// argument, can still be cited: citation is best-effort evidence, not
+/// proof (see the security model).
+const NOT_CITABLE: &[&str] = &[
+    "delegate_task",
+    "delegate_to_specialist",
+    "spawn_specialist",
+    "query_specialist",
+    "close_specialist",
+    "memory_read",
+    "memory_write",
+    "memory_forget",
+    "remember_preference",
+    "set_tasks",
+    "decompose_task",
+    "verify_output",
+    "synthesize_results",
+    "write_file",
+    "edit_file",
+    "patch_file",
+    "delete_file",
+    "move_file",
+    "git_commit",
+    "git_pr",
+    "generate_svg",
+    "generate_image",
+    "upscale_image",
+];
+
+/// Whether a successful output of tool `name` may back a field-note
+/// citation. Never a field-notes tool's own output either: a fact read back
+/// from the notebook is not evidence for it, and citing it would let a
+/// read-then-propose refresh a stale fact without the operator.
+fn citable(name: &str) -> bool {
+    !name.starts_with("field_notes_") && !name.starts_with("memory_") && !NOT_CITABLE.contains(&name)
+}
+
 impl ToolExecutor {
     pub fn new(
         registry: ToolRegistry,
@@ -396,12 +447,10 @@ impl ToolExecutor {
 
     /// Records `output` for citation when it is a success. The one place
     /// that decides what is citable: an error or a denial can echo the
-    /// model's own input, so it never is. Nor is a field-notes tool's own
-    /// output: a fact read back from the notebook is not evidence for it,
-    /// and citing it would let a read-then-propose refresh a stale fact
-    /// without the operator.
+    /// model's own input, so it never is. Nor is a tool whose output the
+    /// model wrote itself (`citable`).
     fn record_citation(&self, call: &ToolCall, output: &ToolOutput) {
-        if call.name.starts_with("field_notes_") {
+        if !citable(&call.name) {
             return;
         }
         if let (Some((log, session)), ToolOutput::Ok(text)) = (&self.citations, output) {
@@ -2932,6 +2981,43 @@ mod secret_tests {
         let out = exec.dispatch(call, Path::new("/w"), CancellationToken::new()).await.output;
         assert!(matches!(&out, ToolOutput::Ok(s) if s.contains("10.0.0.9")), "{out:?}");
         assert!(log.cite("sess", "10.0.0.9").is_none(), "the read was recorded as evidence");
+    }
+
+    #[test]
+    fn model_written_outputs_are_not_citable() {
+        for name in [
+            "delegate_task",
+            "query_specialist",
+            "delegate_to_specialist",
+            "memory_read",
+            "memory_recall",
+            "remember_preference",
+            "set_tasks",
+            "edit_file",
+            "git_commit",
+            "generate_svg",
+            "field_notes_read",
+        ] {
+            assert!(!citable(name), "{name} is citable");
+        }
+        for name in ["read_file", "grep", "run_command", "run_shell", "web_fetch", "git_read", "mcp__srv__x"] {
+            assert!(citable(name), "{name} is not citable");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_delegate_answer_is_never_a_citation() {
+        let (f, log) = citing(fixture(&["echo"], false, false).await);
+        for name in ["delegate_task", "query_specialist", "memory_read"] {
+            let call = ToolCall {
+                id: aivyx_types::ToolCallId("c1".to_string()),
+                name: name.to_string(),
+                arguments: json!({}),
+                source: aivyx_types::ToolCallSource::Native,
+            };
+            f.exec.record_citation(&call, &ToolOutput::Ok("the host is 10.0.0.42".to_string()));
+        }
+        assert!(log.cite("sess", "10.0.0.42").is_none(), "a model-written output was recorded");
     }
 
     #[tokio::test]
