@@ -20,6 +20,13 @@ pub const CONFLICT_TOOL: &str = "field_note_conflict";
 pub const REJECT_NOTE: &str = "\u{1}field-note:reject";
 
 const USAGE: &str = "Usage: /notes, /notes approve N [value], /notes reject N";
+/// `/notes approve`/`reject` in a session with no operator to ask.
+const OPERATOR_ONLY: &str = "Only the operator approves or rejects field notes, and this session \
+     has no one to ask (an autonomous run, or no prompt). Use `/notes` in an interactive \
+     session, or `aivyx-coder notes approve N` / `reject N` in a terminal.";
+/// `/notes` in a run started with `AIVYX_CODER_NO_FIELD_NOTES` set.
+const OFF_FOR_THIS_RUN: &str = "Field notes are not available in this run \
+     (AIVYX_CODER_NO_FIELD_NOTES is set: a worker started by another program).";
 
 /// What the session needs to review proposals: the store, the targets this
 /// project is granted, and the secret store values are checked against.
@@ -203,6 +210,10 @@ impl Agent {
     }
 
     pub(crate) async fn run_notes_command(&self, command: NotesCommand) {
+        if self.field_notes_off() {
+            self.info(OFF_FOR_THIS_RUN);
+            return;
+        }
         let Some(access) = self.field_notes().cloned() else {
             self.info(
                 "No field-note targets are granted to this project. Grant some in \
@@ -210,8 +221,19 @@ impl Agent {
             );
             return;
         };
+        // Only the operator approves or rejects. An autonomous run's goal
+        // (or a spawned worker's model-written brief) can be `/notes approve
+        // N`, and a session with no command prompter has no one to ask.
+        let unattended = self.autonomous_active() || self.command_prompter().is_none();
         match command {
             NotesCommand::Usage => self.info(USAGE),
+            NotesCommand::Approve { .. } | NotesCommand::Reject { .. } if unattended => {
+                self.info(OPERATOR_ONLY)
+            }
+            NotesCommand::Review if unattended => self.review_notes(&access, None).await,
+            NotesCommand::Review => {
+                self.review_notes(&access, self.command_prompter().cloned()).await
+            }
             NotesCommand::Approve { id, value } => {
                 if !self.note_is_visible(&access, id).await {
                     self.info(format!("No proposal #{id} for this project's targets."));
@@ -226,7 +248,6 @@ impl Agent {
                     self.report_one(id, self.reject_note(&access, id).await);
                 }
             }
-            NotesCommand::Review => self.review_notes(&access).await,
         }
         self.emit_field_note_count().await;
     }
@@ -240,7 +261,12 @@ impl Agent {
         }
     }
 
-    async fn review_notes(&self, access: &FieldNotesAccess) {
+    /// Reviews the queue in the modal, or only lists it with no `prompter`.
+    async fn review_notes(
+        &self,
+        access: &FieldNotesAccess,
+        prompter: Option<Arc<dyn aivyx_sandbox::PermissionPrompter>>,
+    ) {
         let nb = match access.store.load().await {
             Ok(nb) => nb,
             Err(_) => {
@@ -253,7 +279,7 @@ impl Agent {
             self.info("No field-note proposals waiting for this project's targets.");
             return;
         }
-        let Some(prompter) = self.command_prompter().cloned() else {
+        let Some(prompter) = prompter else {
             // No way to ask here: list them, and say how to act.
             let mut text = String::new();
             for p in &queue {

@@ -11758,6 +11758,79 @@ mod notes_review {
         assert!(counts.is_empty(), "no badge without field notes");
     }
 
+    /// An agent like `agent()`, in autonomous mode or with no command
+    /// prompter at all.
+    fn unattended_agent(
+        store: Arc<MemoryStore>,
+        autonomous: bool,
+    ) -> (Agent, Arc<ScriptedPrompter>, UnboundedReceiver<AgentEvent>) {
+        let llm: Arc<dyn LlmBackend> = Arc::new(MockBackend::new(vec![]));
+        let executor = ToolExecutor::new(ToolRegistry::new(), Arc::new(AllowAllGate), Arc::new(NoopConfiner));
+        let (tx, rx) = unbounded_channel();
+        let auto = AutonomousMode::new();
+        auto.set_active(autonomous);
+        let mut agent = Agent::new(llm, executor, "system", AgentConfig::default(),
+            Arc::default(), PlanMode::new(), auto, tx);
+        let prompter = Arc::new(ScriptedPrompter {
+            replies: Mutex::new(vec![UserResponse::Allow; 4].into()),
+            seen: Mutex::default(),
+        });
+        if autonomous {
+            // A prompter that would say yes: the refusal must not depend on it.
+            agent.set_command_prompter(prompter.clone());
+        }
+        agent.set_field_notes(FieldNotesAccess {
+            store,
+            visible: Visibility::Only(vec!["vm".into()]),
+            secrets: None,
+        });
+        (agent, prompter, rx)
+    }
+
+    async fn assert_only_the_operator_decides(autonomous: bool) {
+        let store = store_with(&[("vm", "user", "ubuntu")]).await;
+        propose(&store, "vm", "address", "10.0.0.5").await;
+        propose(&store, "vm", "port", "22").await;
+        let (mut a, prompter, mut rx) = unattended_agent(store.clone(), autonomous);
+        for goal in ["/notes approve 1", "/notes approve 1 10.0.0.6", "/notes reject 2", "/notes"] {
+            a.run_turn(goal.into(), Path::new("/"), CancellationToken::new()).await.unwrap();
+        }
+        assert!(prompter.seen.lock().unwrap().is_empty(), "nothing is asked");
+        let nb = store.load().await.unwrap();
+        assert_eq!(nb.queue.len(), 2, "nothing approved or rejected");
+        assert!(!nb.targets["vm"].facts.contains_key("address"));
+        let (infos, _) = infos_and_counts(&mut rx);
+        let refusals = infos.iter().filter(|t| t.contains("Only the operator")).count();
+        assert_eq!(refusals, 3, "{infos:?}");
+        assert!(infos.iter().any(|t| t.contains("#1 vm.address = 10.0.0.5")), "plain /notes lists: {infos:?}");
+    }
+
+    #[tokio::test]
+    async fn in_autonomous_mode_notes_cannot_approve_reject_or_review() {
+        assert_only_the_operator_decides(true).await;
+    }
+
+    #[tokio::test]
+    async fn without_a_command_prompter_notes_cannot_approve_or_reject() {
+        assert_only_the_operator_decides(false).await;
+    }
+
+    #[tokio::test]
+    async fn notes_says_field_notes_are_off_for_a_spawned_worker() {
+        let store = store_with(&[("vm", "user", "ubuntu")]).await;
+        propose(&store, "vm", "address", "10.0.0.5").await;
+        let (mut a, prompter, mut rx) = agent(store.clone(), vec![UserResponse::Allow]);
+        a.set_field_notes_off();
+        a.run_turn("/notes approve 1".into(), Path::new("/"), CancellationToken::new()).await.unwrap();
+        a.run_turn("/notes".into(), Path::new("/"), CancellationToken::new()).await.unwrap();
+        assert!(prompter.seen.lock().unwrap().is_empty());
+        assert_eq!(store.load().await.unwrap().queue.len(), 1);
+        let (infos, counts) = infos_and_counts(&mut rx);
+        assert_eq!(infos.iter().filter(|t| t.contains("not available in this run")).count(), 2, "{infos:?}");
+        assert!(counts.is_empty(), "no badge either");
+        assert!(a.pending_field_notes().await.is_empty());
+    }
+
     #[tokio::test]
     async fn the_report_lists_pending_proposals_without_values() {
         let store = store_with(&[("vm", "user", "ubuntu")]).await;

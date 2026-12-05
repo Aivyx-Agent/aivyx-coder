@@ -249,6 +249,9 @@ pub struct Agent {
     /// targets this project is granted, and the secrets values are checked
     /// against. `None` = no grant, so nothing to review.
     field_notes: Option<crate::notes_command::FieldNotesAccess>,
+    /// Field notes are off for this run (`AIVYX_CODER_NO_FIELD_NOTES`, set
+    /// for a worker another program spawned): `/notes` says so.
+    field_notes_off: bool,
     system_prompt: String,
     /// Base prompt used instead of `system_prompt` while plan mode is
     /// active (and autonomous mode is not): the main agent's tool guidance
@@ -618,6 +621,7 @@ impl Agent {
             executor,
             secret_store: None,
             field_notes: None,
+            field_notes_off: false,
             system_prompt: system_prompt.into(),
             plan_mode_system_prompt: None,
             advertise_tools: false,
@@ -1110,6 +1114,21 @@ impl Agent {
     /// Wires field notes for `/notes` and the proposal count.
     pub fn set_field_notes(&mut self, access: crate::notes_command::FieldNotesAccess) {
         self.field_notes = Some(access);
+    }
+
+    /// Turns field notes off for this run: no `/notes`, no count, no
+    /// pending list in the report.
+    pub fn set_field_notes_off(&mut self) {
+        self.field_notes = None;
+        self.field_notes_off = true;
+    }
+
+    pub(crate) fn autonomous_active(&self) -> bool {
+        self.autonomous_mode.active()
+    }
+
+    pub(crate) fn field_notes_off(&self) -> bool {
+        self.field_notes_off
     }
 
     pub(crate) fn field_notes(&self) -> Option<&crate::notes_command::FieldNotesAccess> {
