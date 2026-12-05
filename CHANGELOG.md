@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [2.3.0] - 2026-12-06
 
 ### Added
 
@@ -15,6 +15,10 @@
 - Field notes: model-authored output is never a citation (`delegate_task`, the specialist and memory tools, `set_tasks` and the mission tools, file-edit echoes, `git_commit`/`git_pr`, the image, 3D and SVG generators), so it can't back a proposal or refresh a fact.
 - The effective `deny_paths` now include coder's config and state directories where they really are (`XDG_CONFIG_HOME`/`XDG_STATE_HOME`, or `~/Library/Application Support/aivyx-coder` on macOS), not only the `~/.config` and `~/.local/state` defaults, so sessions, memory, secrets and field notes stay out of the file tools' reach there too. These two directories are always denied: a `deny_paths` setting can add entries but can't remove them.
 - Containers: Podman-first. The container guide (`docs/manual/guide/14-docker.md`, now "Containers (Podman or Docker)") leads with rootless Podman (`podman run --userns=keep-id --user …`, `host.containers.internal` for a backend on the host), with the Docker commands beside it; Docker Model Runner is noted as needing Docker. The image publish workflow also runs the published image under rootless Podman.
+
+### Security
+
+- pin-project-lite 0.2.19 (0.2.17 was yanked).
 
 ## [2.2.0] - 2026-12-01
 
