@@ -81,10 +81,34 @@ fn build_confiner_with_parent_env(
     } else {
         inner
     };
-    if has_sandbox() {
-        Arc::new(MarkSandboxed { inner })
+    let inner = if has_sandbox() {
+        Arc::new(MarkSandboxed { inner }) as Arc<dyn ExecutionConfiner>
     } else {
         inner
+    };
+    Arc::new(MarkNoFieldNotes { inner })
+}
+
+/// Set to `"1"` on every command `build_confiner` confines -- each command
+/// the model or the project runs (`run_command`, `run_shell`, the REPL,
+/// git tools and their hooks, MCP and LSP servers, tests and checks), in
+/// every mode -- so an `aivyx-coder notes approve` among them is refused
+/// by the CLI's guard: only the operator changes field notes. Set last, so
+/// a command's own `env` (an `allowed_commands` entry, a secret handle)
+/// can't override it. A guard against accidental or naive use: the
+/// process can unset it (`env -u`); the hard barrier is the sandbox
+/// keeping writes out of coder's state directory.
+pub const NO_FIELD_NOTES_ENV: &str = "AIVYX_CODER_NO_FIELD_NOTES";
+
+struct MarkNoFieldNotes {
+    inner: Arc<dyn ExecutionConfiner>,
+}
+
+impl ExecutionConfiner for MarkNoFieldNotes {
+    fn confine(&self, command: tokio::process::Command) -> tokio::process::Command {
+        let mut command = self.inner.confine(command);
+        command.env(NO_FIELD_NOTES_ENV, "1");
+        command
     }
 }
 
@@ -1160,6 +1184,34 @@ mod build_confiner_tests {
             .stdin(std::process::Stdio::null());
         let output = confiner.confine(command).output().await.unwrap();
         assert_eq!(String::from_utf8_lossy(&output.stdout), "landlock");
+    }
+
+    #[tokio::test]
+    async fn every_confined_command_carries_the_no_field_notes_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        for options in [
+            ConfineOptions::new(),
+            ConfineOptions::new().allow_unix_sockets(true).require_enforcement(false),
+        ] {
+            let confiner = build_confiner_with_parent_env(&cwd, &[], &[], options, parent(&[]));
+            // The command's own env (an allowed_commands entry, a secret
+            // handle) tries to turn it off or remove it: the marker wins.
+            for tamper in [Some("0"), Some(""), None] {
+                let mut command = tokio::process::Command::new("sh");
+                command
+                    .args(["-c", "printf '%s' \"$AIVYX_CODER_NO_FIELD_NOTES\""])
+                    .current_dir(&cwd)
+                    .stdin(std::process::Stdio::null());
+                match tamper {
+                    Some(value) => command.env(NO_FIELD_NOTES_ENV, value),
+                    None => command.env_remove(NO_FIELD_NOTES_ENV),
+                };
+                let output = confiner.confine(command).output().await.unwrap();
+                assert_eq!(String::from_utf8_lossy(&output.stdout), "1", "{tamper:?}");
+            }
+        }
+        assert_eq!(NO_FIELD_NOTES_ENV, "AIVYX_CODER_NO_FIELD_NOTES");
     }
 
     #[tokio::test]

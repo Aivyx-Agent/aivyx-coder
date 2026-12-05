@@ -20,7 +20,9 @@ const NOTES_FILE: &str = "field-notes.json";
 /// index, no citations, `/notes` says they are unavailable -- and the
 /// operator-only `aivyx-coder notes` changes are refused (a worker's
 /// commands inherit it).
-pub const NO_FIELD_NOTES_ENV: &str = "AIVYX_CODER_NO_FIELD_NOTES";
+/// Also set on every command the model or the project runs
+/// (`aivyx_sandbox::build_confiner`), so those refuse too.
+pub const NO_FIELD_NOTES_ENV: &str = aivyx_sandbox::NO_FIELD_NOTES_ENV;
 
 /// Whether `NO_FIELD_NOTES_ENV`'s value turns field notes off.
 pub fn off_by(value: Option<&std::ffi::OsStr>) -> bool {

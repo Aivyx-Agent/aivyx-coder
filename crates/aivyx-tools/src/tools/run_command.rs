@@ -479,6 +479,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_no_field_notes_marker_beats_a_commands_own_env() {
+        // An allowed_commands `env` (plain or a secret handle) can't turn
+        // the marker off: `build_confiner` sets it last.
+        let store = store_with(binding(&["show"])).await;
+        let env: std::collections::BTreeMap<String, String> =
+            [(aivyx_sandbox::NO_FIELD_NOTES_ENV.to_string(), "{{secret:tok}}".to_string())].into();
+        let plain: std::collections::BTreeMap<String, String> =
+            [(aivyx_sandbox::NO_FIELD_NOTES_ENV.to_string(), "0".to_string())].into();
+        let script = ["-c", "printf 'marker=%s' \"$AIVYX_CODER_NO_FIELD_NOTES\""];
+        let tool = RunCommandTool::new(vec![
+            spec("show", "sh", &script, Duration::from_secs(5)),
+            spec("plain", "sh", &script, Duration::from_secs(5)),
+        ])
+        .with_env(vec![env, plain])
+        .with_secrets(store);
+        let cwd = std::env::temp_dir().canonicalize().unwrap();
+        let ctx = ToolExecutionContext {
+            scrubber: None,
+            confiner: aivyx_sandbox::build_confiner(
+                &cwd,
+                &[],
+                &[],
+                aivyx_sandbox::ConfineOptions::new().require_enforcement(false),
+            ),
+            cwd,
+            cancellation: tokio_util::sync::CancellationToken::new(),
+        };
+        for name in ["show", "plain"] {
+            let ToolOutput::Ok(text) = tool.execute(json!({ "command": name }), &ctx).await.unwrap() else {
+                panic!("expected Ok output")
+            };
+            assert!(text.contains("marker=1"), "{name}: {text}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_plain_env_value_passes_through_without_a_store() {
         let env: std::collections::BTreeMap<String, String> =
             [("MODE".to_string(), "plain-value".to_string())].into();
