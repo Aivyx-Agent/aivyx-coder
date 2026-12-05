@@ -396,9 +396,24 @@ the model as a fact, and the reply to a proposal says only "queued",
 "refreshed" or why it was refused. Only you add, change, remove or expire
 facts and targets, import, export, approve or reject. The propose call asks
 no permission (`ActionKind::Internal`): the queue is the approval, and it
-changes nothing in the project. The one exception: once an `--auto` run has
-ingested injection-flagged content, the gate refuses `field_notes_propose`
-like a write, for the rest of the run.
+changes nothing in the project, so it is also offered in plan mode. The one
+exception: once an `--auto` run has ingested injection-flagged content, the
+gate refuses `field_notes_propose` like a write, for the rest of the run.
+
+**Only an operator approves.** `/notes approve` and `/notes reject` are
+refused in autonomous mode and in any session without a command prompter,
+and `/notes` there only lists the queue: an `--auto` goal (or a spawned
+worker's model-written brief) of `/notes approve 3` approves nothing.
+
+**The queue is global.** At most 50 proposals wait, across every project on
+the machine (the notebook is one file). A full queue refuses every
+project's proposals until the operator clears some — a session flooding it
+blocks the others, never their facts.
+
+**Spawned workers.** With `AIVYX_CODER_NO_FIELD_NOTES` set (non-empty, not
+`0`), as Aivyx PA sets it for the aivyx-coder workers it starts, the run
+wires no field notes: no tools, no index, no citation log, and `/notes`
+says they are unavailable.
 
 **Grants are yours.** A session sees only the targets that
 `[[field_notes.projects]]` in your user config grants to its working
@@ -410,13 +425,28 @@ specialist teams get neither tool.
 **Citations are a hint.** A proposal is labelled cited when its value appears,
 as a word of its own (parts around a secret handle in order), in the output
 of a successful tool call in the same session (the last 50, 64 KiB each,
-after secret scrubbing). Errors, denials and the field-notes tools' own
-output are never recorded. A cited value can still be wrong: a file or web
-page can plant one. A value or reason that trips the injection scan is
-flagged, and so is a value cited from output that tripped it (each recorded
-output is scanned). An `evidence` that isn't a tool name is dropped, not
-refused. A cited proposal of a fact's current value refreshes its check date
-without asking; any other change waits for you.
+after secret scrubbing). Errors, denials and model-authored output are
+never recorded: the field-notes tools, `delegate_task`, the specialist tools
+(`delegate_to_specialist`, `spawn_specialist`, `query_specialist`,
+`close_specialist`), the memory tools (`memory_*`, `remember_preference`),
+`set_tasks` and the mission tools (`decompose_task`, `verify_output`,
+`synthesize_results`), the file-edit tools (`write_file`, `edit_file`,
+`patch_file`, `delete_file`, `move_file`), `git_commit`, `git_pr`, and the
+generation tools (`generate_svg`, `generate_image`, `upscale_image`) —
+`NOT_CITABLE` in `aivyx-tools`. A cited value can still be wrong: a file or
+web page can plant one, and the model can produce one itself (read back a
+file it wrote, run a command that echoes it). A value or reason that trips
+the injection scan is flagged, and so is a value cited from output that
+tripped it (each recorded output is scanned). An `evidence` that isn't a
+tool name is dropped, not refused.
+
+**Refresh is best effort.** A cited proposal of a fact's current value
+refreshes its check date without asking; any other change waits for you.
+Because "cited" can be self-produced, a refresh says only that the model
+claims to have seen the value again. It changes no value, shows in the
+transcript as the propose call's `refreshed: …` result, and moves the
+`checked` date `aivyx-coder notes show` prints. coder keeps no separate
+audit log of refreshes (Aivyx PA's audit log records them).
 
 **No secret values.** A value, target name, key or description that contains
 one of your secrets (in any form the scrubber recognises) is refused, and the
@@ -425,4 +455,11 @@ receives `{{secret:NAME}}` unresolved.
 
 **Storage.** One JSON file, `field-notes.json` in coder's state directory,
 mode 0600, written through a temp file and rename under a cross-process
-lock. A damaged file is an error and is never overwritten.
+lock. A damaged file is an error and is never overwritten. The file tools
+can't reach it: the effective `deny_paths` include coder's config and state
+directories where the platform and environment actually put them
+(`aivyx_config::app_dirs`: `$XDG_STATE_HOME/aivyx-coder`, or
+`~/Library/Application Support/aivyx-coder` on macOS), not only the
+`~/.config/aivyx-coder` and `~/.local/state/aivyx-coder` defaults. Commands
+are confined by Landlock on Linux (writes only under the project); on macOS
+there is no OS confinement, so an approved command could still write it.
