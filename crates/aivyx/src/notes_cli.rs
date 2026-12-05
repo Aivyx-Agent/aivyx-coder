@@ -6,8 +6,8 @@ use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use aivyx_fieldnotes::{
-    DAY_SECS, Notebook, NotesStore, Op, OpResult, Refusal, Source, StoreError, TargetKind,
-    Visibility, export, now_secs, parse_import, ymd,
+    DAY_SECS, MAX_TTL_DAYS, Notebook, NotesStore, Op, OpResult, Refusal, Source, StoreError,
+    TargetKind, Visibility, export, now_secs, parse_import, ymd,
 };
 use aivyx_secrets::Scrubber;
 
@@ -29,8 +29,12 @@ pub(crate) enum NotesAction {
         /// One line the agent sees with the target's facts
         #[arg(long)]
         description: Option<String>,
-        /// Days before a new fact goes stale (default 90)
-        #[arg(long = "ttl-days", value_name = "DAYS")]
+        /// Days before a new fact goes stale: 1 to 3650 (default 90)
+        #[arg(
+            long = "ttl-days",
+            value_name = "DAYS",
+            value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_TTL_DAYS))
+        )]
         ttl_days: Option<u32>,
     },
     /// Set a fact on a target
@@ -82,6 +86,18 @@ pub(crate) enum NotesAction {
 }
 
 impl NotesAction {
+    /// Whether the action changes the notebook: the operator's alone, so
+    /// refused in a spawned worker's run (`notes_store::NO_FIELD_NOTES_ENV`).
+    fn changes_notes(&self) -> bool {
+        !matches!(
+            self,
+            NotesAction::List
+                | NotesAction::Show { .. }
+                | NotesAction::Queue
+                | NotesAction::Export { .. }
+        )
+    }
+
     /// Whether the action can store text, so values must be checked against
     /// the secrets (reading the secret store only when needed).
     fn writes_text(&self) -> bool {
@@ -92,6 +108,33 @@ impl NotesAction {
                 | NotesAction::Approve { .. }
                 | NotesAction::Import { .. }
         )
+    }
+}
+
+/// Refuses a change to the notebook when field notes are `off` for this run
+/// (a worker another program spawned: its commands inherit the marker, and
+/// only the operator changes notes). Reading stays allowed.
+fn refuse_for_worker(action: &NotesAction, off: bool) -> Result<(), String> {
+    if off && action.changes_notes() {
+        return Err(format!(
+            "{} is set (a worker started by another program), so field notes can't be changed \
+             from here; run `aivyx-coder notes` yourself in a terminal without it",
+            crate::notes_store::NO_FIELD_NOTES_ENV
+        ));
+    }
+    Ok(())
+}
+
+/// A refusal as the operator reads it: an unknown proposal id may simply
+/// have been replaced by a newer proposal for the same fact (it gets a new
+/// id) or reviewed elsewhere.
+fn refusal_message(r: &Refusal) -> String {
+    match r {
+        Refusal::UnknownProposal(id) => format!(
+            "no proposal #{id}: it was replaced by a newer proposal for the same fact, or already \
+             reviewed; run `aivyx-coder notes queue` to see the current ids"
+        ),
+        r => r.to_string(),
     }
 }
 
@@ -119,7 +162,7 @@ async fn apply(
 }
 
 async fn apply_ok(store: &dyn NotesStore, scrubber: &Scrubber, op: Op) -> Result<OpResult, String> {
-    apply(store, scrubber, op).await?.map_err(|r| r.to_string())
+    apply(store, scrubber, op).await?.map_err(|r| refusal_message(&r))
 }
 
 async fn load(store: &dyn NotesStore) -> Result<Notebook, String> {
@@ -161,7 +204,9 @@ fn render_show(nb: &Notebook, target: &str, now: u64) -> Result<String, String> 
         .targets
         .get(target)
         .ok_or_else(|| format!("no target named {}", printable(target)))?;
-    let mut out = format!("{target} ({})\n", t.kind.as_str());
+    // `ttl_days` clamps a stored value to the range ops accept, so this is
+    // the TTL new facts really get.
+    let mut out = format!("{target} ({}, facts stale after {} days)\n", t.kind.as_str(), t.ttl_days());
     if let Some(d) = &t.description {
         out.push_str(&format!("  {}\n", printable(d)));
     }
@@ -304,10 +349,10 @@ pub(crate) async fn execute(
                              approve with --force to accept it anyway)"
                         ));
                     }
-                    let r = apply(store, scrubber, op(true)).await?.map_err(|r| r.to_string())?;
+                    let r = apply(store, scrubber, op(true)).await?.map_err(|r| refusal_message(&r))?;
                     Ok(approved(id, &r))
                 }
-                Err(refusal) => Err(refusal.to_string()),
+                Err(refusal) => Err(refusal_message(&refusal)),
             }
         }
         NotesAction::Reject { id } => match apply_ok(store, scrubber, Op::Reject { id }).await? {
@@ -401,6 +446,7 @@ fn read_import(path: &Path) -> Result<String, String> {
 }
 
 pub(crate) async fn run(action: NotesAction) -> anyhow::Result<()> {
+    refuse_for_worker(&action, crate::notes_store::off_for_this_run()).map_err(anyhow::Error::msg)?;
     let Some(dir) = crate::notes_store::data_dir() else {
         anyhow::bail!("no home directory found, so there is nowhere to keep field notes");
     };
@@ -506,6 +552,66 @@ mod tests {
             NotesAction::Export { targets } if targets == ["a", "b"]
         ));
         assert!(parse(&["approve", "x"]).is_err());
+    }
+
+    #[test]
+    fn ttl_days_must_be_1_to_3650() {
+        assert!(matches!(
+            parse(&["add", "vm", "--ttl-days", "3650"]).unwrap(),
+            NotesAction::Add { ttl_days: Some(3650), .. }
+        ));
+        assert!(parse(&["add", "vm", "--ttl-days", "1"]).is_ok());
+        for bad in ["0", "3651", "4294967295"] {
+            assert!(parse(&["add", "vm", "--ttl-days", bad]).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_spawned_worker_cannot_change_notes_but_can_read_them() {
+        for args in [
+            &["add", "vm"][..],
+            &["set", "vm", "k", "v"],
+            &["rm", "vm", "k"],
+            &["expiry", "vm", "k", "--never"],
+            &["approve", "1"],
+            &["reject", "1"],
+            &["import", "x.toml"],
+        ] {
+            let action = parse(args).unwrap();
+            let err = refuse_for_worker(&action, true).unwrap_err();
+            assert!(err.contains("AIVYX_CODER_NO_FIELD_NOTES"), "{err}");
+            assert!(refuse_for_worker(&action, false).is_ok(), "{args:?}");
+        }
+        for args in [&["list"][..], &["show", "vm"], &["queue"], &["export"]] {
+            assert!(refuse_for_worker(&parse(args).unwrap(), true).is_ok(), "{args:?}");
+        }
+        // `run` applies it before touching the store.
+        let src = include_str!("notes_cli.rs");
+        assert!(src.contains(concat!("refuse_for_worker(&action, ", "crate::notes_store::off_for_this_run())")));
+    }
+
+    #[tokio::test]
+    async fn a_replaced_proposal_id_says_so() {
+        let store = seeded().await;
+        propose(&store, "address", "10.0.0.5").await;
+        // A new proposal for the same fact replaces #1 with #2.
+        propose(&store, "address", "10.0.0.6").await;
+        for verb in ["approve", "reject"] {
+            let err = run_on(&store, &[verb, "1"], false).await.unwrap_err();
+            assert!(err.contains("no proposal #1") && err.contains("replaced"), "{err}");
+        }
+        assert!(run_on(&store, &["approve", "2"], false).await.unwrap().contains("Approved #2"));
+        assert_eq!(store.load().await.unwrap().targets["vm"].facts["address"].value, "10.0.0.6");
+    }
+
+    #[tokio::test]
+    async fn show_names_the_targets_ttl() {
+        let store = seeded().await;
+        let show = run_on(&store, &["show", "vm"], false).await.unwrap();
+        assert!(show.starts_with("vm (host, facts stale after 90 days)"), "{show}");
+        run_on(&store, &["add", "vm", "--kind", "host", "--ttl-days", "30"], false).await.unwrap();
+        let show = run_on(&store, &["show", "vm"], false).await.unwrap();
+        assert!(show.starts_with("vm (host, facts stale after 30 days)"), "{show}");
     }
 
     #[tokio::test]

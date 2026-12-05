@@ -685,16 +685,6 @@ struct FieldNotesWiring {
     index: Option<String>,
 }
 
-/// Set (non-empty, not `0`) by a program that spawns aivyx-coder as a worker
-/// (Aivyx PA's board): that run gets no field notes at all -- no tools, no
-/// index, no citations -- and `/notes` says they are unavailable.
-const NO_FIELD_NOTES_ENV: &str = "AIVYX_CODER_NO_FIELD_NOTES";
-
-/// Whether `NO_FIELD_NOTES_ENV`'s value turns field notes off.
-fn field_notes_off_by(value: Option<&std::ffi::OsStr>) -> bool {
-    value.is_some_and(|v| !v.is_empty() && v != "0")
-}
-
 /// Registers `field_notes_read` and `field_notes_propose` on `registry` for
 /// `granted` targets and builds the session's wiring. No grant = nothing
 /// registered, no index, no citations (`None`). A notebook that cannot be
@@ -1404,7 +1394,7 @@ pub(crate) async fn build_agent(
     // tools, no index. Registered before the snapshots below so the
     // sub-agent registry keeps the read tool (and drops the proposal one).
     // A spawned worker (`AIVYX_CODER_NO_FIELD_NOTES`) gets none at all.
-    let field_notes_off = field_notes_off_by(std::env::var_os(NO_FIELD_NOTES_ENV).as_deref());
+    let field_notes_off = crate::notes_store::off_for_this_run();
     let field_notes = match crate::notes_store::data_dir() {
         Some(dir) if !field_notes_off => {
             let session = aivyx_core::session::SessionStore::new_id(
@@ -2441,16 +2431,6 @@ mod tests {
         assert_eq!(has(&non_main_registry(&registry, TEAM_EXCLUDED, None)), (false, false));
     }
 
-    #[test]
-    fn the_worker_marker_turns_field_notes_off() {
-        use std::ffi::OsStr;
-        assert!(!field_notes_off_by(None));
-        assert!(!field_notes_off_by(Some(OsStr::new(""))));
-        assert!(!field_notes_off_by(Some(OsStr::new("0"))));
-        assert!(field_notes_off_by(Some(OsStr::new("1"))));
-        assert!(field_notes_off_by(Some(OsStr::new("yes"))));
-    }
-
     /// With the marker set, `build_agent` must not wire field notes at all
     /// and must tell the agent so (it needs a live backend, so it cannot
     /// run here).
@@ -2458,13 +2438,12 @@ mod tests {
     fn build_agent_skips_field_notes_for_a_spawned_worker() {
         let src = include_str!("agent_builder.rs");
         for needle in [
-            concat!("field_notes_off_by(std::env::var_os(", "NO_FIELD_NOTES_ENV)"),
+            concat!("crate::notes_store::", "off_for_this_run()"),
             concat!("Some(dir) if ", "!field_notes_off =>"),
             concat!("agent.set_field_notes_off", "();"),
         ] {
             assert!(src.contains(needle), "build_agent no longer has {needle}");
         }
-        assert_eq!(NO_FIELD_NOTES_ENV, "AIVYX_CODER_NO_FIELD_NOTES");
     }
 
     /// `build_agent` must pass these very constants to `non_main_registry`

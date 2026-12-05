@@ -95,6 +95,12 @@ aivyx-coder notes approve 4 --value 192.0.2.11
 aivyx-coder notes reject 5
 ```
 
+If the agent proposes the same target and key again before you review it,
+the new proposal replaces the old one under a **new number**: approving the
+old number is refused ("replaced … run /notes again"), so you never approve
+a value you didn't see. A `/notes` review that hits a replaced proposal says
+so and moves on; run `/notes` again to see the new one.
+
 If you changed or removed the fact after the agent proposed it, approving
 shows both values and asks; `--force` approves anyway. In `--auto` runs,
 proposals wait in the queue; the closing notice says how many, and the
@@ -107,7 +113,8 @@ asks through the editor's permission prompt.
 
 If the agent proposes a fact's current value and a tool output in the
 session shows it, the fact's check date moves forward without asking you —
-nothing changes, the fact was just confirmed. This is best effort: the
+nothing changes, the fact was just confirmed. Not when that output looked
+like a prompt injection: then the proposal waits in the queue, flagged. This is best effort: the
 output may be one the agent produced itself (see "Cited does not mean true"
 above). A refresh shows in the transcript as the `field_notes_propose`
 call's result (`refreshed: target.key is checked as of now`) and moves the
@@ -121,12 +128,15 @@ A program that starts aivyx-coder as a worker (Aivyx PA's board does) sets
 field notes off for that run: no tools, no list of targets, no citations,
 and `/notes` says field notes are not available in this run. The worker's
 brief is written by a model, and the operator reviewing proposals is the
-one who started the other program, not this run.
+one who started the other program, not this run. The worker's commands
+inherit the variable, so `aivyx-coder notes` there can read the notes but
+not change them (no `approve`, `reject`, `add`, `set`, `rm`, `expiry` or
+`import`).
 
 ## Going stale
 
 A fact goes stale 90 days after it was last checked (or after the target's
-`--ttl-days`). A stale fact is still shown to the agent, marked as stale, so
+`--ttl-days`, 1 to 3650 days). A stale fact is still shown to the agent, marked as stale, so
 it checks before relying on it. `aivyx-coder notes expiry docker-vm address
 --days 30` or `--never` changes one fact.
 

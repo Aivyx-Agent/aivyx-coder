@@ -68,6 +68,19 @@ pub fn parse(user_input: &str) -> Option<NotesCommand> {
     })
 }
 
+/// A refusal as the operator reads it. A re-proposal for the same fact
+/// replaces the pending one under a new id, so an id can vanish mid-review.
+fn refusal_text(r: &Refusal) -> String {
+    match r {
+        Refusal::UnknownProposal(_) => REPLACED.to_string(),
+        r => r.to_string(),
+    }
+}
+
+/// Why an id is no longer in the queue.
+const REPLACED: &str = "it was replaced by a newer proposal for the same fact, or already \
+     reviewed; run /notes again";
+
 /// Control characters shown as spaces.
 fn plain(s: &str) -> String {
     s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
@@ -185,11 +198,11 @@ impl Agent {
                 }
                 match access.store.apply(op(true), &scrubber, now_secs()).await {
                     Ok(Ok(_)) => Outcome::Approved,
-                    Ok(Err(r)) => Outcome::Failed(r.to_string()),
+                    Ok(Err(r)) => Outcome::Failed(refusal_text(&r)),
                     Err(_) => Outcome::Failed("the field notes file could not be read or written".into()),
                 }
             }
-            Ok(Err(r)) => Outcome::Failed(r.to_string()),
+            Ok(Err(r)) => Outcome::Failed(refusal_text(&r)),
         }
     }
 
@@ -197,7 +210,7 @@ impl Agent {
         let none = aivyx_secrets::Scrubber::default();
         match access.store.apply(Op::Reject { id }, &none, now_secs()).await {
             Ok(Ok(OpResult::Rejected { .. })) | Ok(Ok(_)) => Outcome::Rejected,
-            Ok(Err(r)) => Outcome::Failed(r.to_string()),
+            Ok(Err(r)) => Outcome::Failed(refusal_text(&r)),
             Err(_) => Outcome::Failed("the field notes file could not be read or written".into()),
         }
     }
@@ -236,14 +249,14 @@ impl Agent {
             }
             NotesCommand::Approve { id, value } => {
                 if !self.note_is_visible(&access, id).await {
-                    self.info(format!("No proposal #{id} for this project's targets."));
+                    self.info(format!("No proposal #{id} for this project's targets: {REPLACED}."));
                 } else {
                     self.report_one(id, self.approve_note(&access, id, value).await);
                 }
             }
             NotesCommand::Reject { id } => {
                 if !self.note_is_visible(&access, id).await {
-                    self.info(format!("No proposal #{id} for this project's targets."));
+                    self.info(format!("No proposal #{id} for this project's targets: {REPLACED}."));
                 } else {
                     self.report_one(id, self.reject_note(&access, id).await);
                 }

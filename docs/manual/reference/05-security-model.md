@@ -405,6 +405,11 @@ refused in autonomous mode and in any session without a command prompter,
 and `/notes` there only lists the queue: an `--auto` goal (or a spawned
 worker's model-written brief) of `/notes approve 3` approves nothing.
 
+**Approval binds to what you saw.** A new proposal for a target and key
+with one already waiting replaces it under a new id; the old id is refused
+(`UnknownProposal`, shown as "replaced or already reviewed"), so a model
+can't swap the value under a review the operator has already opened.
+
 **The queue is global.** At most 50 proposals wait, across every project on
 the machine (the notebook is one file). A full queue refuses every
 project's proposals until the operator clears some — a session flooding it
@@ -413,7 +418,8 @@ blocks the others, never their facts.
 **Spawned workers.** With `AIVYX_CODER_NO_FIELD_NOTES` set (non-empty, not
 `0`), as Aivyx PA sets it for the aivyx-coder workers it starts, the run
 wires no field notes: no tools, no index, no citation log, and `/notes`
-says they are unavailable.
+says they are unavailable. The `aivyx-coder notes` commands that change the
+notebook refuse with it set too, since a worker's commands inherit it.
 
 **Grants are yours.** A session sees only the targets that
 `[[field_notes.projects]]` in your user config grants to its working
@@ -441,7 +447,9 @@ tripped it (each recorded output is scanned). An `evidence` that isn't a
 tool name is dropped, not refused.
 
 **Refresh is best effort.** A cited proposal of a fact's current value
-refreshes its check date without asking; any other change waits for you.
+refreshes its check date without asking, unless the citation is suspicious
+(the output tripped the injection scan): that one queues, flagged. Any
+other change waits for you.
 Because "cited" can be self-produced, a refresh says only that the model
 claims to have seen the value again. It changes no value, shows in the
 transcript as the propose call's `refreshed: …` result, and moves the

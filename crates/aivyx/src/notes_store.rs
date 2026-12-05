@@ -14,6 +14,23 @@ use async_trait::async_trait;
 use crate::locked_file::{FileLock, read_bytes, write_private};
 
 const NOTES_FILE: &str = "field-notes.json";
+
+/// Set (non-empty, not `0`) by a program that spawns aivyx-coder as a worker
+/// (Aivyx PA's board): that run gets no field notes at all -- no tools, no
+/// index, no citations, `/notes` says they are unavailable -- and the
+/// operator-only `aivyx-coder notes` changes are refused (a worker's
+/// commands inherit it).
+pub const NO_FIELD_NOTES_ENV: &str = "AIVYX_CODER_NO_FIELD_NOTES";
+
+/// Whether `NO_FIELD_NOTES_ENV`'s value turns field notes off.
+pub fn off_by(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// Whether this process runs with field notes off (`NO_FIELD_NOTES_ENV`).
+pub fn off_for_this_run() -> bool {
+    off_by(std::env::var_os(NO_FIELD_NOTES_ENV).as_deref())
+}
 const LOCK_FILE: &str = ".field-notes.lock";
 
 /// Where the notebook lives: the coder's state directory, next to its
@@ -181,5 +198,16 @@ mod tests {
         let mut ids: Vec<u64> = nb.queue.iter().map(|p| p.id).collect();
         ids.sort();
         assert_eq!(ids, vec![1, 2]);
+    }
+
+    #[test]
+    fn the_worker_marker_turns_field_notes_off() {
+        use std::ffi::OsStr;
+        assert!(!off_by(None));
+        assert!(!off_by(Some(OsStr::new(""))));
+        assert!(!off_by(Some(OsStr::new("0"))));
+        assert!(off_by(Some(OsStr::new("1"))));
+        assert!(off_by(Some(OsStr::new("yes"))));
+        assert_eq!(NO_FIELD_NOTES_ENV, "AIVYX_CODER_NO_FIELD_NOTES");
     }
 }

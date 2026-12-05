@@ -262,12 +262,18 @@ unknown name is an error (exit status non-zero).
 
 ### `notes list`
 
+(Every `notes` command that changes the notebook — `add`, `set`, `rm`,
+`expiry`, `approve`, `reject`, `import` — is refused when
+`AIVYX_CODER_NO_FIELD_NOTES` is set, as it is for a worker another program
+started; reading still works.)
+
 `aivyx-coder notes list` — one line per target: its name, kind, how many
 facts it has and how many are stale, then how many proposals are waiting.
 
 ### `notes show`
 
-`aivyx-coder notes show <target>` — the target's description and each fact
+`aivyx-coder notes show <target>` — the target's kind, how many days new
+facts stay fresh, its description and each fact
 with its value, where it came from (you, the agent with the tool it was
 cited from, or an import), the date it was last checked and when it goes
 stale.
@@ -278,7 +284,8 @@ stale.
 [--ttl-days <n>]` — adds a target, or changes an existing one's kind,
 description and default expiry (facts kept). Kinds: `host`, `service`,
 `repo`, `api`, `device`, `other` (the default). New facts go stale after 90
-days unless `--ttl-days` says otherwise.
+days unless `--ttl-days` says otherwise (1 to 3650; anything else is
+refused before the notebook is touched).
 
 ### `notes set`
 
@@ -316,6 +323,11 @@ leaves the proposal in the queue and exits non-zero.
 ### `notes reject`
 
 `aivyx-coder notes reject <id>` — drops the proposal.
+
+A new proposal for a target and key that already has one waiting replaces
+it under a new id, so what you approve is what you last saw. Approving or
+rejecting the old id says it was replaced (or already reviewed); run
+`notes queue` for the current ids.
 
 ### `notes export`
 
