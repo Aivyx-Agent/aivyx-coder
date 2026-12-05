@@ -131,8 +131,8 @@ fn refuse_for_worker(action: &NotesAction, off: bool) -> Result<(), String> {
 fn refusal_message(r: &Refusal) -> String {
     match r {
         Refusal::UnknownProposal(id) => format!(
-            "no proposal #{id}: it was replaced by a newer proposal for the same fact, or already \
-             reviewed; run `aivyx-coder notes queue` to see the current ids"
+            "No proposal #{id} here: it doesn't exist, was replaced by a newer proposal for the \
+             same fact, or was already reviewed. Run `aivyx-coder notes queue` to see the queue."
         ),
         r => r.to_string(),
     }
@@ -598,7 +598,7 @@ mod tests {
         propose(&store, "address", "10.0.0.6").await;
         for verb in ["approve", "reject"] {
             let err = run_on(&store, &[verb, "1"], false).await.unwrap_err();
-            assert!(err.contains("no proposal #1") && err.contains("replaced"), "{err}");
+            assert!(err.contains("No proposal #1 here") && err.contains("replaced"), "{err}");
         }
         assert!(run_on(&store, &["approve", "2"], false).await.unwrap().contains("Approved #2"));
         assert_eq!(store.load().await.unwrap().targets["vm"].facts["address"].value, "10.0.0.6");

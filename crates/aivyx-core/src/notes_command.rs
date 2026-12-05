@@ -72,14 +72,18 @@ pub fn parse(user_input: &str) -> Option<NotesCommand> {
 /// replaces the pending one under a new id, so an id can vanish mid-review.
 fn refusal_text(r: &Refusal) -> String {
     match r {
-        Refusal::UnknownProposal(_) => REPLACED.to_string(),
+        Refusal::UnknownProposal(id) => gone(*id),
         r => r.to_string(),
     }
 }
 
-/// Why an id is no longer in the queue.
-const REPLACED: &str = "it was replaced by a newer proposal for the same fact, or already \
-     reviewed; run /notes again";
+/// Why there is no proposal `id` to act on.
+fn gone(id: u64) -> String {
+    format!(
+        "No proposal #{id} here: it doesn't exist, was replaced by a newer proposal for the \
+         same fact, or was already reviewed. Run /notes to see the queue."
+    )
+}
 
 /// Control characters shown as spaces.
 fn plain(s: &str) -> String {
@@ -249,14 +253,14 @@ impl Agent {
             }
             NotesCommand::Approve { id, value } => {
                 if !self.note_is_visible(&access, id).await {
-                    self.info(format!("No proposal #{id} for this project's targets: {REPLACED}."));
+                    self.info(gone(id));
                 } else {
                     self.report_one(id, self.approve_note(&access, id, value).await);
                 }
             }
             NotesCommand::Reject { id } => {
                 if !self.note_is_visible(&access, id).await {
-                    self.info(format!("No proposal #{id} for this project's targets: {REPLACED}."));
+                    self.info(gone(id));
                 } else {
                     self.report_one(id, self.reject_note(&access, id).await);
                 }
@@ -270,6 +274,7 @@ impl Agent {
             Outcome::Approved => self.info(format!("Approved #{id}.")),
             Outcome::Rejected => self.info(format!("Rejected #{id}.")),
             Outcome::Left | Outcome::Editing => self.info(format!("#{id} is still in the queue.")),
+            Outcome::Failed(e) if e.starts_with("No proposal #") => self.info(e),
             Outcome::Failed(e) => self.info(format!("#{id}: {e}")),
         }
     }
@@ -325,7 +330,11 @@ impl Agent {
                 }
                 Outcome::Failed(e) => {
                     left += 1;
-                    self.info(format!("#{}: {e}", p.id));
+                    if e.starts_with("No proposal #") {
+                        self.info(e);
+                    } else {
+                        self.info(format!("#{}: {e}", p.id));
+                    }
                 }
             }
         }

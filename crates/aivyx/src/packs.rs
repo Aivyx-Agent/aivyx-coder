@@ -1208,6 +1208,21 @@ mcp = "coder/mcp.toml"
         assert_eq!(ours, documented);
     }
 
+    /// The field-notes citation exclusions name real tools: a typo there
+    /// would silently leave a model-written output citable.
+    #[test]
+    fn every_uncitable_tool_is_a_coder_tool() {
+        for name in aivyx_tools::NOT_CITABLE {
+            assert!(CODER_TOOLS.contains(name), "NOT_CITABLE names {name}, not a coder tool");
+        }
+        for prefix in aivyx_tools::NOT_CITABLE_PREFIXES {
+            assert!(
+                CODER_TOOLS.iter().any(|t| t.starts_with(prefix)),
+                "NOT_CITABLE_PREFIXES has {prefix}, which matches no coder tool"
+            );
+        }
+    }
+
     #[test]
     fn only_near_misses_of_a_tool_name_are_flagged() {
         let text = "`min_version` `my_script` `allowed_commands` `read_file` `x` `Foo_bar` `head -n 20`";

@@ -374,13 +374,14 @@ struct CheckpointHealth {
 /// - `write_file`, `edit_file`, `patch_file`, `delete_file`, `move_file`:
 ///   echo the model's edit (a diff, a path);
 /// - `git_commit`, `git_pr`: echo a model-written message or PR body;
-/// - `generate_svg`, `generate_image`, `upscale_image`: a model-prompted
-///   generation and its prompt.
+/// - `generate_svg`, `generate_image`, `generate_3d`, `upscale_image`: a
+///   model-prompted generation and its prompt.
 ///
 /// A file the model wrote and then read back, or a command that echoes its
 /// argument, can still be cited: citation is best-effort evidence, not
 /// proof (see the security model).
-const NOT_CITABLE: &[&str] = &[
+/// `NOT_CITABLE_PREFIXES` adds whole families by name prefix.
+pub const NOT_CITABLE: &[&str] = &[
     "delegate_task",
     "delegate_to_specialist",
     "spawn_specialist",
@@ -403,15 +404,21 @@ const NOT_CITABLE: &[&str] = &[
     "git_pr",
     "generate_svg",
     "generate_image",
+    "generate_3d",
     "upscale_image",
 ];
+
+/// Tool-name prefixes never citable: the field-notes tools (a fact read
+/// back is no evidence for it) and every memory tool (memory the model
+/// wrote).
+pub const NOT_CITABLE_PREFIXES: &[&str] = &["field_notes_", "memory_"];
 
 /// Whether a successful output of tool `name` may back a field-note
 /// citation. Never a field-notes tool's own output either: a fact read back
 /// from the notebook is not evidence for it, and citing it would let a
 /// read-then-propose refresh a stale fact without the operator.
 fn citable(name: &str) -> bool {
-    !name.starts_with("field_notes_") && !name.starts_with("memory_") && !NOT_CITABLE.contains(&name)
+    !NOT_CITABLE_PREFIXES.iter().any(|p| name.starts_with(p)) && !NOT_CITABLE.contains(&name)
 }
 
 impl ToolExecutor {
@@ -2990,7 +2997,8 @@ mod secret_tests {
             "query_specialist",
             "delegate_to_specialist",
             "memory_read",
-            "memory_recall",
+            "memory_forget",
+            "generate_3d",
             "remember_preference",
             "set_tasks",
             "edit_file",

@@ -11855,7 +11855,7 @@ mod notes_review {
         assert_eq!(nb.queue.len(), 1);
         assert_ne!(nb.queue[0].id, 1, "the replacement has a new id");
         let (infos, _) = infos_and_counts(&mut rx);
-        assert!(infos.iter().any(|t| t.contains("#1: it was replaced")), "{infos:?}");
+        assert!(infos.iter().any(|t| t.contains("No proposal #1 here") && t.contains("replaced")), "{infos:?}");
         // And by number, the old id says why it is gone.
         let (mut b, _p, mut rx) = agent(store.clone(), vec![]);
         b.run_turn("/notes approve 1".into(), Path::new("/"), CancellationToken::new()).await.unwrap();
