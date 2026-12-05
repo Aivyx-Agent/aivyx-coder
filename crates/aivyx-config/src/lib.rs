@@ -1303,11 +1303,43 @@ impl Settings {
     /// protected regardless of whether kvcache is enabled for this
     /// particular run -- a previous run may have left slot files behind
     /// under a path this run's `backend.kind` no longer even selects.
+    ///
+    /// Also aivyx-coder's own config and state directories where this
+    /// platform and environment actually put them (`app_dirs`): the
+    /// `~/.config/aivyx-coder` and `~/.local/state/aivyx-coder` defaults
+    /// name the Linux locations only, so on macOS, or with
+    /// `XDG_CONFIG_HOME`/`XDG_STATE_HOME` set, the sessions, memory and
+    /// field notes would otherwise sit outside every deny entry.
     pub fn effective_deny_paths(&self) -> Vec<PathBuf> {
+        self.deny_paths_with_app_dirs(app_dirs())
+    }
+
+    fn deny_paths_with_app_dirs(&self, app_dirs: Option<(PathBuf, PathBuf)>) -> Vec<PathBuf> {
         let mut paths = self.permissions.resolved_deny_paths();
         paths.push(self.kvcache.resolved_store_path());
+        if let Some((config, state)) = app_dirs {
+            for dir in [config, state] {
+                if !paths.contains(&dir) {
+                    paths.push(dir);
+                }
+            }
+        }
         paths
     }
+}
+
+/// aivyx-coder's config and state directories, as this platform and the
+/// environment (`XDG_CONFIG_HOME`, `XDG_STATE_HOME`) place them: where
+/// `config.toml`, the sessions, memory, secrets and field notes live. The
+/// state directory falls back to the local data directory on platforms
+/// with none (macOS). `None` when no home directory can be found.
+pub fn app_dirs() -> Option<(PathBuf, PathBuf)> {
+    let dirs = ProjectDirs::from("", "", "aivyx-coder")?;
+    let state = dirs
+        .state_dir()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| dirs.data_local_dir().to_path_buf());
+    Some((dirs.config_dir().to_path_buf(), state))
 }
 
 /// `[field_notes]`: which field-notes targets each project directory may see.
@@ -2033,6 +2065,22 @@ mod tests {
                 .any(|p| p.to_string_lossy().contains("aivyx-coder/kvcache")),
             "the stale default path must not remain protected once overridden away from it"
         );
+    }
+
+    #[test]
+    fn effective_deny_paths_cover_the_real_config_and_state_dirs() {
+        // macOS, or XDG_*_HOME set: the dirs are not the `~/.config` /
+        // `~/.local/state` defaults, and must still be denied.
+        let settings = Settings::default();
+        let config = PathBuf::from("/xdg/config/aivyx-coder");
+        let state = PathBuf::from("/Users/u/Library/Application Support/aivyx-coder");
+        let paths = settings.deny_paths_with_app_dirs(Some((config.clone(), state.clone())));
+        assert!(paths.contains(&config) && paths.contains(&state), "{paths:?}");
+        // And the live ones, whatever they are here.
+        if let Some((config, state)) = app_dirs() {
+            let paths = settings.effective_deny_paths();
+            assert!(paths.contains(&config) && paths.contains(&state), "{paths:?}");
+        }
     }
 
     #[test]

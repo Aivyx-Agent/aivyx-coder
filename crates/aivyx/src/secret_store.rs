@@ -120,13 +120,9 @@ struct Inner {
 
 /// The config and state directories the store lives in: the same ones
 /// `config.toml` and the sessions use. `None` when no home can be found.
+/// Both are in the effective `deny_paths` (`aivyx_config::app_dirs`).
 pub fn store_dirs() -> Option<(PathBuf, PathBuf)> {
-    let dirs = directories::ProjectDirs::from("", "", "aivyx-coder")?;
-    let state = dirs
-        .state_dir()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| dirs.data_local_dir().to_path_buf());
-    Some((dirs.config_dir().to_path_buf(), state))
+    aivyx_config::app_dirs()
 }
 
 pub struct CoderSecretStore {
