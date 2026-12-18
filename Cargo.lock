@@ -146,6 +146,7 @@ dependencies = [
  "aivyx-kvcache",
  "aivyx-llm",
  "aivyx-mcp-server",
+ "aivyx-models",
  "aivyx-pack",
  "aivyx-recall",
  "aivyx-repomap",
@@ -187,6 +188,7 @@ dependencies = [
 name = "aivyx-config"
 version = "2.3.1"
 dependencies = [
+ "aivyx-models",
  "aivyx-route",
  "directories",
  "globset",

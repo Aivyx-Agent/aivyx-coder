@@ -1538,7 +1538,7 @@ async fn run_main(cli: Cli, headless: bool) -> anyhow::Result<()> {
         model: aivyx_core::autonomous::RunModel {
             model: settings.backend.model.clone(),
             base_url: settings.backend.base_url.clone(),
-            reasoning_effort: settings.backend.reasoning_effort.clone(),
+            reasoning_effort: settings.backend.effective_reasoning_effort().map(str::to_string),
         },
     });
     if let (Some(run), Some(stop)) = (autonomous_run.as_ref().filter(|_| headless), run_stop) {

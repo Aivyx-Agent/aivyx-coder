@@ -109,9 +109,13 @@ reasoning_effort = "medium"
 aivyx-coder sends it with every request, both as `reasoning_effort` and
 in `chat_template_kwargs`, so it reaches the chat template on
 llama-server and vLLM and the effort setting on Ollama. The valid values
-are the model's own — Qwen3.8 takes `xhigh`, `medium` and `low` — and a
-value the template rejects fails the request with the server's error. A
-model whose template has no effort setting ignores it; for Qwen3.5 and
+are the model's own — Qwen3.8 takes `xhigh`, `medium` and `low` — or a
+scale level (`off`, `low`, `medium`, `high`, `max`), which the model
+registry (aivyx-models) maps onto the model's own values; a value the
+model refuses fails at load with the valid choices. With no registry
+entry for the model, the value is sent as written; `model_entry` picks an
+entry by name, and models and overrides go in `~/.config/aivyx/models.toml`.
+A model whose template has no effort setting ignores it; for Qwen3.5 and
 earlier, use `enable_thinking` above instead. It applies to the
 `[backend]` model only.
 

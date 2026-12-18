@@ -45,7 +45,8 @@ The local model server and model aivyx-coder talks to. `aivyx-coder --setup` wri
 | `mistralrs_model_path` | string |  | Build-time feature, not stable. With `kind = "mistral_rs"`: a GGUF file, or a directory of them. Required for that kind. |
 | `mistralrs_model_file` | string |  | Build-time feature, not stable. Selects a specific `.gguf` file inside `mistralrs_model_path` when it's a directory containing more than one candidate. |
 | `mistralrs_chat_template_path` | string |  | Build-time feature, not stable. Overrides the chat template mistral.rs would otherwise infer from the model's own metadata. |
-| `reasoning_effort` | string |  | How hard a reasoning model thinks before it answers, e.g. `"medium"`. |
+| `reasoning_effort` | string |  | How hard a reasoning model thinks before it answers, e.g. `"medium"`. A scale level (`off`, `low`, `medium`, `high`, `max`) is mapped onto the model's own values through the model registry (aivyx-models); one of the model's own values goes through as is; a value the model refuses fails at load with the valid choices. With no registry entry for the model, the value is sent as written. |
+| `model_entry` | string |  | The registry entry to use when the server's model ID isn't one the registry knows. Models and overrides go in `~/.config/aivyx/models.toml`. |
 | `idle_timeout_secs` | integer |  | How long a streamed reply may send nothing before the request is dropped, in seconds. Unset: 60, floor 10 (lower values are read as 10), `[backend]` only. |
 
 ### `[broker]`

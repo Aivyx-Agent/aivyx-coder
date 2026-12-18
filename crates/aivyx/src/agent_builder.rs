@@ -476,7 +476,9 @@ async fn build_llm_backend(settings: &Settings) -> anyhow::Result<Arc<dyn LlmBac
                     settings.backend.idle_timeout(),
                 )
                 .await?
-                .with_reasoning_effort(settings.backend.reasoning_effort.clone()),
+                .with_reasoning_effort(
+                    settings.backend.effective_reasoning_effort().map(str::to_string),
+                ),
             ))
         }
         BackendKind::LlamaServerBroker => {
@@ -498,7 +500,9 @@ async fn build_llm_backend(settings: &Settings) -> anyhow::Result<Arc<dyn LlmBac
                     settings.backend.idle_timeout(),
                 )
                 .await?
-                .with_reasoning_effort(settings.backend.reasoning_effort.clone()),
+                .with_reasoning_effort(
+                    settings.backend.effective_reasoning_effort().map(str::to_string),
+                ),
             ))
         }
         #[cfg(feature = "provider-mistral-rs")]
@@ -2728,6 +2732,32 @@ mod tests {
             .map(|r| r.url.path().to_string())
             .collect();
         assert_eq!(paths, ["/v1/chat/completions"]);
+    }
+
+    #[tokio::test]
+    async fn a_resolved_effort_is_what_the_server_receives() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(500)).mount(&server).await;
+        let mut settings = Settings::default();
+        settings.backend.kind = BackendKind::LlamaServer;
+        settings.backend.base_url = format!("{}/v1", server.uri());
+        settings.backend.model = "qwen4-35b-a3b-ud-q4_k_xl".into();
+        settings.backend.reasoning_effort = Some("medium".into());
+        settings.apply_model_registry(&aivyx_models::Registry::builtin()).unwrap();
+        let backend = build_llm_backend(&settings).await.unwrap();
+        let _ = backend
+            .stream_chat(aivyx_llm::ChatRequest::new(vec![aivyx_types::Message::text(
+                aivyx_types::Role::User,
+                "hi",
+            )]))
+            .await;
+        let requests = server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["reasoning_effort"], "high");
+        assert_eq!(body["chat_template_kwargs"]["reasoning_effort"], "high");
     }
 
     #[tokio::test]

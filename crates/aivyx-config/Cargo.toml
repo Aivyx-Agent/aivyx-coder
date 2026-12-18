@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+aivyx-models = { workspace = true }
 aivyx-route = { workspace = true }
 directories = "6.0.0"
 globset = "0.4.18"

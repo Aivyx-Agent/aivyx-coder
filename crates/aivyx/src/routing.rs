@@ -10,7 +10,7 @@ use aivyx_route::discovery::residency::{BrokerSource, collect, endpoints_of};
 use aivyx_route::{
     Capability, ConfigIssue, DefaultEndpoint, EndpointConfig, EndpointKind, EndpointRef, Locality,
     ModelKey, ModelProfile, ResidencySnapshot, Resolve, RosterEntry, RoutingConfig, SystemResolver,
-    find, merge,
+    find,
 };
 
 /// The `[backend]` section, as a routing endpoint name.
@@ -304,6 +304,9 @@ struct DiscoveryRefresher {
     config: RoutingConfig,
     default: DefaultEndpoint,
     client: reqwest::Client,
+    /// Model registry for capability and effort defaults (already reported
+    /// at config load, so a load error here falls back to the built-ins).
+    registry: aivyx_models::Registry,
 }
 
 #[async_trait::async_trait]
@@ -314,7 +317,12 @@ impl ProfileRefresher for DiscoveryRefresher {
         } else {
             Vec::new()
         };
-        merge(&self.config, &self.default, &reports)
+        aivyx_route::merge_with_registry(
+            &self.config,
+            &self.default,
+            &reports,
+            Some(&self.registry),
+        )
     }
 }
 
@@ -524,6 +532,8 @@ async fn wrap_with_routing_with(
         // aivyx-route's client: no redirects, and no proxy (discovery only
         // asks local servers).
         client: aivyx_route::discovery::client()?,
+        registry: aivyx_models::Registry::load(aivyx_config::models_registry_file().as_deref())
+            .unwrap_or_else(|_| aivyx_models::Registry::builtin()),
     });
     let profiles = refresher.refresh().await;
     let default_key = ModelKey {
@@ -563,7 +573,7 @@ async fn wrap_with_routing_with(
 mod tests {
     use super::*;
     use aivyx_config::{BackendKind, BackendSettings, Settings};
-    use aivyx_route::{EndpointConfig, Locality};
+    use aivyx_route::{EndpointConfig, Locality, merge};
 
     /// Answers every lookup with one address; no network.
     struct Resolves(&'static str);

@@ -23,6 +23,12 @@ pub const BUILD_TIME_FEATURE_CONFIG: &[(&str, Option<&str>)] = &[
     ("backend.mistralrs_model_path", None),
 ];
 
+/// The model registry's operator file, shared with aivyx-pa:
+/// `<config_home>/aivyx/models.toml`.
+pub fn models_registry_file() -> Option<PathBuf> {
+    directories::BaseDirs::new().map(|d| d.config_dir().join("aivyx").join("models.toml"))
+}
+
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("could not determine a config directory for this platform")]
@@ -48,6 +54,8 @@ pub enum ConfigError {
         "config file already exists at {path:?} -- edit it directly, or delete it to re-run setup"
     )]
     AlreadyExists { path: PathBuf },
+    #[error("{0}")]
+    ModelRegistry(String),
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -996,13 +1004,24 @@ pub struct BackendSettings {
     /// unattended run can afford. Sent with every chat request, both as
     /// the top-level `reasoning_effort` field (Ollama, vLLM) and in
     /// `chat_template_kwargs` (llama-server, vLLM), which hands it to the
-    /// model's chat template. The valid values are the model's own (see
-    /// its model card); a value its template rejects fails the request
-    /// with the server's error. Applies to this `[backend]` model only,
-    /// not to `[architect]`, `[council]` or other routed models, and not
-    /// to `kind = "mistral_rs"`.
+    /// model's chat template. A scale level (`off`, `low`, `medium`,
+    /// `high`, `max`) is mapped onto the model's own values through the
+    /// model registry (aivyx-models); one of the model's own values goes
+    /// through as is; a value the model refuses fails at load with the
+    /// valid choices. With no registry entry for the model, the value is
+    /// sent as written. Applies to this `[backend]` model only, not to
+    /// `[architect]`, `[council]` or other routed models, and not to
+    /// `kind = "mistral_rs"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    /// The model registry entry to use instead of the one serving `model`
+    /// (aivyx-models). Unset: looked up by `model`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_entry: Option<String>,
+    /// `reasoning_effort` resolved through the model registry at load;
+    /// never written back. `None` until [`Settings::apply_model_registry`].
+    #[serde(skip)]
+    pub resolved_reasoning_effort: Option<Option<String>>,
     /// How long a streamed reply may send nothing before the request is
     /// dropped, in seconds. Unset: 60, floor 10 (lower values are read as
     /// 10), `[backend]` only. Raise it for a server that is silent while
@@ -1018,6 +1037,16 @@ pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 60;
 pub const MIN_IDLE_TIMEOUT_SECS: u64 = 10;
 
 impl BackendSettings {
+    /// The effort to send and record: the registry-resolved value once
+    /// [`Settings::apply_model_registry`] ran, else `reasoning_effort` as
+    /// written.
+    pub fn effective_reasoning_effort(&self) -> Option<&str> {
+        match &self.resolved_reasoning_effort {
+            Some(resolved) => resolved.as_deref(),
+            None => self.reasoning_effort.as_deref(),
+        }
+    }
+
     /// The stream idle timeout for this backend (`idle_timeout_secs`, or
     /// [`DEFAULT_IDLE_TIMEOUT_SECS`]; at least [`MIN_IDLE_TIMEOUT_SECS`]).
     pub fn idle_timeout(&self) -> std::time::Duration {
@@ -1089,6 +1118,8 @@ impl Default for BackendSettings {
             mistralrs_model_file: None,
             mistralrs_chat_template_path: None,
             reasoning_effort: None,
+            model_entry: None,
+            resolved_reasoning_effort: None,
             idle_timeout_secs: None,
         }
     }
@@ -1482,14 +1513,48 @@ impl Settings {
             // Header only: no defaults pinned, so later default changes
             // reach this user.
             Self::write_minimal_if_absent_at(&path, None)?;
-            return Ok(Self::default());
+            return Self::default().with_model_registry();
         }
 
         let raw = fs::read_to_string(&path).map_err(|source| ConfigError::Read {
             path: path.clone(),
             source,
         })?;
-        Self::parse_and_report(&raw).map_err(|source| ConfigError::Parse { path, source })
+        Self::parse_and_report(&raw)
+            .map_err(|source| ConfigError::Parse { path, source })?
+            .with_model_registry()
+    }
+
+    /// Load the model registry (built-in catalog plus the operator file)
+    /// and resolve this config's `[backend] reasoning_effort` through it.
+    fn with_model_registry(mut self) -> Result<Self, ConfigError> {
+        let registry = aivyx_models::Registry::load(models_registry_file().as_deref())
+            .map_err(|e| ConfigError::ModelRegistry(format!("model registry: {e}")))?;
+        self.apply_model_registry(&registry).map_err(ConfigError::ModelRegistry)?;
+        Ok(self)
+    }
+
+    /// Resolve `[backend] reasoning_effort` through the model registry and
+    /// note a model with no entry in `load_notes`.
+    pub fn apply_model_registry(
+        &mut self,
+        registry: &aivyx_models::Registry,
+    ) -> Result<(), String> {
+        let r = registry
+            .resolve_effort(
+                &self.backend.model,
+                self.backend.model_entry.as_deref(),
+                self.backend.reasoning_effort.as_deref(),
+            )
+            .map_err(|e| format!("[backend] reasoning_effort: {e}"))?;
+        if r.entry.is_none() {
+            self.load_notes.push(format!(
+                "no model registry entry for `{}`; reasoning_effort is sent as written",
+                self.backend.model
+            ));
+        }
+        self.backend.resolved_reasoning_effort = Some(r.effort);
+        Ok(())
     }
 
     /// Parses a config file's text, returning beside it the unknown keys
@@ -1623,7 +1688,7 @@ impl Settings {
             path: path.to_path_buf(),
             source,
         })?;
-        Ok(Some(settings))
+        Ok(Some(settings.with_model_registry()?))
     }
 
     /// Writes the config file owner-only, atomically at creation — the
@@ -1798,6 +1863,59 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn qwen4_settings(effort: Option<&str>) -> Settings {
+        let mut s = Settings::default();
+        s.backend.model = "qwen4-35b-a3b-ud-q4_k_xl".into();
+        s.backend.reasoning_effort = effort.map(str::to_string);
+        s
+    }
+
+    #[test]
+    fn medium_on_qwen4_resolves_to_high_and_keeps_what_was_written() {
+        let mut s = qwen4_settings(Some("medium"));
+        s.apply_model_registry(&aivyx_models::Registry::builtin()).unwrap();
+        assert_eq!(s.backend.effective_reasoning_effort(), Some("high"));
+        assert_eq!(s.backend.reasoning_effort.as_deref(), Some("medium"));
+        let written = toml::to_string(&s).unwrap();
+        assert!(!written.contains("resolved"), "{written}");
+    }
+
+    #[test]
+    fn an_unknown_effort_fails_with_the_choices() {
+        let mut s = qwen4_settings(Some("extreme"));
+        let err = s.apply_model_registry(&aivyx_models::Registry::builtin()).unwrap_err();
+        assert!(err.starts_with("[backend] reasoning_effort:"), "{err}");
+        assert!(err.contains("xhigh, high, low, off"), "{err}");
+    }
+
+    #[test]
+    fn a_model_without_an_entry_is_sent_verbatim_with_a_load_note() {
+        let mut s = qwen4_settings(Some("medium"));
+        s.backend.model = "my-own-model".into();
+        s.apply_model_registry(&aivyx_models::Registry::builtin()).unwrap();
+        assert_eq!(s.backend.effective_reasoning_effort(), Some("medium"));
+        assert!(
+            s.load_notes.iter().any(|n| n.contains("no model registry entry for `my-own-model`")),
+            "{:?}",
+            s.load_notes
+        );
+    }
+
+    #[test]
+    fn model_entry_overrides_the_model_id() {
+        let mut s = qwen4_settings(Some("max"));
+        s.backend.model = "renamed".into();
+        s.backend.model_entry = Some("qwen4-35b-a3b-ud-q4_k_xl".into());
+        s.apply_model_registry(&aivyx_models::Registry::builtin()).unwrap();
+        assert_eq!(s.backend.effective_reasoning_effort(), Some("xhigh"));
+    }
+
+    #[test]
+    fn without_resolution_the_written_value_is_used() {
+        let s = qwen4_settings(Some("medium"));
+        assert_eq!(s.backend.effective_reasoning_effort(), Some("medium"));
+    }
 
     #[test]
     fn backend_idle_timeout_defaults_to_60s_and_parses() {

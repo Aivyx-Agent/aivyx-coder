@@ -26,6 +26,7 @@ aivyx-config = { version = "2.3.0", path = "../aivyx-config" }
 aivyx-core = { version = "2.3.0", path = "../aivyx-core", default-features = false }
 aivyx-kvcache = { workspace = true }
 aivyx-llm = { version = "2.3.0", path = "../aivyx-llm" }
+aivyx-models = { workspace = true }
 aivyx-mcp-server = { version = "2.3.0", path = "../aivyx-mcp-server", default-features = false }
 aivyx-recall = { workspace = true }
 aivyx-route = { workspace = true, features = ["discovery"] }

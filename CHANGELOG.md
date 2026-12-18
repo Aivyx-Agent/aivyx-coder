@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- `[backend] reasoning_effort` takes the common scale (off, low, medium,
+  high, max), mapped per model through the shared model registry
+  (aivyx-models) and checked at load; `[backend] model_entry` picks an entry
+  by name.
+
 ## [2.3.1] - 2026-12-18
 
 ### Security
