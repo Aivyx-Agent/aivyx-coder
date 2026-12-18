@@ -1849,14 +1849,56 @@ impl Settings {
         self.write_if_absent_at(&path)
     }
 
-    /// CLI flags win over the config file when present.
-    pub fn apply_overrides(&mut self, base_url: Option<String>, model: Option<String>) {
+    /// CLI flags win over the config file when present. A changed model
+    /// re-resolves `reasoning_effort` (and the no-entry note) for the model
+    /// actually used, so the registry is reloaded here and a bad value fails
+    /// at start-up like it does at load.
+    pub fn apply_overrides(
+        &mut self,
+        base_url: Option<String>,
+        model: Option<String>,
+    ) -> Result<(), ConfigError> {
+        if model.as_ref().is_some_and(|m| *m != self.backend.model)
+            && self.backend.resolved_reasoning_effort.is_some()
+        {
+            let registry = aivyx_models::Registry::load(models_registry_file().as_deref())
+                .map_err(|e| ConfigError::ModelRegistry(format!("model registry: {e}")))?;
+            return self.apply_overrides_with(base_url, model, &registry);
+        }
         if let Some(base_url) = base_url {
             self.backend.base_url = base_url;
         }
         if let Some(model) = model {
             self.backend.model = model;
         }
+        Ok(())
+    }
+
+    /// [`Self::apply_overrides`] against a given registry; re-resolves
+    /// `reasoning_effort` when the model changes after a resolution.
+    fn apply_overrides_with(
+        &mut self,
+        base_url: Option<String>,
+        model: Option<String>,
+        registry: &aivyx_models::Registry,
+    ) -> Result<(), ConfigError> {
+        if let Some(base_url) = base_url {
+            self.backend.base_url = base_url;
+        }
+        let Some(model) = model else { return Ok(()) };
+        if model == self.backend.model {
+            return Ok(());
+        }
+        let stale = format!(
+            "no model registry entry for `{}`; reasoning_effort is sent as written",
+            self.backend.model
+        );
+        self.backend.model = model;
+        if self.backend.resolved_reasoning_effort.is_some() {
+            self.load_notes.retain(|n| *n != stale);
+            self.apply_model_registry(registry).map_err(ConfigError::ModelRegistry)?;
+        }
+        Ok(())
     }
 }
 
@@ -1909,6 +1951,42 @@ mod tests {
         s.backend.model_entry = Some("qwen4-35b-a3b-ud-q4_k_xl".into());
         s.apply_model_registry(&aivyx_models::Registry::builtin()).unwrap();
         assert_eq!(s.backend.effective_reasoning_effort(), Some("xhigh"));
+    }
+
+    #[test]
+    fn a_model_override_re_resolves_to_the_model_in_use() {
+        let reg = aivyx_models::Registry::builtin();
+        let mut s = qwen4_settings(Some("medium"));
+        s.apply_model_registry(&reg).unwrap();
+        assert_eq!(s.backend.effective_reasoning_effort(), Some("high"));
+        s.apply_overrides_with(None, Some("my-own-model".into()), &reg).unwrap();
+        assert_eq!(s.backend.effective_reasoning_effort(), Some("medium"));
+        assert!(s.load_notes.iter().any(|n| n.contains("`my-own-model`")), "{:?}", s.load_notes);
+        assert!(!s.load_notes.iter().any(|n| n.contains("qwen4")), "{:?}", s.load_notes);
+    }
+
+    #[test]
+    fn an_override_to_a_registered_model_drops_the_old_note() {
+        let reg = aivyx_models::Registry::builtin();
+        let mut s = qwen4_settings(Some("medium"));
+        s.backend.model = "my-own-model".into();
+        s.apply_model_registry(&reg).unwrap();
+        assert_eq!(s.backend.effective_reasoning_effort(), Some("medium"));
+        s.apply_overrides_with(None, Some("qwen4-35b-a3b-ud-q4_k_xl".into()), &reg).unwrap();
+        assert_eq!(s.backend.effective_reasoning_effort(), Some("high"));
+        assert!(s.load_notes.is_empty(), "{:?}", s.load_notes);
+    }
+
+    #[test]
+    fn an_override_to_a_model_that_refuses_the_effort_is_an_error() {
+        let reg = aivyx_models::Registry::builtin();
+        let mut s = qwen4_settings(Some("extreme"));
+        s.backend.model = "my-own-model".into();
+        s.apply_model_registry(&reg).unwrap();
+        let err = s
+            .apply_overrides_with(None, Some("Qwen3.8-27B-UD-Q4_K_XL".into()), &reg)
+            .unwrap_err();
+        assert!(err.to_string().contains("reasoning_effort"), "{err}");
     }
 
     #[test]
@@ -2290,7 +2368,7 @@ mod tests {
     #[test]
     fn cli_overrides_win_over_config_file_values() {
         let mut settings = Settings::default();
-        settings.apply_overrides(Some("http://localhost:8080/v1".to_string()), None);
+        settings.apply_overrides(Some("http://localhost:8080/v1".to_string()), None).unwrap();
         assert_eq!(settings.backend.base_url, "http://localhost:8080/v1");
         assert_eq!(settings.backend.model, BackendSettings::default().model);
     }

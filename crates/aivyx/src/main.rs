@@ -1376,7 +1376,7 @@ async fn run_main(cli: Cli, headless: bool) -> anyhow::Result<()> {
                 .await
                 .map_err(|e| anyhow::anyhow!(e.to_string()));
         };
-        settings.apply_overrides(cli.base_url.clone(), cli.model.clone());
+        settings.apply_overrides(cli.base_url.clone(), cli.model.clone())?;
         // The agent is built when the client opens its session, for the
         // folder it names: an editor may start this process elsewhere, and
         // everything the agent derives from its folder (sandbox, checkpoints,
@@ -1434,7 +1434,7 @@ async fn run_main(cli: Cli, headless: bool) -> anyhow::Result<()> {
     }
 
     let mut settings = Settings::load()?;
-    settings.apply_overrides(cli.base_url.clone(), cli.model.clone());
+    settings.apply_overrides(cli.base_url.clone(), cli.model.clone())?;
     let pack = apply_pack_layer(&mut settings);
 
     // Checked before `build_agent` (which does real, non-trivial work --
