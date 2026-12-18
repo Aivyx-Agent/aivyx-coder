@@ -114,9 +114,11 @@ scale level (`off`, `low`, `medium`, `high`, `max`), which the model
 registry (aivyx-models) maps onto the model's own values; a value the
 model refuses fails at load with the valid choices. With no registry
 entry for the model, the value is sent as written; `model_entry` picks an
-entry by name, and models and overrides go in `~/.config/aivyx/models.toml`.
-A model whose template has no effort setting ignores it; for Qwen3.5 and
-earlier, use `enable_thinking` above instead. It applies to the
+entry by name, and models and overrides go in
+`$XDG_CONFIG_HOME/aivyx/models.toml` (default `~/.config/aivyx/models.toml`,
+on every platform). A model whose registry entry has no effort setting is
+sent nothing, and aivyx-coder says so at start-up; for Qwen3.5 and earlier,
+use `enable_thinking` above instead. It applies to the
 `[backend]` model only.
 
 Prefer GGUFs from HuggingFace (`-hf repo:QUANT` downloads and caches

@@ -24,9 +24,20 @@ pub const BUILD_TIME_FEATURE_CONFIG: &[(&str, Option<&str>)] = &[
 ];
 
 /// The model registry's operator file, shared with aivyx-pa:
-/// `<config_home>/aivyx/models.toml`.
+/// `$XDG_CONFIG_HOME/aivyx/models.toml` (when set and absolute), else
+/// `$HOME/.config/aivyx/models.toml`, on every platform.
 pub fn models_registry_file() -> Option<PathBuf> {
-    directories::BaseDirs::new().map(|d| d.config_dir().join("aivyx").join("models.toml"))
+    models_registry_file_from(
+        std::env::var("XDG_CONFIG_HOME").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+    )
+}
+
+/// [`models_registry_file`] over the two environment values.
+fn models_registry_file_from(xdg: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
+    let xdg = xdg.map(PathBuf::from).filter(|p| p.is_absolute());
+    let config_home = xdg.or_else(|| home.map(|h| PathBuf::from(h).join(".config")))?;
+    Some(config_home.join("aivyx").join("models.toml"))
 }
 
 #[derive(Debug, Error)]
@@ -1540,14 +1551,28 @@ impl Settings {
         &mut self,
         registry: &aivyx_models::Registry,
     ) -> Result<(), String> {
-        let r = registry
-            .resolve_effort(
-                &self.backend.model,
-                self.backend.model_entry.as_deref(),
-                self.backend.reasoning_effort.as_deref(),
-            )
-            .map_err(|e| format!("[backend] reasoning_effort: {e}"))?;
-        if r.entry.is_none() {
+        let requested = self.backend.reasoning_effort.clone();
+        let resolved = registry.resolve_effort(
+            &self.backend.model,
+            self.backend.model_entry.as_deref(),
+            requested.as_deref(),
+        );
+        let r = match resolved {
+            Ok(r) => r,
+            // The model's entry has no reasoning section: send nothing, say so.
+            Err(aivyx_models::ResolveError::Effort(
+                aivyx_models::EffortError::NotSupported { requested, .. },
+            )) => {
+                self.load_notes.push(format!(
+                    "model `{}` takes no reasoning_effort setting; `{requested}` is not sent",
+                    self.backend.model
+                ));
+                self.backend.resolved_reasoning_effort = Some(None);
+                return Ok(());
+            }
+            Err(e) => return Err(format!("[backend] reasoning_effort: {e}")),
+        };
+        if r.entry.is_none() && requested.is_some() {
             self.load_notes.push(format!(
                 "no model registry entry for `{}`; reasoning_effort is sent as written",
                 self.backend.model
@@ -1889,13 +1914,16 @@ impl Settings {
         if model == self.backend.model {
             return Ok(());
         }
-        let stale = format!(
-            "no model registry entry for `{}`; reasoning_effort is sent as written",
-            self.backend.model
-        );
+        let stale = [
+            format!(
+                "no model registry entry for `{}`; reasoning_effort is sent as written",
+                self.backend.model
+            ),
+            format!("model `{}` takes no reasoning_effort setting;", self.backend.model),
+        ];
         self.backend.model = model;
         if self.backend.resolved_reasoning_effort.is_some() {
-            self.load_notes.retain(|n| *n != stale);
+            self.load_notes.retain(|n| !stale.iter().any(|s| n.starts_with(s.as_str())));
             self.apply_model_registry(registry).map_err(ConfigError::ModelRegistry)?;
         }
         Ok(())
@@ -1987,6 +2015,66 @@ mod tests {
             .apply_overrides_with(None, Some("Qwen3.8-27B-UD-Q4_K_XL".into()), &reg)
             .unwrap_err();
         assert!(err.to_string().contains("reasoning_effort"), "{err}");
+    }
+
+    const NO_EFFORT: &str = "Qwen3.5-9B-Q4_K_M";
+
+    #[test]
+    fn a_model_that_takes_no_effort_sends_nothing_and_says_so() {
+        let mut s = qwen4_settings(Some("low"));
+        s.backend.model = NO_EFFORT.into();
+        s.apply_model_registry(&aivyx_models::Registry::builtin()).unwrap();
+        assert_eq!(s.backend.effective_reasoning_effort(), None);
+        assert!(
+            s.load_notes.iter().any(|n| n
+                == &format!(
+                    "model `{NO_EFFORT}` takes no reasoning_effort setting; `low` is not sent"
+                )),
+            "{:?}",
+            s.load_notes
+        );
+    }
+
+    #[test]
+    fn extreme_on_qwen4_is_still_an_error() {
+        let mut s = qwen4_settings(Some("extreme"));
+        assert!(s.apply_model_registry(&aivyx_models::Registry::builtin()).is_err());
+    }
+
+    #[test]
+    fn a_model_override_to_one_that_takes_no_effort_sends_nothing() {
+        let reg = aivyx_models::Registry::builtin();
+        let mut s = qwen4_settings(Some("low"));
+        s.apply_model_registry(&reg).unwrap();
+        assert_eq!(s.backend.effective_reasoning_effort(), Some("low"));
+        s.apply_overrides_with(None, Some(NO_EFFORT.into()), &reg).unwrap();
+        assert_eq!(s.backend.effective_reasoning_effort(), None);
+        assert!(s.load_notes.iter().any(|n| n.contains("takes no reasoning_effort")));
+        // and back again: the note is dropped
+        s.apply_overrides_with(None, Some("qwen4-35b-a3b-ud-q4_k_xl".into()), &reg).unwrap();
+        assert_eq!(s.backend.effective_reasoning_effort(), Some("low"));
+        assert!(s.load_notes.is_empty(), "{:?}", s.load_notes);
+    }
+
+    #[test]
+    fn an_unknown_model_without_an_effort_gets_no_note() {
+        let mut s = qwen4_settings(None);
+        s.backend.model = "my-own-model".into();
+        s.apply_model_registry(&aivyx_models::Registry::builtin()).unwrap();
+        assert!(s.load_notes.is_empty(), "{:?}", s.load_notes);
+    }
+
+    #[test]
+    fn the_models_file_follows_xdg_then_home() {
+        use std::path::Path;
+        let f = |x: Option<&str>, h: Option<&str>| models_registry_file_from(x, h);
+        assert_eq!(f(Some("/c"), Some("/h")).as_deref(), Some(Path::new("/c/aivyx/models.toml")));
+        assert_eq!(
+            f(Some("rel"), Some("/h")).as_deref(),
+            Some(Path::new("/h/.config/aivyx/models.toml"))
+        );
+        assert_eq!(f(None, Some("/h")).as_deref(), Some(Path::new("/h/.config/aivyx/models.toml")));
+        assert_eq!(f(None, None), None);
     }
 
     #[test]

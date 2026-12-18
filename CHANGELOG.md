@@ -8,6 +8,10 @@
   high, max), mapped per model through the shared model registry
   (aivyx-models) and checked at load; `[backend] model_entry` picks an entry
   by name.
+- A model whose registry entry has no effort setting is sent nothing, with
+  a note at start-up; the "no entry" note appears only when an effort is
+  set. A malformed `~/.config/aivyx/models.toml` (the file aivyx-pa shares,
+  at `$XDG_CONFIG_HOME/aivyx/models.toml` on every platform) stops start-up.
 
 ## [2.3.1] - 2026-12-18
 

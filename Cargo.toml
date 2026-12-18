@@ -45,7 +45,7 @@ aivyx-injection-guard = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", t
 aivyx-skills = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.1.1" }
 aivyx-route = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.1.1" }
 # The signed pack format shared with aivyx-pa (config packs). Not on
-# crates.io -- pinned by commit SHA like the others; MUST stay public.
+# crates.io -- pinned by tag like the others; MUST stay public.
 aivyx-pack = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.1.1" }
 # From aivyx-blocks, same as above. No platform-specific backend, so no
 # target-gating needed. All share one tag so they never drift apart.
