@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.3.1] - 2026-12-18
+
+### Security
+
+- serde_json 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659) and serde 1.0.230.
+
 ## [2.3.0] - 2026-12-06
 
 ### Added
