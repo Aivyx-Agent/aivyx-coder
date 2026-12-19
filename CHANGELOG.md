@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-12-19
+
 ### Added
 
 - `[backend] api_key_file` reads the server key from a file (a container
@@ -14,6 +16,11 @@
   a note at start-up; the "no entry" note appears only when an effort is
   set. A malformed `~/.config/aivyx/models.toml` (the file aivyx-pa shares,
   at `$XDG_CONFIG_HOME/aivyx/models.toml` on every platform) stops start-up.
+
+### Changed
+
+- The shared crates come from the aivyx-blocks repository (tag v1.2.0), one
+  version for all of them.
 
 ## [2.3.1] - 2026-12-18
 
