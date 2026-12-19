@@ -5,6 +5,7 @@
 base_url = "http://localhost:11434/v1"
 model = "qwen3.5:9b"
 # api_key = "..."   # only for auth-protected local endpoints
+# api_key_file = "/run/secrets/model_key"
 # Your model's context window, in tokens. Drives the status-line budget
 # indicator and history compaction. Conservative default (8192) — set it to
 # what your model actually supports; it is not auto-detected because the

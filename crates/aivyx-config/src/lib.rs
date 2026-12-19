@@ -952,8 +952,9 @@ pub struct BackendSettings {
     pub base_url: String,
     pub model: String,
     pub api_key: Option<String>,
-    /// A file holding the server's key (a container secret); read at load
-    /// when `api_key` is unset. The key itself is never written back.
+    /// A file holding the key, for container secrets; read at start-up when
+    /// `api_key` is unset, and never written back. An empty file is an
+    /// error.
     pub api_key_file: Option<PathBuf>,
     /// The key read from `api_key_file`; never read from or written to the
     /// config file.
@@ -1016,24 +1017,30 @@ pub struct BackendSettings {
     /// Build-time feature, not stable. Overrides the chat template
     /// mistral.rs would otherwise infer from the model's own metadata.
     pub mistralrs_chat_template_path: Option<String>,
-    /// How hard a reasoning model thinks before it answers, e.g.
-    /// `"medium"`. Unset (the default), the model uses its own default,
-    /// which for some models (Qwen3.8's `xhigh`) is far slower than an
-    /// unattended run can afford. Sent with every chat request, both as
-    /// the top-level `reasoning_effort` field (Ollama, vLLM) and in
-    /// `chat_template_kwargs` (llama-server, vLLM), which hands it to the
-    /// model's chat template. A scale level (`off`, `low`, `medium`,
-    /// `high`, `max`) is mapped onto the model's own values through the
-    /// model registry (aivyx-models); one of the model's own values goes
-    /// through as is; a value the model refuses fails at load with the
-    /// valid choices. With no registry entry for the model, the value is
-    /// sent as written. Applies to this `[backend]` model only, not to
+    /// How hard a reasoning model thinks before it answers: `off`, `low`,
+    /// `medium`, `high` or `max`. These are mapped onto the model's own
+    /// values through the model registry (aivyx-models); a value the model
+    /// refuses fails at load with the valid choices.
+    ///
+    /// Unset (the default), the model uses its own default, which for some
+    /// models (Qwen3.8's `xhigh`) is far slower than an unattended run can
+    /// afford. Sent with every chat request, both as the top-level
+    /// `reasoning_effort` field (Ollama, vLLM) and in `chat_template_kwargs`
+    /// (llama-server, vLLM), which hands it to the model's chat template.
+    /// One of the model's own values goes through as is. With no registry
+    /// entry for the model, the value is sent as written; a model whose
+    /// entry has no effort setting is sent nothing, and a note says so at
+    /// start-up. Applies to this `[backend]` model only, not to
     /// `[architect]`, `[council]` or other routed models, and not to
     /// `kind = "mistral_rs"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
-    /// The model registry entry to use instead of the one serving `model`
-    /// (aivyx-models). Unset: looked up by `model`.
+    /// The registry entry to use when the server's model ID isn't one the
+    /// registry knows. Models and overrides go in
+    /// `$XDG_CONFIG_HOME/aivyx/models.toml` (default
+    /// `~/.config/aivyx/models.toml`, on every platform).
+    ///
+    /// Unset, the entry is looked up by `model`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_entry: Option<String>,
     /// `reasoning_effort` resolved through the model registry at load;
