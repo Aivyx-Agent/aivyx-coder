@@ -32,27 +32,27 @@ aivyx-tui = { path = "crates/aivyx-tui", default-features = false }
 # Centralized here (rather than repeated per-crate) so each pin has
 # exactly one place to bump (the aivyx-blocks tag), so a partial bump
 # can't silently desync.
-aivyx-confine = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.1.1", default-features = false }
-aivyx-checkpoint = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.1.1" }
+aivyx-confine = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.0", default-features = false }
+aivyx-checkpoint = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.0" }
 # Secret handles ({{secret:NAME}}): the shared substitution/scrubbing logic.
 # Not on crates.io -- aivyx-blocks tag, same as above.
-aivyx-secrets = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.1.1" }
+aivyx-secrets = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.0" }
 # Field notes: operator-approved facts about named targets (shared with aivyx-pa).
-aivyx-fieldnotes = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.1.1" }
-aivyx-kvcache = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.1.1" }
-aivyx-recall = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.1.1" }
-aivyx-injection-guard = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.1.1" }
-aivyx-skills = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.1.1" }
-aivyx-route = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.1.1" }
+aivyx-fieldnotes = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.0" }
+aivyx-kvcache = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.0" }
+aivyx-recall = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.0" }
+aivyx-injection-guard = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.0" }
+aivyx-skills = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.0" }
+aivyx-route = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.0" }
 # The signed pack format shared with aivyx-pa (config packs). Not on
 # crates.io -- pinned by tag like the others; MUST stay public.
-aivyx-pack = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.1.1" }
+aivyx-pack = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.0" }
 # From aivyx-blocks, same as above. No platform-specific backend, so no
 # target-gating needed. All share one tag so they never drift apart.
-aivyx-vision-svg = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.1.1" }
-aivyx-vision-core = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.1.1" }
-aivyx-vision-mold = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.1.1" }
-aivyx-models = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.1.1" }
+aivyx-vision-svg = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.0" }
+aivyx-vision-core = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.0" }
+aivyx-vision-mold = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.0" }
+aivyx-models = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.0" }
 
 [profile.release]
 strip = true
