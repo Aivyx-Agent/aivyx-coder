@@ -19,7 +19,7 @@
 
 ### Changed
 
-- The shared crates come from the aivyx-blocks repository (tag v1.2.0), one
+- The shared crates come from the aivyx-blocks repository (tag v1.2.1), one
   version for all of them.
 
 ## [2.3.1] - 2026-12-18
