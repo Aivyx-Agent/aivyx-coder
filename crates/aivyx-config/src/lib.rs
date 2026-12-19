@@ -1561,8 +1561,18 @@ impl Settings {
         }
         if let Some(path) = self.backend.api_key_file.clone() {
             let text = fs::read_to_string(&path)
-                .map_err(|source| ConfigError::Read { path, source })?;
-            self.backend.api_key_from_file = Some(text.trim_end_matches(['\r', '\n']).to_string());
+                .map_err(|source| ConfigError::Read { path: path.clone(), source })?;
+            let key = text.trim();
+            if key.is_empty() {
+                return Err(ConfigError::Read {
+                    path,
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "the key file is empty",
+                    ),
+                });
+            }
+            self.backend.api_key_from_file = Some(key.to_string());
         }
         Ok(())
     }
@@ -3571,7 +3581,7 @@ program = "cargo"
     fn api_key_file_is_read_when_api_key_is_unset() {
         let d = tempfile::tempdir().unwrap();
         let key = d.path().join("k");
-        std::fs::write(&key, "from-file\n").unwrap();
+        std::fs::write(&key, "from-file\r\n").unwrap();
         let mut s = Settings::parse_and_report(&format!(
             "[backend]\napi_key_file = \"{}\"\n",
             key.display()
@@ -3603,6 +3613,33 @@ program = "cargo"
                 .unwrap();
         let err = s.read_api_key_file().unwrap_err().to_string();
         assert!(err.contains("/definitely/not/here/k"), "{err}");
+    }
+
+    #[test]
+    fn an_empty_api_key_file_is_an_error_naming_the_path() {
+        let d = tempfile::tempdir().unwrap();
+        let key = d.path().join("k");
+        std::fs::write(&key, "\n").unwrap();
+        let mut s = Settings::parse_and_report(&format!(
+            "[backend]\napi_key_file = \"{}\"\n",
+            key.display()
+        ))
+        .unwrap();
+        let err = s.read_api_key_file().unwrap_err().to_string();
+        assert!(err.contains(&key.display().to_string()), "{err}");
+        assert!(err.contains("empty"), "{err}");
+    }
+
+    #[test]
+    fn load_existing_at_reads_the_api_key_file() {
+        let d = tempfile::tempdir().unwrap();
+        let key = d.path().join("k");
+        std::fs::write(&key, "from-file\n").unwrap();
+        let cfg = d.path().join("config.toml");
+        std::fs::write(&cfg, format!("[backend]\napi_key_file = \"{}\"\n", key.display()))
+            .unwrap();
+        let s = Settings::load_existing_at(&cfg).unwrap().unwrap();
+        assert_eq!(s.backend.effective_api_key().as_deref(), Some("from-file"));
     }
 
     #[test]
