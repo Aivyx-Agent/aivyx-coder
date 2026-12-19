@@ -264,7 +264,7 @@ pub(crate) fn backend_factory(settings: &Settings, config: &RoutingConfig) -> Ba
                 })?)
             };
         let api_key = (key.endpoint.as_str() == DEFAULT_ENDPOINT)
-            .then(|| backend.api_key.clone())
+            .then(|| backend.effective_api_key())
             .flatten();
         // Checks the address is local (`RoutedBackend` calls this on the
         // blocking pool).

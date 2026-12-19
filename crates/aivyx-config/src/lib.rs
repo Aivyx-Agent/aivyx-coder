@@ -952,6 +952,13 @@ pub struct BackendSettings {
     pub base_url: String,
     pub model: String,
     pub api_key: Option<String>,
+    /// A file holding the server's key (a container secret); read at load
+    /// when `api_key` is unset. The key itself is never written back.
+    pub api_key_file: Option<PathBuf>,
+    /// The key read from `api_key_file`; never read from or written to the
+    /// config file.
+    #[serde(skip)]
+    pub api_key_from_file: Option<String>,
     /// The model's context window, in tokens — used to show a live budget
     /// indicator and to trigger context compaction before the window
     /// overflows. Conservative default; **set this to your model's actual
@@ -1107,12 +1114,22 @@ pub enum EditFormat {
     Prompted,
 }
 
+impl BackendSettings {
+    /// The key to send: `api_key` if set, else the one read from
+    /// `api_key_file`.
+    pub fn effective_api_key(&self) -> Option<String> {
+        self.api_key.clone().or_else(|| self.api_key_from_file.clone())
+    }
+}
+
 impl Default for BackendSettings {
     fn default() -> Self {
         Self {
             base_url: "http://localhost:11434/v1".to_string(),
             model: "qwen3.5:9b".to_string(),
             api_key: None,
+            api_key_file: None,
+            api_key_from_file: None,
             context_tokens: 8192,
             // Evidence-based default: the Phase 2 A/B (qwen3.5:9b, see
             // ROADMAP.md) measured native 7/9 vs prompted 6/9 with zero
@@ -1536,9 +1553,27 @@ impl Settings {
             .with_model_registry()
     }
 
-    /// Load the model registry (built-in catalog plus the operator file)
-    /// and resolve this config's `[backend] reasoning_effort` through it.
+    /// Read `[backend] api_key_file` when `api_key` is unset. Idempotent;
+    /// the key lands in `api_key_from_file`, never in `api_key`.
+    pub fn read_api_key_file(&mut self) -> Result<(), ConfigError> {
+        if self.backend.api_key.is_some() {
+            return Ok(());
+        }
+        if let Some(path) = self.backend.api_key_file.clone() {
+            let text = fs::read_to_string(&path)
+                .map_err(|source| ConfigError::Read { path, source })?;
+            self.backend.api_key_from_file = Some(text.trim_end_matches(['\r', '\n']).to_string());
+        }
+        Ok(())
+    }
+
+    /// Finish a freshly parsed config: read the key file, load the model
+    /// registry (built-in catalog plus the operator file) and resolve this
+    /// config's `[backend] reasoning_effort` through it. Every load path
+    /// goes through here, so the key file is read wherever a session's
+    /// `Settings` is built.
     fn with_model_registry(mut self) -> Result<Self, ConfigError> {
+        self.read_api_key_file()?;
         let registry = aivyx_models::Registry::load(models_registry_file().as_deref())
             .map_err(|e| ConfigError::ModelRegistry(format!("model registry: {e}")))?;
         self.apply_model_registry(&registry).map_err(ConfigError::ModelRegistry)?;
@@ -3530,5 +3565,58 @@ program = "cargo"
         .unwrap();
         assert_eq!(s.field_notes.projects.len(), 1);
         assert!(Settings::default().field_notes.projects.is_empty());
+    }
+
+    #[test]
+    fn api_key_file_is_read_when_api_key_is_unset() {
+        let d = tempfile::tempdir().unwrap();
+        let key = d.path().join("k");
+        std::fs::write(&key, "from-file\n").unwrap();
+        let mut s = Settings::parse_and_report(&format!(
+            "[backend]\napi_key_file = \"{}\"\n",
+            key.display()
+        ))
+        .unwrap();
+        s.read_api_key_file().unwrap();
+        assert_eq!(s.backend.effective_api_key().as_deref(), Some("from-file"));
+        assert_eq!(s.backend.api_key, None, "the file's key is never stored in api_key");
+    }
+
+    #[test]
+    fn the_plain_api_key_wins_over_the_file() {
+        let d = tempfile::tempdir().unwrap();
+        let key = d.path().join("k");
+        std::fs::write(&key, "from-file").unwrap();
+        let mut s = Settings::parse_and_report(&format!(
+            "[backend]\napi_key = \"plain\"\napi_key_file = \"{}\"\n",
+            key.display()
+        ))
+        .unwrap();
+        s.read_api_key_file().unwrap();
+        assert_eq!(s.backend.effective_api_key().as_deref(), Some("plain"));
+    }
+
+    #[test]
+    fn an_unreadable_api_key_file_is_an_error_naming_it() {
+        let mut s =
+            Settings::parse_and_report("[backend]\napi_key_file = \"/definitely/not/here/k\"\n")
+                .unwrap();
+        let err = s.read_api_key_file().unwrap_err().to_string();
+        assert!(err.contains("/definitely/not/here/k"), "{err}");
+    }
+
+    #[test]
+    fn the_key_read_from_a_file_is_not_serialized() {
+        let d = tempfile::tempdir().unwrap();
+        let key = d.path().join("k");
+        std::fs::write(&key, "from-file").unwrap();
+        let mut s = Settings::parse_and_report(&format!(
+            "[backend]\napi_key_file = \"{}\"\n",
+            key.display()
+        ))
+        .unwrap();
+        s.read_api_key_file().unwrap();
+        let text = toml::to_string(&s).unwrap();
+        assert!(!text.contains("from-file"), "{text}");
     }
 }

@@ -472,7 +472,7 @@ async fn build_llm_backend(settings: &Settings) -> anyhow::Result<Arc<dyn LlmBac
                 OpenAiCompatBackend::connect_with_idle_timeout(
                     backend.base_url,
                     backend.model,
-                    backend.api_key,
+                    settings.backend.effective_api_key(),
                     settings.backend.idle_timeout(),
                 )
                 .await?
@@ -496,7 +496,7 @@ async fn build_llm_backend(settings: &Settings) -> anyhow::Result<Arc<dyn LlmBac
                 OpenAiCompatBackend::connect_with_idle_timeout(
                     crate::routing::chat_base_url(&broker_url),
                     backend.model,
-                    backend.api_key,
+                    settings.backend.effective_api_key(),
                     settings.backend.idle_timeout(),
                 )
                 .await?

@@ -4,6 +4,8 @@
 
 ### Added
 
+- `[backend] api_key_file` reads the server key from a file (a container
+  secret); `api_key` wins when both are set, and the key is never written back.
 - `[backend] reasoning_effort` takes the common scale (off, low, medium,
   high, max), mapped per model through the shared model registry
   (aivyx-models) and checked at load; `[backend] model_entry` picks an entry
