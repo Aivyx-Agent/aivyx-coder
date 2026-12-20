@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A `[backend] model_entry` that names no registry entry is reported as an
+  unknown `model_entry`, not under `reasoning_effort`.
+
 ## [2.4.0] - 2026-12-20
 
 ### Added

@@ -1622,6 +1622,11 @@ impl Settings {
                 self.backend.resolved_reasoning_effort = Some(None);
                 return Ok(());
             }
+            // The error names `model_entry` itself; it is a config error
+            // even with no effort set.
+            Err(e @ aivyx_models::ResolveError::UnknownEntry { .. }) => {
+                return Err(format!("[backend] {e}"));
+            }
             Err(e) => return Err(format!("[backend] reasoning_effort: {e}")),
         };
         if r.entry.is_none() && requested.is_some() {
@@ -2009,6 +2014,17 @@ mod tests {
         let err = s.apply_model_registry(&aivyx_models::Registry::builtin()).unwrap_err();
         assert!(err.starts_with("[backend] reasoning_effort:"), "{err}");
         assert!(err.contains("xhigh, high, low, off"), "{err}");
+    }
+
+    #[test]
+    fn an_unknown_model_entry_is_reported_under_model_entry() {
+        for effort in [Some("medium"), None] {
+            let mut s = qwen4_settings(effort);
+            s.backend.model_entry = Some("nope".into());
+            let err = s.apply_model_registry(&aivyx_models::Registry::builtin()).unwrap_err();
+            assert!(err.starts_with("[backend] `model_entry = \"nope\"`"), "{err}");
+            assert!(!err.contains("reasoning_effort"), "{err}");
+        }
     }
 
     #[test]
