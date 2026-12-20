@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2.4.2] - 2026-12-21
+
 ### Security
 
 - `/run/secrets` is now in the built-in `deny_paths`. A compose stack
