@@ -1118,14 +1118,24 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         let send_tool = ReplSendTool::new(Arc::clone(&session), quiet_window, max_wait, None);
-        let output = send_tool
-            .execute(serde_json::json!({ "input": "go" }), &ctx())
-            .await
-            .unwrap();
-        let aivyx_types::ToolOutput::Ok(text) = output else {
-            panic!("expected Ok output");
-        };
+        // `repl_send` returns after `quiet_window` of silence, so on a busy
+        // machine the echoed "go" can come back before `stty` has printed
+        // (CI once saw only "go"). Poll until its line arrives.
+        let mut text = String::new();
+        let mut input = serde_json::json!({ "input": "go" });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
         // `stty size` prints "rows cols".
+        while !text.lines().any(|l| l.trim().split(' ').all(|w| w.parse::<u16>().is_ok()))
+            && std::time::Instant::now() < deadline
+        {
+            let output = send_tool.execute(input, &ctx()).await.unwrap();
+            let aivyx_types::ToolOutput::Ok(chunk) = output else {
+                panic!("expected Ok output");
+            };
+            text.push_str(&chunk);
+            text.push('\n');
+            input = serde_json::json!({});
+        }
         assert!(text.contains("40 120"), "expected rows=40 cols=120, got: {text}");
     }
 
