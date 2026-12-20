@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Security
+
+- `/run/secrets` is now in the built-in `deny_paths`. A compose stack
+  mounts its secrets there (such as the Strata API key `[backend]
+  api_key_file` names); coder reads that key itself at start-up, so the
+  model's `read_file` and other file tools no longer can.
+
 ## [2.4.1] - 2026-12-21
 
 ### Changed

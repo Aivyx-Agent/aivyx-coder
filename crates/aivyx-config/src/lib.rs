@@ -1239,6 +1239,9 @@ fn default_deny_paths() -> Vec<String> {
         "~/.azure".to_string(),
         "~/.cargo/credentials.toml".to_string(),
         "~/.config/gh".to_string(),
+        // Container secrets (compose `secrets:`), e.g. a stack's Strata
+        // API key; `[backend] api_key_file` is read at load, not by a tool.
+        "/run/secrets".to_string(),
         ".env".to_string(),
         ".env.*".to_string(),
         "id_rsa".to_string(),
@@ -2337,6 +2340,18 @@ mod tests {
         assert_eq!(
             parsed.permissions.deny_paths,
             PermissionSettings::default().deny_paths
+        );
+    }
+
+    #[test]
+    fn default_deny_paths_includes_the_container_secrets_folder() {
+        // A compose stack mounts its secrets (e.g. the Strata API key that
+        // `[backend] api_key_file` names) under /run/secrets; coder reads
+        // the key itself at load, so the model never needs to.
+        assert!(
+            PermissionSettings::default()
+                .deny_paths
+                .contains(&"/run/secrets".to_string())
         );
     }
 

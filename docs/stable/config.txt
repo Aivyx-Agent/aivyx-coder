@@ -61,7 +61,7 @@ permissions.allowed_commands[].env: {string}
 permissions.allowed_commands[].name: string
 permissions.allowed_commands[].program: string
 permissions.allowed_commands[].timeout_secs: integer?
-permissions.deny_paths = ["~/.ssh","~/.aws","~/.config/aivyx-coder","~/.local/state/aivyx-coder","~/.gnupg","~/.netrc","~/.docker/config.json","~/.kube/config","~/.npmrc","~/.pypirc","~/.config/gcloud","~/.azure","~/.cargo/credentials.toml","~/.config/gh",".env",".env.*","id_rsa","id_ed25519","*.pem","*.key"]
+permissions.deny_paths = ["~/.ssh","~/.aws","~/.config/aivyx-coder","~/.local/state/aivyx-coder","~/.gnupg","~/.netrc","~/.docker/config.json","~/.kube/config","~/.npmrc","~/.pypirc","~/.config/gcloud","~/.azure","~/.cargo/credentials.toml","~/.config/gh","/run/secrets",".env",".env.*","id_rsa","id_ed25519","*.pem","*.key"]
 permissions.max_tool_iterations_per_turn = 25
 permissions.mode = "confirm" (one of: confirm)
 permissions.read_only_paths = []

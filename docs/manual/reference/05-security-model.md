@@ -27,7 +27,8 @@ Built in, and always merged with any `deny_paths` you add:
 `~/.ssh`, `~/.aws`, `~/.config/aivyx-coder`, `~/.local/state/aivyx-coder`,
 `~/.gnupg`, `~/.netrc`, `~/.docker/config.json`, `~/.kube/config`,
 `~/.npmrc`, `~/.pypirc`, `~/.config/gcloud`, `~/.azure`,
-`~/.cargo/credentials.toml`, `~/.config/gh`, and anywhere in a project:
+`~/.cargo/credentials.toml`, `~/.config/gh`, `/run/secrets` (container
+secrets), and anywhere in a project:
 `.env`, `.env.*`, `id_rsa`, `id_ed25519`, `*.pem`, `*.key`.
 
 ## 1. `deny_paths` — a hard block
