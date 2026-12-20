@@ -9,6 +9,13 @@
   api_key_file` names); coder reads that key itself at start-up, so the
   model's `read_file` and other file tools no longer can.
 
+### Changed
+
+- The shared crates come from aivyx-blocks v1.2.3. The model registry's
+  commit-pin rule for Hugging Face sources (also in
+  `~/.config/aivyx/models.toml`) now matches the host in any case and
+  covers `hf.co`.
+
 ## [2.4.1] - 2026-12-21
 
 ### Changed
