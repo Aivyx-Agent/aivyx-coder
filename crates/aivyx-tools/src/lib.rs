@@ -63,7 +63,9 @@ pub use tools::{
     GenerateSvgTool, GenerateThreeDTool, GetMcpPromptTool, GitBranchTool, GitCommitTool, GitPrTool,
     GitPushTool, GitReadTool, confined_git, GlobTool, GoToDefinitionTool, GrepTool, ListMcpPromptsTool,
     ListMcpResourcesTool, LoadSkillTool, McpToolAdapter, MemoryForgetTool, MemoryReadTool,
-    MemoryWriteTool, MoveFileTool, PatchFileTool, ReadFileTool, ReadMcpResourceTool,
+    MemoryWriteTool, MoveFileTool, PLAYBOOK_LIST, PLAYBOOK_RUN, PatchFileTool, PlaybookListTool,
+    PlaybookNotes, PlaybookRunTool, PlaybookSource, PlaybookSummary, PreparedRun, ReadFileTool,
+    ReadMcpResourceTool, approval_text, is_playbook_tool,
     RememberPreferenceTool, ReplResizeTarget, ReplSendTool, ReplStartTool, ReplStopTool,
     RunCommandTool, RunShellTool, SetTasksTool, SharedReplSession, UpscaleImageTool, WebFetchTool,
     WebSearchTool, WriteFileTool, new_shared_repl_session,
@@ -171,6 +173,13 @@ pub trait Tool: Send + Sync {
     /// worktree.
     fn needs_checkpoint(&self) -> bool {
         self.mutates_outside_session()
+    }
+
+    /// `Some` only for `playbook_run`: the executor runs a playbook itself
+    /// (one approval for the plan, then every step through its own
+    /// dispatch) instead of calling `execute`.
+    fn playbook_runner(&self) -> Option<&PlaybookRunTool> {
+        None
     }
 
     /// Inspect (already schema-validated) arguments and describe the
@@ -329,6 +338,22 @@ pub struct ToolExecutor {
     /// proposal can cite it, with this executor's session key. `None` =
     /// field notes are not wired in this session.
     citations: Option<(Arc<aivyx_fieldnotes::CitationLog>, String)>,
+    /// The session's injection taint (the gate's and the agent's instance),
+    /// which a playbook step's output flags and a playbook's network step
+    /// reads. `None` (not wired): every playbook network step is put to the
+    /// user, as if tainted.
+    injection_taint: Option<aivyx_sandbox::InjectionTaint>,
+}
+
+/// How `dispatch_inner_with` asks the gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GateMode {
+    /// A model's (or the agent's) own call: `PermissionGate::check`.
+    Normal,
+    /// One step of an approved playbook run. `capture_fed`: the step's
+    /// input is not one the plan text showed verbatim (a captured value
+    /// was substituted into it).
+    Step { capture_fed: bool },
 }
 
 pub type SecretNotes = Arc<dyn Fn() -> Option<String> + Send + Sync>;
@@ -375,7 +400,9 @@ struct CheckpointHealth {
 ///   echo the model's edit (a diff, a path);
 /// - `git_commit`, `git_pr`: echo a model-written message or PR body;
 /// - `generate_svg`, `generate_image`, `generate_3d`, `upscale_image`: a
-///   model-prompted generation and its prompt.
+///   model-prompted generation and its prompt;
+/// - `playbook_list`, `playbook_run`: the operator's own playbook files and
+///   a run report (each step's own output is recorded under its own tool).
 ///
 /// A file the model wrote and then read back, or a command that echoes its
 /// argument, can still be cited: citation is best-effort evidence, not
@@ -406,6 +433,8 @@ pub const NOT_CITABLE: &[&str] = &[
     "generate_image",
     "generate_3d",
     "upscale_image",
+    "playbook_list",
+    "playbook_run",
 ];
 
 /// Tool-name prefixes never citable: the field-notes tools (a fact read
@@ -440,7 +469,18 @@ impl ToolExecutor {
             secret_notes: None,
             secret_notice: SecretNoticeSlot::default(),
             citations: None,
+            injection_taint: None,
         }
+    }
+
+    /// Shares the session's injection taint (the same instance the gate
+    /// and the agent hold) with playbook runs: each step's output is
+    /// scanned into it, and a network step is put to the user once it is
+    /// set.
+    #[must_use]
+    pub fn with_injection_taint(mut self, taint: aivyx_sandbox::InjectionTaint) -> Self {
+        self.injection_taint = Some(taint);
+        self
     }
 
     /// Records every successful tool output (after the secret scrub, never
@@ -830,10 +870,31 @@ impl ToolExecutor {
         cwd: &std::path::Path,
         cancellation: CancellationToken,
     ) -> Result<ToolOutput, ToolError> {
+        self.dispatch_inner_with(call, cwd, cancellation, GateMode::Normal).await
+    }
+
+    pub(crate) async fn dispatch_inner_with(
+        &self,
+        call: &ToolCall,
+        cwd: &std::path::Path,
+        cancellation: CancellationToken,
+        mode: GateMode,
+    ) -> Result<ToolOutput, ToolError> {
         let tool = self
             .registry
             .get(&call.name)
             .ok_or_else(|| ToolError::NotFound(call.name.clone()))?;
+        if tool.playbook_runner().is_some() || is_playbook_tool(&call.name) {
+            if let GateMode::Step { .. } = mode {
+                // Also refused at plan time; this is the executor's own stop.
+                return Ok(ToolOutput::Denied(
+                    "a playbook cannot start another playbook".to_string(),
+                ));
+            }
+            if let Some(runner) = tool.playbook_runner() {
+                return self.dispatch_playbook(runner, call, cwd, cancellation).await;
+            }
+        }
 
         // Handles are resolved only for the tool call itself; everything the
         // tool, the prompt or the gate can say about the resolved arguments
@@ -871,9 +932,19 @@ impl ToolExecutor {
         }
 
         use aivyx_sandbox::PermissionDecision;
-        let decision = aivyx_sandbox::CURRENT_TOOL_CALL_ID
-            .scope(call.id.0.clone(), self.gate.check(&permission_request))
-            .await;
+        let ask = match mode {
+            GateMode::Normal => true,
+            GateMode::Step { capture_fed } => self.step_needs_prompt(&permission_request, capture_fed),
+        };
+        let decision = if ask {
+            aivyx_sandbox::CURRENT_TOOL_CALL_ID
+                .scope(call.id.0.clone(), self.gate.check(&permission_request))
+                .await
+        } else {
+            aivyx_sandbox::CURRENT_TOOL_CALL_ID
+                .scope(call.id.0.clone(), self.gate.check_preapproved(&permission_request))
+                .await
+        };
         match decision {
             PermissionDecision::Allow | PermissionDecision::AllowAlways => {}
             PermissionDecision::Deny(reason) => {
@@ -965,6 +1036,100 @@ impl ToolExecutor {
         Ok(output)
     }
 
+    /// Whether a playbook step goes to the user after all (`check`)
+    /// instead of riding on the run's approval (`check_preapproved`):
+    /// (a) a network request once the session is flagged for prompt
+    /// injection (by now, including by an earlier step of this run), or
+    /// with no taint wired at all (fail closed); (b) an input the plan did
+    /// not show verbatim (a captured value was substituted in) aimed at a
+    /// file that runs code later. Every deny tier applies either way.
+    fn step_needs_prompt(&self, request: &PermissionRequest, capture_fed: bool) -> bool {
+        let tainted = self.injection_taint.as_ref().is_none_or(|t| t.current().is_some());
+        (request.action == ActionKind::Network && tainted)
+            || (capture_fed && aivyx_sandbox::runs_code_later_for_request(request).is_some())
+    }
+
+    /// `playbook_run`: plan once, one permission request whose preview is
+    /// the plan text, then that very plan's steps, each through
+    /// `dispatch_inner_with` (deny paths, plan mode, the autonomous-mode
+    /// denials, sandbox, checkpoints, secrets and scrubbing all apply).
+    async fn dispatch_playbook(
+        &self,
+        runner: &PlaybookRunTool,
+        call: &ToolCall,
+        cwd: &Path,
+        cancellation: CancellationToken,
+    ) -> Result<ToolOutput, ToolError> {
+        if cancellation.is_cancelled() {
+            return Ok(ToolOutput::Error("cancelled before the playbook started".to_string()));
+        }
+        // Every secret value, for the approval text, the captures and the
+        // report. Fails closed: a store that can't be read could hide a
+        // value in plain sight.
+        let scrubber = match &self.secrets {
+            Some(store) => match aivyx_fieldnotes::scrubber_from(store.as_ref()).await {
+                Ok(s) => s,
+                Err(_) => {
+                    tracing::warn!("secret store: reading failed (playbook_run)");
+                    deliver_secret_note(self.secret_notes.as_ref(), &self.secret_notice);
+                    return Ok(ToolOutput::Error(
+                        "the secret store could not be read, so no playbook can run".to_string(),
+                    ));
+                }
+            },
+            None => aivyx_secrets::Scrubber::default(),
+        };
+        deliver_secret_note(self.secret_notes.as_ref(), &self.secret_notice);
+        let known = |name: &str| self.registry.get(name).is_some();
+        let prepared = match runner.prepare(&call.arguments, &known, &scrubber).await {
+            Ok(p) => p,
+            Err(refusal) => return Ok(ToolOutput::Error(refusal)),
+        };
+
+        use aivyx_sandbox::PermissionDecision;
+        let decision = aivyx_sandbox::CURRENT_TOOL_CALL_ID
+            .scope(call.id.0.clone(), self.gate.check(&prepared.request))
+            .await;
+        match decision {
+            PermissionDecision::Allow => {}
+            PermissionDecision::AllowAlways => {
+                // One approval is for one run: never remembered.
+                self.gate.forget_always_allow(&prepared.request);
+            }
+            PermissionDecision::Deny(reason) => {
+                return Ok(ToolOutput::Denied(scrubber.scrub_str(&reason.unwrap_or_else(
+                    || format!("permission denied for tool `{}`", call.name),
+                ))));
+            }
+        }
+        // The approval is bound to the plan it showed: the plan run is the
+        // one object planned above, never re-read. Checked anyway, so a
+        // later change that re-plans can't run something else.
+        if prepared.request.preview.as_deref()
+            != Some(approval_text(&prepared.plan, &scrubber).as_str())
+        {
+            return Ok(ToolOutput::Error(
+                "the playbook changed after it was approved; ask again".to_string(),
+            ));
+        }
+
+        let steps = PlaybookSteps {
+            executor: self,
+            plan: &prepared.plan,
+            cwd,
+            cancellation: cancellation.clone(),
+            parent: call,
+            next: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let cancelled = || cancellation.is_cancelled();
+        let report = aivyx_playbooks::run(&prepared.plan, &steps, &scrubber, &cancelled).await;
+        let text = scrubber.scrub_str(&report.text());
+        Ok(match report.outcome {
+            aivyx_playbooks::RunOutcome::Succeeded => ToolOutput::Ok(text),
+            _ => ToolOutput::Error(text),
+        })
+    }
+
     /// The images the call `call_id` returned, if any, removing them.
     pub fn take_images(&self, call_id: &aivyx_types::ToolCallId) -> Vec<ImageData> {
         self.images
@@ -972,6 +1137,65 @@ impl ToolExecutor {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&call_id.0)
             .unwrap_or_default()
+    }
+}
+
+/// Runs one playbook's steps through the executor that started it.
+struct PlaybookSteps<'a> {
+    executor: &'a ToolExecutor,
+    plan: &'a aivyx_playbooks::Plan,
+    cwd: &'a Path,
+    cancellation: CancellationToken,
+    parent: &'a ToolCall,
+    next: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl aivyx_playbooks::StepExecutor for PlaybookSteps<'_> {
+    async fn execute(&self, tool: &str, input: serde_json::Value) -> aivyx_playbooks::StepOutcome {
+        let fail = |text: &str| aivyx_playbooks::StepOutcome { ok: false, exit: None, text: text.to_string() };
+        // No step tool starts after a cancel (the crate also checks
+        // between steps; this covers a retry).
+        if self.cancellation.is_cancelled() {
+            return fail("cancelled before this step started");
+        }
+        if is_playbook_tool(tool) {
+            return fail("a playbook cannot start another playbook");
+        }
+        // Not capture-fed when the plan text showed this exact call: a
+        // step without `{{var:…}}` arrives as planned.
+        let capture_fed = !self
+            .plan
+            .steps
+            .iter()
+            .any(|p| p.step.tool == tool && p.step.input == input);
+        let n = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let call = ToolCall {
+            id: aivyx_types::ToolCallId(format!("{}.step{n}", self.parent.id.0)),
+            name: tool.to_string(),
+            arguments: input,
+            source: self.parent.source,
+        };
+        let output = self
+            .executor
+            .dispatch_inner_with(&call, self.cwd, self.cancellation.clone(), GateMode::Step { capture_fed })
+            .await
+            .unwrap_or_else(|err| ToolOutput::Error(err.to_string()));
+        // A step's images are not shown to anyone.
+        drop(self.executor.take_images(&call.id));
+        let (ok, text) = match output {
+            ToolOutput::Ok(t) => (true, t),
+            ToolOutput::Error(t) | ToolOutput::Denied(t) => (false, t),
+        };
+        // The agent scans the report only after the whole run; a later
+        // step must already see what an earlier one brought in.
+        if let Some(taint) = &self.executor.injection_taint
+            && let Some(finding) =
+                aivyx_sandbox::scan_for_injection_markers(&text, &format!("playbook step ({tool})"))
+        {
+            taint.flag(finding);
+        }
+        aivyx_playbooks::StepOutcome { ok, exit: if ok { tools::exit_status(&text) } else { None }, text }
     }
 }
 
@@ -1118,6 +1342,9 @@ fn scrub_request(scrubber: &aivyx_secrets::Scrubber, request: &mut PermissionReq
         PermissionTarget::Path(_) | PermissionTarget::Move { .. } => {}
     }
 }
+
+#[cfg(test)]
+mod playbook_tests;
 
 #[cfg(test)]
 mod tests {

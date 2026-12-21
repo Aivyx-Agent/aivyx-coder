@@ -22,6 +22,7 @@ mod memory_read;
 mod memory_write;
 mod move_file;
 mod patch_file;
+mod playbook;
 mod read_file;
 mod remember_preference;
 mod repl;
@@ -55,6 +56,11 @@ pub use memory_write::MemoryWriteTool;
 pub use field_notes::{FieldNotesProposeTool, FieldNotesReadTool};
 pub use move_file::MoveFileTool;
 pub use patch_file::PatchFileTool;
+pub use playbook::{
+    PLAYBOOK_LIST, PLAYBOOK_RUN, PlaybookListTool, PlaybookNotes, PlaybookRunTool, PlaybookSource,
+    PlaybookSummary, PreparedRun, approval_text, is_playbook_tool,
+};
+pub(crate) use playbook::exit_status;
 pub use read_file::ReadFileTool;
 pub use remember_preference::RememberPreferenceTool;
 pub use repl::{

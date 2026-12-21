@@ -472,6 +472,7 @@ dependencies = [
  "aivyx-checkpoint",
  "aivyx-fieldnotes",
  "aivyx-llm",
+ "aivyx-playbooks",
  "aivyx-recall",
  "aivyx-sandbox",
  "aivyx-secrets",

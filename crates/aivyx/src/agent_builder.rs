@@ -645,8 +645,14 @@ pub(crate) fn with_secrets_block(mut prompt: String, infos: &[aivyx_secrets::Sec
 /// session: the REPL tools (one shared live process), and the field-notes
 /// proposal door. Only the main agent proposes; a delegate has no business
 /// queueing facts the operator would see as the session's own.
-const SUB_AGENT_EXCLUDED: &[&str] =
-    &["repl_start", "repl_send", "repl_stop", FIELD_NOTES_PROPOSE];
+const SUB_AGENT_EXCLUDED: &[&str] = &[
+    "repl_start",
+    "repl_send",
+    "repl_stop",
+    FIELD_NOTES_PROPOSE,
+    aivyx_tools::PLAYBOOK_LIST,
+    aivyx_tools::PLAYBOOK_RUN,
+];
 
 /// The team parent's snapshot: no REPL, and no field notes at all (a
 /// specialist reads nothing it was not given, and proposes nothing).
@@ -656,6 +662,8 @@ const TEAM_EXCLUDED: &[&str] = &[
     "repl_stop",
     FIELD_NOTES_READ,
     FIELD_NOTES_PROPOSE,
+    aivyx_tools::PLAYBOOK_LIST,
+    aivyx_tools::PLAYBOOK_RUN,
 ];
 
 /// What every MCP-server session also loses on top of `TIER` exclusions:
@@ -672,7 +680,22 @@ const MCP_EXCLUDED: &[&str] = &[
     "get_mcp_prompt",
     FIELD_NOTES_READ,
     FIELD_NOTES_PROPOSE,
+    aivyx_tools::PLAYBOOK_LIST,
+    aivyx_tools::PLAYBOOK_RUN,
 ];
+
+/// Registers `playbook_list` and `playbook_run` on the main `registry`
+/// over `source`, reading `{{note:…}}` facts from the session's field
+/// notes (`None`: no notes, so a playbook that uses one can't be planned).
+fn wire_playbooks(
+    registry: &mut ToolRegistry,
+    source: Arc<dyn aivyx_tools::PlaybookSource>,
+    notes: Option<aivyx_tools::PlaybookNotes>,
+    autonomous_mode: AutonomousMode,
+) {
+    registry.register(Arc::new(aivyx_tools::PlaybookListTool::new(Arc::clone(&source))));
+    registry.register(Arc::new(aivyx_tools::PlaybookRunTool::new(source, notes, autonomous_mode)));
+}
 
 const FIELD_NOTES_READ: &str = "field_notes_read";
 const FIELD_NOTES_PROPOSE: &str = "field_notes_propose";
@@ -1419,6 +1442,18 @@ pub(crate) async fn build_agent(
         _ => None,
     };
 
+    // The operator's playbooks: main session only (every non-main
+    // registry excludes both tools).
+    wire_playbooks(
+        &mut registry,
+        Arc::new(crate::playbooks::PlaybookLibrary::current()),
+        field_notes.as_ref().map(|f| aivyx_tools::PlaybookNotes {
+            store: Arc::clone(&f.access.store),
+            visible: f.access.visible.clone(),
+        }),
+        autonomous_mode.clone(),
+    );
+
     // Snapshot every tool registered so far — this becomes a sub-agent's
     // own tool list, which must never include `delegate_task` itself
     // (recursion is structurally impossible this way, not merely
@@ -1691,7 +1726,10 @@ pub(crate) async fn build_agent(
         )));
     }
 
-    let mut executor = ToolExecutor::new(registry, Arc::clone(&gate), Arc::clone(&confiner));
+    // The same taint the gate and the agent hold: a playbook step's output
+    // flags it, and a playbook's network step reads it.
+    let mut executor = ToolExecutor::new(registry, Arc::clone(&gate), Arc::clone(&confiner))
+        .with_injection_taint(injection_taint.clone());
     // The secret list for the main agent's system prompt, and its store for
     // `/secrets`. `list` reads names and bindings only: no value, so no
     // keyring probe. Built once, so the prompt is identical on every turn
@@ -2433,6 +2471,38 @@ mod tests {
         // MCP-server and team sessions get neither.
         assert_eq!(has(&non_main_registry(&registry, MCP_EXCLUDED, None)), (false, false));
         assert_eq!(has(&non_main_registry(&registry, TEAM_EXCLUDED, None)), (false, false));
+    }
+
+    #[test]
+    fn playbook_tools_reach_only_the_main_session() {
+        let mut registry = ToolRegistry::new();
+        let dir = tempfile::tempdir().unwrap();
+        wire_playbooks(
+            &mut registry,
+            Arc::new(crate::playbooks::PlaybookLibrary::open(dir.path())),
+            None,
+            AutonomousMode::new(),
+        );
+        let has = |r: &ToolRegistry| {
+            (r.get(aivyx_tools::PLAYBOOK_LIST).is_some(), r.get(aivyx_tools::PLAYBOOK_RUN).is_some())
+        };
+        assert_eq!(has(&registry), (true, true));
+        for excluded in [SUB_AGENT_EXCLUDED, MCP_EXCLUDED, TEAM_EXCLUDED] {
+            assert_eq!(has(&non_main_registry(&registry, excluded, None)), (false, false));
+        }
+        // Plan mode never offers a run; the list is session-safe.
+        let offered: Vec<String> = registry.plan_definitions().into_iter().map(|d| d.name).collect();
+        assert_eq!(offered, vec![aivyx_tools::PLAYBOOK_LIST.to_string()]);
+    }
+
+    /// The main agent's executor shares the session's taint (the playbook
+    /// step loop reads and flags it); it needs a live backend, so it is
+    /// pinned from the source.
+    #[test]
+    fn the_main_executor_shares_the_injection_taint() {
+        let src = include_str!("agent_builder.rs");
+        let needle = concat!(".with_injection_taint(", "injection_taint.clone());\n    // The secret list");
+        assert!(src.contains(needle));
     }
 
     /// With the marker set, `build_agent` must not wire field notes at all

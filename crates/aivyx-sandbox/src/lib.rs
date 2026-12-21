@@ -603,11 +603,13 @@ pub fn runs_code_later(path: &Path) -> Option<&'static str> {
     None
 }
 
-/// A user-typed command confirmation (`/undo`, `/redo`, `/commit`), not a
-/// tool call: each answer is for that one decision only, so frontends never
-/// offer "always" allow/deny for it (nothing would be remembered anyway).
+/// A confirmation whose answer is for that one decision only, so frontends
+/// never offer "always" allow/deny for it: a user-typed command (`/undo`,
+/// `/redo`, `/commit`; nothing would be remembered anyway) or a playbook
+/// run (`playbook_run`: the approval is for the plan text shown, once, and
+/// the executor forgets any "always" answer it gets).
 pub fn is_one_off_command(request: &PermissionRequest) -> bool {
-    matches!(request.tool_name.as_str(), "commit" | "undo" | "redo")
+    matches!(request.tool_name.as_str(), "commit" | "undo" | "redo" | "playbook_run")
 }
 
 /// `runs_code_later` scoped to a `PermissionRequest`: only meaningful for
@@ -763,7 +765,7 @@ mod one_off_command_tests {
             preview: None,
             diff: None,
         };
-        for name in ["commit", "undo", "redo"] {
+        for name in ["commit", "undo", "redo", "playbook_run"] {
             assert!(is_one_off_command(&req(name)), "{name}");
         }
         assert!(!is_one_off_command(&req("write_file")));

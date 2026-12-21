@@ -114,6 +114,15 @@ Only when `[[field_notes.projects]]` grants this directory targets. The model re
 | `field_notes_read` | no | Read the operator-approved field notes (facts such as addresses, users and paths) for one target listed under Field notes in your instructions. |
 | `field_notes_propose` | no | Propose a fact about a target for the operator to approve. Give the value exactly as a tool output in this session showed it. |
 
+## Playbooks
+
+The operator's playbooks in `~/.config/aivyx-coder/playbooks`: fixed, checked sequences of tool calls. A run asks once, showing the whole plan; each step still goes through the deny list, plan mode, `--auto`'s rules and the sandbox. Main session only.
+
+| Tool | Asks first? | What it does |
+|---|---|---|
+| `playbook_list` | no | List the operator's playbooks: fixed, checked sequences of tool calls you can start with playbook_run instead of making the calls yourself. |
+| `playbook_run` | yes | Run one of the operator's playbooks (see playbook_list) by name, with its params. |
+
 ## Delegation and teams
 
 Sub-agents and specialist teams. See [Specialist teams](../guide/11-specialist-teams.md).

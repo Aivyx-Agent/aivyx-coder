@@ -42,6 +42,11 @@ GROUPS = {
     "Field notes": ("Only when `[[field_notes.projects]]` grants this directory targets. The model reads "
                     "the operator-approved facts and can only propose new ones; you approve them.",
                     ["field_notes_read", "field_notes_propose"]),
+    "Playbooks": ("The operator's playbooks in `~/.config/aivyx-coder/playbooks`: fixed, checked "
+                  "sequences of tool calls. A run asks once, showing the whole plan; each step still "
+                  "goes through the deny list, plan mode, `--auto`'s rules and the sandbox. Main "
+                  "session only.",
+                  ["playbook_list", "playbook_run"]),
     "Delegation and teams": (f"Sub-agents and specialist teams. See [Specialist teams]({GUIDE}/11-specialist-teams.md).",
                              ["delegate_task", "delegate_to_specialist", "spawn_specialist",
                               "query_specialist", "close_specialist", "decompose_task",

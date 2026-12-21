@@ -5,9 +5,6 @@
 //! effective `deny_paths` (`Settings::effective_deny_paths`), so the
 //! agent's own file tools can't write a playbook.
 
-// The playbook tools and the `playbook` CLI (later tasks) are the callers.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::path::{Path, PathBuf};
 
 use aivyx_playbooks::{Playbook, Problem, is_slug};
@@ -49,6 +46,8 @@ impl PlaybookLibrary {
     }
 
     /// The library's directory (empty when there is none).
+    // The `playbook` CLI and freezing (C3) are the callers.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn dir(&self) -> &Path {
         &self.dir
     }
@@ -135,6 +134,8 @@ impl PlaybookLibrary {
     }
 
     /// The file's text as written.
+    // The `playbook` CLI and freezing (C3) are the callers.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn text(&self, name: &str) -> Result<String, String> {
         self.read_text(name)
     }
@@ -143,6 +144,8 @@ impl PlaybookLibrary {
     /// (a frozen draft's `TODO` checks are expected; `list` reports them).
     /// An existing file is never overwritten. Unix: the file is created
     /// with mode 0600 (a draft holds the calls' inputs).
+    // The `playbook` CLI and freezing (C3) are the callers.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn save_draft(&self, name: &str, toml: &str) -> Result<PathBuf, String> {
         use std::io::Write;
         let path = self.file(name)?;
@@ -180,6 +183,25 @@ impl PlaybookLibrary {
         notes_visible: &dyn Fn(&str) -> bool,
     ) -> Vec<Problem> {
         pb.validate(known_tool, notes_visible)
+    }
+}
+
+/// The playbook tools read the library through this.
+impl aivyx_tools::PlaybookSource for PlaybookLibrary {
+    fn list(&self) -> Vec<aivyx_tools::PlaybookSummary> {
+        PlaybookLibrary::list(self)
+            .into_iter()
+            .map(|e| aivyx_tools::PlaybookSummary {
+                problems: e.problems.len(),
+                name: e.name,
+                description: e.description,
+                unattended: e.unattended,
+            })
+            .collect()
+    }
+
+    fn load(&self, name: &str) -> Result<Playbook, String> {
+        PlaybookLibrary::load(self, name)
     }
 }
 
