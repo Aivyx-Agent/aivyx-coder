@@ -103,17 +103,33 @@ Then each step goes through coder's normal path: every deny rule applies
 `--auto` its own limits: allowed commands only, no MCP tools, nothing
 outside the project, the pause after flagged content), then the sandbox,
 checkpoints, secret substitution and scrubbing. The approval only skips the
-per-step prompt — and not always. A step gets the normal per-step check
-(what the same call from the model would get: you are asked, unless it is
-exactly one of your `allowed_commands`; under `--auto` it is denied) when:
+per-step prompt — and not always. A step gets the normal per-step check,
+exactly what the same call from the model would get, when:
 
 - a tool output (in this run or earlier in the session) looked like a
   prompt injection, and the step is a network request or a command
   (`run_command`, `run_shell`, an MCP tool);
-- its input holds a captured value and it writes a file that runs code
-  later (a shell profile, a git hook, …);
+- its input holds a captured value and it writes, deletes or moves a file
+  that runs code later: a shell startup file (`.bashrc`, `.zshrc`,
+  `.zshenv`, `.profile`, `.bash_profile`, `.bash_login`, `.zprofile`,
+  `.zlogin`, fish's `config.fish` or `conf.d/`), an XDG autostart entry
+  (`~/.config/autostart/`) or a systemd user unit
+  (`~/.config/systemd/user/`). (Git hooks aren't on the list: nothing
+  can write under `.git` at all.)
 - it is a command fed a captured value that is anything but a plain token
   (letters, digits and `._@:+/=,-`, not starting with `-`).
+
+Interactively, the normal check asks you — unless the exact call is
+already allowed: a command step that is exactly one of your
+`allowed_commands`, or a call you answered "Always allow" earlier in this
+session (never a file that runs code later: that answer is never
+remembered). Under `--auto` nobody is asked: a flagged session's network
+and command steps are denied by the injection pause, a capture-fed command
+runs only if it is exactly one of your `allowed_commands`, and a
+capture-fed write to a file that runs code later is denied outside the
+project but allowed inside it (only possible when the project folder holds
+such a file, e.g. it is your home folder) — the same as the model's own
+write.
 
 The report says, for each step, its input (handles, never values), the end
 of its output (the last 2 KB, scrubbed), the check result, captures, retries
@@ -143,9 +159,16 @@ commands.
   exemption), an MCP tool step is denied, and a step that would ask fails
   (no one is there to answer). An `--auto` run that has read flagged
   content starts no playbook.
-- A run's file edits don't trigger `--auto`'s enforced verification or its
-  batch rollback; each step that changes files is checkpointed like any
-  other call.
+- A run's file edits count as the model's own would: each step that
+  changes files is checkpointed; a successful edit step (`write_file`,
+  `edit_file`, `patch_file`, `delete_file`, `move_file`) makes the
+  enforced verification (`[verification]`) run before the model can
+  finish; and if a later call in the same response fails, the batch
+  rollback undoes the run's changes too and names it (`playbook <name>`).
+  A run that fails itself keeps its partial changes, as its report says,
+  unless an earlier edit in the same response is rolled back with it.
+  Command steps, like the model's own commands, don't trigger
+  verification.
 - Delegated sub-agents, specialist teams and the MCP server get no playbook
   tools.
 

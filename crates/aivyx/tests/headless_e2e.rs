@@ -286,3 +286,92 @@ async fn audit_c7_a_finished_headless_run_leaves_no_temp_dir_behind() {
         .collect();
     assert!(left.is_empty(), "left behind in TMPDIR: {left:?}");
 }
+
+// ---- playbooks: final review ----
+
+/// SIGTERM during `playbook run` kills the step's confined process group
+/// (here a `sh -c` grandchild) before exiting, as the main agent's signal
+/// handler does; without it the grandchild outlived aivyx-coder.
+#[tokio::test(flavor = "multi_thread")]
+async fn sigterm_during_playbook_run_kills_the_steps_processes() {
+    let server = model_server(text_reply("unused"), text_reply("unused")).await;
+    let (home, project) = setup(&server, 5);
+    let playbooks = home.path().join("config/aivyx-coder/playbooks");
+    std::fs::create_dir_all(&playbooks).unwrap();
+    std::fs::write(
+        playbooks.join("slow.toml"),
+        r#"name = "slow"
+description = "Sleeps"
+
+[[step]]
+tool = "run_shell"
+input = { command = "sleep 60 & echo $! > sleeper.pid; wait" }
+check = { exit = 0 }
+"#,
+    )
+    .unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_aivyx-coder"));
+    isolate(&mut cmd, home.path());
+    let mut child = cmd
+        .current_dir(project.path())
+        .args(["playbook", "run", "slow", "--yes"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid_file = project.path().join("sleeper.pid");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let sleeper = loop {
+        if let Ok(text) = std::fs::read_to_string(&pid_file)
+            && let Ok(pid) = text.trim().parse::<u32>()
+        {
+            break pid;
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            let out = child.wait_with_output().unwrap();
+            panic!(
+                "playbook run ended before the step started ({status}): {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        assert!(Instant::now() < deadline, "the step never started");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let alive = |pid: u32| {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    };
+    assert!(alive(sleeper));
+    let status = Command::new("kill").args(["-TERM", &child.id().to_string()]).status().unwrap();
+    assert!(status.success());
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() > Duration::from_secs(20) {
+            let _ = child.kill();
+            panic!("playbook run should exit on SIGTERM");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let gone = (0..100).any(|_| {
+        if alive(sleeper) {
+            std::thread::sleep(Duration::from_millis(50));
+            false
+        } else {
+            true
+        }
+    });
+    if !gone {
+        let _ = Command::new("kill").args(["-KILL", &sleeper.to_string()]).status();
+    }
+    assert!(gone, "the step's grandchild outlived playbook run (exit {status})");
+    assert_eq!(status.code(), Some(128 + 15));
+}

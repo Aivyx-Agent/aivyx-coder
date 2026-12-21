@@ -813,6 +813,7 @@ async fn every_step_call_records_its_stderr_slot() {
         parent: &parent,
         next: std::sync::atomic::AtomicUsize::new(0),
         stderr: Mutex::new(Vec::new()),
+        effects: tokio::sync::Mutex::default(),
     };
     use aivyx_playbooks::StepExecutor;
     let nested = steps.execute("playbook_run", json!({})).await;
@@ -821,4 +822,21 @@ async fn every_step_call_records_its_stderr_slot() {
     let cancelled = steps.execute("fake_cmd", json!({ "c": "x" })).await;
     assert!(!cancelled.ok);
     assert_eq!(steps.stderr.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_run_reports_what_its_steps_did_once_to_its_own_call_id() {
+    let f = fx(opts()).await;
+    f.lib.put("three", &three_steps());
+    f.run("three").await;
+    assert!(f.exec.take_playbook_effects(&ToolCallId("other".into())).is_none());
+    let effects = f.exec.take_playbook_effects(&ToolCallId("run1".into())).expect("no effects");
+    assert_eq!(effects.name, "three");
+    let ran: Vec<_> =
+        effects.steps.iter().map(|s| (s.call.arguments["c"].as_str().unwrap(), s.ok)).collect();
+    assert_eq!(ran, vec![("one", true), ("two", true), ("three", true)]);
+    // No checkpointer here: nothing checkpointed, no anchor.
+    assert!(!effects.checkpointed());
+    assert!(effects.anchor.is_none() && effects.anchor_ok);
+    assert!(f.exec.take_playbook_effects(&ToolCallId("run1".into())).is_none(), "taken once");
 }

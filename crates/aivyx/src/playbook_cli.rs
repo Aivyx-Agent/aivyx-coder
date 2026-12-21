@@ -213,6 +213,10 @@ async fn run_playbook(
     let Some(mut settings) = aivyx_config::Settings::load_existing()? else {
         anyhow::bail!("no config.toml yet: run `aivyx-coder --setup` first");
     };
+    // SIGTERM/SIGHUP kill every step's process group before exiting, as in
+    // the main agent (a signal exit drops nothing). Ctrl+C (SIGINT) cancels
+    // the run instead (below).
+    crate::spawn_exit_signal_handler(None);
     let pack = crate::apply_pack_layer(&mut settings);
     let _tracing_guard = crate::init_tracing()?;
     let prompter: Arc<dyn PermissionPrompter> = Arc::new(TerminalPrompter { yes });

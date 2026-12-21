@@ -2103,6 +2103,18 @@ impl Agent {
         }
     }
 
+    /// Records a file an edit call (the model's or a playbook step's)
+    /// wrote: `written_this_session` (relative) and the verification
+    /// touched paths.
+    fn note_written_path(&mut self, path: PathBuf, cwd: &Path) {
+        let relative = path.strip_prefix(cwd).unwrap_or(&path);
+        let relative = relative.to_string_lossy().into_owned();
+        if !self.written_this_session.contains(&relative) {
+            self.written_this_session.push(relative);
+        }
+        self.record_touched_path(path);
+    }
+
     /// `persist`, but only once this process owns the session slot (B1, see
     /// `session_owns_slot`): for state changes outside a successful turn,
     /// such as `/undo`, which must not overwrite a real saved session from
@@ -2864,6 +2876,13 @@ impl Agent {
             self.run_playbook_command(command, cwd, cancellation).await;
             self.record_undoable_turn(turn_before, crate::undo::text_preview(&user_input))
                 .await;
+            // A run is saved like a successful turn (its `/undo` entry and
+            // the note for the model must survive a quit before the next
+            // turn), and so claims the session slot as one would.
+            if bracket {
+                self.persist();
+                self.session_owns_slot = true;
+            }
             self.emit(AgentEvent::TurnComplete);
             return Ok(());
         }
@@ -3959,6 +3978,7 @@ impl Agent {
                 let call_description = describe_tool_call_target(&call);
                 let checkpointed = self.executor.needs_checkpoint(&call.name);
                 let runs_command = matches!(call.name.as_str(), "run_command" | "run_shell");
+                let runs_playbook = call.name == aivyx_tools::PLAYBOOK_RUN;
                 let tool_name = call.name.clone();
                 let mut result = self
                     .executor
@@ -3981,15 +4001,44 @@ impl Agent {
                 if runs_command {
                     self.note_known_failures(&mut result.output);
                 }
+                // A playbook run is not checkpointed itself, but its steps
+                // are dispatched (and checkpointed) one by one: what they
+                // did counts here as if the model had made those calls --
+                // its edits need verifying, and a rollback of this batch
+                // undoes (and names) the run.
+                let run_effects = if runs_playbook {
+                    self.executor.take_playbook_effects(&result.call_id)
+                } else {
+                    None
+                };
+                if let Some(effects) = &run_effects {
+                    let is_edit = |s: &aivyx_tools::PlaybookStepEffect| {
+                        s.ok && VERIFICATION_TRIGGER_TOOLS.contains(&s.call.name.as_str())
+                    };
+                    let edits: Vec<&aivyx_tools::PlaybookStepEffect> =
+                        effects.steps.iter().filter(|s| is_edit(s)).collect();
+                    for step in &edits {
+                        if let Some(path) = touched_path_for(&step.call, cwd) {
+                            self.note_written_path(path, cwd);
+                        }
+                    }
+                    if !edits.is_empty() {
+                        self.unverified_edits = true;
+                        if self.autonomous_mode.active() && !was_already_unverified {
+                            // The rewind target: the worktree before the
+                            // run's first checkpointed step.
+                            self.pre_experiment_checkpoint_failed = !effects.anchor_ok;
+                            self.pre_experiment_ref = effects.anchor.clone();
+                        }
+                    }
+                    if effects.steps.iter().any(|s| is_edit(s) || (s.ok && s.checkpointed)) {
+                        self.changed_since_verification = true;
+                    }
+                }
                 if is_edit_call && matches!(result.output, ToolOutput::Ok(_)) {
                     self.unverified_edits = true;
                     if let Some(path) = touched_path {
-                        let relative = path.strip_prefix(cwd).unwrap_or(&path);
-                        let relative = relative.to_string_lossy().into_owned();
-                        if !self.written_this_session.contains(&relative) {
-                            self.written_this_session.push(relative);
-                        }
-                        self.record_touched_path(path);
+                        self.note_written_path(path, cwd);
                     }
                     if self.autonomous_mode.active() && !was_already_unverified {
                         // First edit of a new batch: the checkpoint dispatch
@@ -4040,6 +4089,25 @@ impl Agent {
                     // Cloned — call_description is still needed below when
                     // record_tool_result is called with it.
                     batch_touched_paths.push(call_description.clone());
+                }
+                // A run whose steps were checkpointed: a successful one
+                // joins the batch like an edit (anchoring it when first, at
+                // the worktree before its first checkpointed step); a failed
+                // one is undone by a rollback already anchored before it, so
+                // it is named there too. A failed run with no anchor before
+                // it keeps its partial edits, as its report says.
+                if let Some(effects) = run_effects.as_ref().filter(|e| e.checkpointed()) {
+                    let ok = matches!(result.output, ToolOutput::Ok(_));
+                    if ok && batch_start_ref.is_none() && !batch_unanchored {
+                        if effects.anchor_ok {
+                            batch_start_ref = effects.anchor.clone();
+                        } else {
+                            batch_unanchored = true;
+                        }
+                    }
+                    if ok || batch_start_ref.is_some() || batch_unanchored {
+                        batch_touched_paths.push(format!("playbook {}", effects.name));
+                    }
                 }
                 if let ToolOutput::Error(original_error) = &result.output
                     && let Some(start_ref) = batch_start_ref.take()

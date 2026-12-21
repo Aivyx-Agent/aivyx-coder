@@ -46,8 +46,7 @@ impl PlaybookLibrary {
     }
 
     /// The library's directory (empty when there is none).
-    // The `playbook` CLI and freezing (C3) are the callers.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn dir(&self) -> &Path {
         &self.dir
     }
@@ -144,11 +143,31 @@ impl PlaybookLibrary {
     /// with mode 0600 (a draft holds the calls' inputs).
     pub fn save_draft(&self, name: &str, toml: &str) -> Result<PathBuf, String> {
         use std::io::Write;
+        self.save_draft_with(name, toml, |f, bytes| f.write_all(bytes))
+    }
+
+    /// [`Self::save_draft`] with the write itself supplied (a test can
+    /// make it fail part-way).
+    fn save_draft_with(
+        &self,
+        name: &str,
+        toml: &str,
+        write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+    ) -> Result<PathBuf, String> {
         let path = self.file(name)?;
         if toml.len() > aivyx_playbooks::MAX_FILE_BYTES {
             return Err("the playbook is larger than 64 KB".into());
         }
-        std::fs::create_dir_all(&self.dir)
+        // Owner-only when this creates it (an existing directory keeps
+        // its mode).
+        let mut dir = std::fs::DirBuilder::new();
+        dir.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            dir.mode(0o700);
+        }
+        dir.create(&self.dir)
             .map_err(|e| format!("can't create the playbook directory: {e}"))?;
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
@@ -164,8 +183,12 @@ impl PlaybookLibrary {
                 format!("can't write playbook {name:?}: {e}")
             }
         })?;
-        f.write_all(toml.as_bytes())
-            .map_err(|e| format!("can't write playbook {name:?}: {e}"))?;
+        if let Err(e) = write(&mut f, toml.as_bytes()) {
+            // A truncated draft would block the retry ("already exists").
+            drop(f);
+            let _ = std::fs::remove_file(&path);
+            return Err(format!("can't write playbook {name:?}: {e}"));
+        }
         Ok(path)
     }
 
@@ -525,6 +548,34 @@ check = "TODO"
         assert!(!lib.dir.exists());
         lib.save_draft("draft", TODO).unwrap();
         assert!(lib.dir.join("draft.toml").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_draft_creates_the_directory_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = PlaybookLibrary::open(tmp.path());
+        lib.save_draft("draft", TODO).unwrap();
+        let mode = std::fs::metadata(&lib.dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "{mode:o}");
+    }
+
+    #[test]
+    fn a_failed_draft_write_leaves_no_file_behind() {
+        use std::io::Write;
+        let (_t, lib) = lib();
+        let err = lib
+            .save_draft_with("draft", TODO, |f, bytes| {
+                f.write_all(&bytes[..4])?;
+                Err(std::io::Error::other("disk full"))
+            })
+            .unwrap_err();
+        assert!(err.contains("disk full"), "{err}");
+        assert!(!lib.dir.join("draft.toml").exists(), "a truncated draft was left");
+        // ... so a retry is not blocked by "already exists".
+        lib.save_draft("draft", TODO).unwrap();
+        assert_eq!(lib.text("draft").unwrap(), TODO);
     }
 
     #[test]

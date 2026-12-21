@@ -343,6 +343,45 @@ pub struct ToolExecutor {
     /// reads. `None` (not wired): every playbook network step is put to the
     /// user, as if tainted.
     injection_taint: Option<aivyx_sandbox::InjectionTaint>,
+    /// What the last playbook run's steps did, keyed by the run's call id,
+    /// until the agent takes it (`take_playbook_effects`).
+    playbook_effects: std::sync::Mutex<Option<(String, PlaybookRunEffects)>>,
+}
+
+/// What one playbook run's steps did to the worktree, for the agent's own
+/// bookkeeping (enforced verification, batch rollback): a run's edits
+/// count as edits, though the run itself is not checkpointed.
+#[derive(Debug, Clone, Default)]
+pub struct PlaybookRunEffects {
+    /// The playbook's name.
+    pub name: String,
+    /// Every step call that was dispatched, in order (retries included).
+    pub steps: Vec<PlaybookStepEffect>,
+    /// The worktree before the run's first checkpointed step: the latest
+    /// checkpoint ref right after that step's snapshot. `None` when no step
+    /// was checkpointed or that snapshot failed (see `anchor_ok`).
+    pub anchor: Option<String>,
+    /// Whether that first snapshot succeeded (`true` when none was taken).
+    pub anchor_ok: bool,
+}
+
+impl PlaybookRunEffects {
+    /// Whether any step was checkpointed (a mutating step got past the
+    /// gate with checkpoints on).
+    pub fn checkpointed(&self) -> bool {
+        self.steps.iter().any(|s| s.checkpointed)
+    }
+}
+
+/// One dispatched playbook step.
+#[derive(Debug, Clone)]
+pub struct PlaybookStepEffect {
+    /// The call as dispatched (captures substituted in).
+    pub call: ToolCall,
+    /// The tool returned `Ok`.
+    pub ok: bool,
+    /// A checkpoint was taken before it (so it got past the gate).
+    pub checkpointed: bool,
 }
 
 /// How `dispatch_inner_with` asks the gate.
@@ -471,6 +510,27 @@ impl ToolExecutor {
             secret_notice: SecretNoticeSlot::default(),
             citations: None,
             injection_taint: None,
+            playbook_effects: std::sync::Mutex::default(),
+        }
+    }
+
+    /// What the playbook run `call_id` (a `playbook_run` call this executor
+    /// dispatched last) did, removing it. `None` for any other call, or a
+    /// run refused before its first step.
+    pub fn take_playbook_effects(
+        &self,
+        call_id: &aivyx_types::ToolCallId,
+    ) -> Option<PlaybookRunEffects> {
+        let mut slot = self
+            .playbook_effects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match slot.take() {
+            Some((id, effects)) if id == call_id.0 => Some(effects),
+            other => {
+                *slot = other;
+                None
+            }
         }
     }
 
@@ -1075,6 +1135,7 @@ impl ToolExecutor {
         cwd: &Path,
         cancellation: CancellationToken,
     ) -> Result<ToolOutput, ToolError> {
+        *self.playbook_effects.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         if cancellation.is_cancelled() {
             return Ok(ToolOutput::Error("cancelled before the playbook started".to_string()));
         }
@@ -1146,10 +1207,18 @@ impl ToolExecutor {
             parent: call,
             next: std::sync::atomic::AtomicUsize::new(0),
             stderr: std::sync::Mutex::new(Vec::new()),
+            effects: tokio::sync::Mutex::new(PlaybookRunEffects {
+                name: prepared.plan.name.clone(),
+                anchor_ok: true,
+                ..PlaybookRunEffects::default()
+            }),
         };
         let cancelled = || cancellation.is_cancelled();
         let mut report = aivyx_playbooks::run(&prepared.plan, &steps, &scrubber, &cancelled).await;
         steps.add_stderr_tails(&mut report, &scrubber);
+        let effects = std::mem::take(&mut *steps.effects.lock().await);
+        *self.playbook_effects.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((call.id.0.clone(), effects));
         let text = scrubber.scrub_str(&report.text());
         Ok(match report.outcome {
             aivyx_playbooks::RunOutcome::Succeeded => ToolOutput::Ok(text),
@@ -1178,6 +1247,8 @@ struct PlaybookSteps<'a> {
     /// Per call, in order (retries included): a command step's stderr,
     /// which its checks and captures never see.
     stderr: std::sync::Mutex<Vec<Option<String>>>,
+    /// What the steps did, for `ToolExecutor::take_playbook_effects`.
+    effects: tokio::sync::Mutex<PlaybookRunEffects>,
 }
 
 impl PlaybookSteps<'_> {
@@ -1252,6 +1323,7 @@ impl aivyx_playbooks::StepExecutor for PlaybookSteps<'_> {
             arguments: input,
             source: self.parent.source,
         };
+        let (attempts_before, _) = self.executor.checkpoint_counts();
         let output = self
             .executor
             .dispatch_inner_with(
@@ -1262,6 +1334,25 @@ impl aivyx_playbooks::StepExecutor for PlaybookSteps<'_> {
             )
             .await
             .unwrap_or_else(|err| ToolOutput::Error(err.to_string()));
+        // A snapshot was attempted for this step only if it got past the
+        // gate to a tool that can change the worktree.
+        let checkpointed = self.executor.checkpoint_counts().0 > attempts_before;
+        {
+            let mut effects = self.effects.lock().await;
+            if checkpointed && !effects.checkpointed() {
+                effects.anchor_ok = self.executor.last_checkpoint_ok();
+                effects.anchor = if effects.anchor_ok {
+                    self.executor.latest_checkpoint_ref(&self.cancellation).await
+                } else {
+                    None
+                };
+            }
+            effects.steps.push(PlaybookStepEffect {
+                call: call.clone(),
+                ok: matches!(output, ToolOutput::Ok(_)),
+                checkpointed,
+            });
+        }
         // A step's images are not shown to anyone.
         drop(self.executor.take_images(&call.id));
         let (ok, text) = match output {

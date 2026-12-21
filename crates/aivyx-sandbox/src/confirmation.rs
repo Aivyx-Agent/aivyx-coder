@@ -386,7 +386,8 @@ enum OnAsk {
     Prompt,
     /// `check_preapproved`: the user already approved the whole run (a
     /// playbook's plan text), so allow it without asking and without
-    /// touching the Always-Allow cache.
+    /// touching the Always-Allow cache — except a network request once
+    /// the session is injection-flagged, which still asks.
     Allow,
 }
 
@@ -645,7 +646,14 @@ impl ConfirmationGate {
         // The prompt step. A pre-approved request (a playbook step the user
         // approved as part of the run's plan text) is allowed here instead,
         // once: nothing is cached, so a later ordinary call still asks.
-        if on_ask == OnAsk::Allow {
+        // Except a network request in an injection-flagged session: the
+        // run's approval doesn't cover a fetch once the session is flagged
+        // (a URL can carry anything it has read), so it asks as `check`
+        // does. (Untainted network was allowed above; under --auto a
+        // tainted one was denied above.)
+        let tainted_network =
+            request.action == ActionKind::Network && self.injection_taint.current().is_some();
+        if on_ask == OnAsk::Allow && !tainted_network {
             tracing::info!(
                 tool = %request.tool_name,
                 action = ?request.action,
@@ -3375,6 +3383,32 @@ mod tests {
         // A later ordinary call still asks.
         assert!(matches!(gate.check(&request).await, PermissionDecision::Deny(_)));
         assert_eq!(prompter.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn check_preapproved_still_prompts_a_tainted_interactive_network_call() {
+        let prompter = counting_prompter();
+        let (gate, _plan, _auto, taint) = preapproved_gate(prompter.clone());
+        // Untainted: a network call never asks, either way.
+        let fetch = network_request("https://example.com/x");
+        assert_eq!(gate.check_preapproved(&fetch).await, PermissionDecision::Allow);
+        assert_eq!(prompter.calls.load(Ordering::SeqCst), 0);
+        // Tainted: `check` asks, and so does `check_preapproved` (the
+        // run's approval doesn't cover a fetch once the session is flagged).
+        flag(&taint);
+        assert!(matches!(gate.check(&fetch).await, PermissionDecision::Deny(_)));
+        assert_eq!(prompter.calls.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            gate.check_preapproved(&fetch).await,
+            PermissionDecision::Deny(_)
+        ));
+        assert_eq!(prompter.calls.load(Ordering::SeqCst), 2);
+        // Other pre-approved actions are unchanged by the taint here.
+        assert_eq!(
+            gate.check_preapproved(&write_request("/home/user/project/src/a.rs")).await,
+            PermissionDecision::Allow
+        );
+        assert_eq!(prompter.calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]

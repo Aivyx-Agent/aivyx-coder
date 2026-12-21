@@ -12060,3 +12060,145 @@ async fn slash_playbook_freeze_refuses_without_readable_secrets() {
     assert!(infos(&mut rx).join("\n").contains("secret store could not be read"));
     assert!(saved.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn slash_playbook_run_is_saved_before_the_next_turn() {
+    let (mut agent, _rx, _, _) = playbook_agent(&[("hi", SAY_PB)]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.json");
+    agent.set_session_path(path.clone());
+    agent.run_turn("/playbook run hi".into(), Path::new("/tmp"), CancellationToken::new()).await.unwrap();
+    // Quitting now must not lose the run's note for the model.
+    let saved = crate::session::load(&path).expect("the run was not saved");
+    assert!(
+        saved.pending_notes.iter().any(|n| n.contains("The user ran playbook hi")),
+        "{:?}",
+        saved.pending_notes
+    );
+}
+
+// ---- a playbook run's edits in the loop's bookkeeping ----
+
+const EDIT_PB: &str = "name = \"edit\"\nunattended = true\n\n[[step]]\ntool = \"write_file\"\ninput = { path = \"a.txt\", content = \"A\\n\" }\ncheck = \"none\"\n";
+
+fn playbook_call_in(name: &str, id: &str) -> ToolCall {
+    ToolCall {
+        id: ToolCallId(id.to_string()),
+        name: "playbook_run".to_string(),
+        arguments: serde_json::json!({ "name": name }),
+        source: ToolCallSource::Native,
+    }
+}
+
+/// A checkpointed agent (as `checkpointed_agent`) that can also run the
+/// `edit` playbook (one `write_file` step) and a passing `verify` command.
+async fn playbook_edit_agent(
+    dir: &Path,
+    responses: Vec<Vec<StreamEvent>>,
+    autonomous: bool,
+) -> Agent {
+    let lib = Arc::new(PlaybookFiles::default());
+    lib.0.lock().unwrap().insert("edit".into(), EDIT_PB.into());
+    let autonomous_mode = AutonomousMode::new();
+    autonomous_mode.set_active(autonomous);
+    let mut registry = ToolRegistry::new();
+    registry.register(Arc::new(aivyx_tools::WriteFileTool));
+    registry.register(Arc::new(aivyx_tools::EditFileTool));
+    registry.register(Arc::new(RunCommandTool::new(vec![verify_command_spec("verify", true)])));
+    registry.register(Arc::new(aivyx_tools::PlaybookRunTool::new(
+        lib as Arc<dyn aivyx_tools::PlaybookSource>,
+        None,
+        autonomous_mode.clone(),
+    )));
+    let (tx, _rx) = unbounded_channel();
+    let llm: Arc<dyn LlmBackend> = Arc::new(MockBackend::new(responses));
+    let gate: Arc<dyn PermissionGate> = Arc::new(AllowAllGate);
+    let confiner: Arc<dyn ExecutionConfiner> = Arc::new(NoopConfiner);
+    let mut executor = ToolExecutor::new(registry, gate, confiner);
+    executor.set_checkpointer_at(
+        dir.to_path_buf(),
+        vec![],
+        Arc::new(aivyx_tools::GitCheckpointer::detect(dir, vec![]).await.unwrap()),
+    );
+    let mut agent = Agent::new(
+        llm,
+        executor,
+        "system",
+        AgentConfig { max_tool_iterations: 10, ..Default::default() },
+        Arc::default(),
+        PlanMode::new(),
+        autonomous_mode,
+        tx,
+    );
+    agent.set_verification("verify".to_string(), 3);
+    agent
+}
+
+fn tool_error_text(agent: &Agent, id: &str) -> String {
+    agent
+        .history
+        .iter()
+        .flat_map(|m| &m.content)
+        .find_map(|b| match b {
+            ContentBlock::ToolResult(ToolResult { call_id, output: ToolOutput::Error(text) })
+                if call_id.0 == id =>
+            {
+                Some(text.clone())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no error result for {id}"))
+}
+
+#[tokio::test]
+async fn under_auto_a_playbook_run_that_edits_triggers_enforced_verification() {
+    let dir = tempfile::tempdir().unwrap();
+    init_git_repo(dir.path()).await;
+    let response = multi_call_response(vec![playbook_call_in("edit", "c1")]);
+    let mut agent =
+        playbook_edit_agent(dir.path(), vec![response, text_response("done")], true).await;
+    agent.run_turn("go".to_string(), dir.path(), CancellationToken::new()).await.unwrap();
+    assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "A\n");
+    assert_eq!(
+        auto_verify_calls(&agent.history),
+        1,
+        "a run's edit must be verified like the model's own"
+    );
+    assert!(agent.written_this_session.contains(&"a.txt".to_string()));
+}
+
+#[tokio::test]
+async fn a_batch_rollback_after_a_playbook_run_names_it() {
+    let dir = tempfile::tempdir().unwrap();
+    init_git_repo(dir.path()).await;
+    let response = multi_call_response(vec![
+        write_call_in("b.txt", "B\n", "c1"),
+        playbook_call_in("edit", "c2"),
+        edit_call_in("b.txt", "does not exist", "x", "c3"),
+    ]);
+    let mut agent =
+        playbook_edit_agent(dir.path(), vec![response, text_response("done")], false).await;
+    agent.run_turn("go".to_string(), dir.path(), CancellationToken::new()).await.unwrap();
+    assert!(!dir.path().join("a.txt").exists(), "the run's edit is rolled back with the batch");
+    assert!(!dir.path().join("b.txt").exists());
+    let error = tool_error_text(&agent, "c3");
+    assert!(error.contains("rolled back 2 earlier edit(s)"), "{error}");
+    assert!(error.contains("playbook edit"), "the rollback must name the run: {error}");
+}
+
+#[tokio::test]
+async fn a_playbook_run_first_in_a_batch_is_rolled_back_and_named() {
+    let dir = tempfile::tempdir().unwrap();
+    init_git_repo(dir.path()).await;
+    let response = multi_call_response(vec![
+        playbook_call_in("edit", "c1"),
+        edit_call_in("a.txt", "does not exist", "x", "c2"),
+    ]);
+    let mut agent =
+        playbook_edit_agent(dir.path(), vec![response, text_response("done")], false).await;
+    agent.run_turn("go".to_string(), dir.path(), CancellationToken::new()).await.unwrap();
+    assert!(!dir.path().join("a.txt").exists(), "a cross-call change applies whole or not at all");
+    let error = tool_error_text(&agent, "c2");
+    assert!(error.contains("rolled back 1 earlier edit(s)"), "{error}");
+    assert!(error.contains("playbook edit"), "{error}");
+}

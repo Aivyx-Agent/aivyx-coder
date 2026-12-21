@@ -516,17 +516,28 @@ The approval only skips the per-step prompt, and never adds to the
 always-allow cache.
 
 **When a step asks anyway.** A step uses the normal per-step check
-(`PermissionGate::check`, as for a model's call: it prompts interactively
-unless the exact command is in `allowed_commands`, and is denied under
-`--auto`) when:
+(`PermissionGate::check`, exactly as for a model's call) when:
 
 - the session is flagged for prompt injection (by an earlier tool output,
   including an earlier step of this run) and the step is a network request
   or a command (`run_command`, `run_shell`, an MCP tool call);
 - the step's input holds a captured value and its target runs code later
-  (a shell profile, a git hook, …);
+  (`runs_code_later`, above: a shell startup file, an XDG autostart entry
+  or a systemd user unit, as a `Write`/`Delete`/`Move` target; `.git`
+  writes, hooks included, are hard-denied for every call anyway);
 - the step is a command fed a captured value that isn't a plain token
   (`^[A-Za-z0-9._@:+/=,-]+$`, not starting with `-`).
+
+Interactively that check prompts unless the exact call is already allowed:
+a command step that is exactly one of your `allowed_commands`, or a call in
+the session's Always-Allow cache (a runs-code-later target never is). Under
+`--auto` it never prompts: a flagged session's network and command steps
+hit the injection pause, a capture-fed command runs only if it is exactly
+one of your `allowed_commands`, and a capture-fed write to a runs-code-later
+file is denied outside the worktree but allowed inside it (the autonomous
+tier allows worktree writes) — the same as the model's own call. The gate
+also enforces the network case itself: `check_preapproved` still prompts
+for a `Network` request once the session is flagged.
 
 **Unattended runs.** Under `--auto` only a playbook marked
 `unattended = true` runs. Its command steps must still be exactly one of
@@ -565,6 +576,17 @@ coder's config directory, which is always in the effective `deny_paths`:
 the agent's file tools can't write one.
 
 **Known limits.** A cancel during a step's retry wait takes effect after
-that wait (no tool starts after the cancel). A run's file edits don't
-trigger `--auto`'s enforced verification or its batch rollback; each step
-that changes files is checkpointed like any other call.
+that wait (no tool starts after the cancel).
+
+**A run's edits in the agent loop.** `playbook_run` itself is not
+checkpointed, but each of its steps is dispatched (and checkpointed) on its
+own, and the executor reports what they did (`take_playbook_effects`).
+The loop counts a successful edit step (`write_file`, `edit_file`,
+`patch_file`, `delete_file`, `move_file`) as an edit: enforced
+verification runs before the model can finish, and under `--auto` the
+rewind target is the worktree before the run's first checkpointed step. A
+successful run with checkpointed steps joins its response's batch (and
+anchors it when first): a later failing call rolls the run back with the
+rest, and the rollback notice names it (`playbook <name>`). A run that
+fails itself keeps its partial changes unless a rollback anchored before it
+undoes them, which then names it too.

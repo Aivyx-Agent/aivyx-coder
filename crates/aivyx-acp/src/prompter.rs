@@ -124,7 +124,13 @@ fn pending_tool_call(
                 // Routes through `ToolCallContent`'s blanket
                 // `From<T: Into<ContentBlock>>` impl — `Content` itself has
                 // no `From<String>`, so this must target the enum level.
-                let content: ToolCallContent = aivyx_sandbox::escape_invisible(preview).into();
+                let text = aivyx_sandbox::escape_invisible(preview);
+                // A playbook's plan is the one thing the operator approves
+                // the whole run on: as a code block, a Markdown-rendering
+                // editor shows it as written (no hidden comments, links or
+                // emphasis).
+                let text = if request.tool_name == "playbook_run" { fenced(&text) } else { text };
+                let content: ToolCallContent = text.into();
                 vec![content]
             }
             None => Vec::new(),
@@ -163,6 +169,18 @@ fn pending_tool_call(
         .content(content)
         .raw_input(raw_input(request));
     ToolCallUpdate::new(call_id.to_string(), fields)
+}
+
+/// `text` as a Markdown fenced code block whose fence is longer than any
+/// backtick run inside it, so nothing in `text` can close it early.
+fn fenced(text: &str) -> String {
+    let longest = text
+        .split(|c| c != '`')
+        .map(str::len)
+        .max()
+        .unwrap_or(0);
+    let fence = "`".repeat(longest.max(2) + 1);
+    format!("{fence}text\n{text}\n{fence}")
 }
 
 #[cfg(test)]
@@ -405,6 +423,54 @@ mod tests {
         };
         assert_eq!(diff.old_text.as_deref(), Some("old\n"));
         assert_eq!(diff.new_text, "new\n");
+    }
+
+    fn playbook_request(plan: &str) -> PermissionRequest {
+        PermissionRequest {
+            tool_name: "playbook_run".to_string(),
+            action: ActionKind::Execute,
+            target: PermissionTarget::Other("playbook hi".to_string()),
+            arguments_preview: serde_json::json!({ "name": "hi" }),
+            preview: Some(plan.to_string()),
+            diff: None,
+        }
+    }
+
+    /// Every string in the request's tool-call content, as sent.
+    fn content_texts(acp: &RequestPermissionRequest) -> Vec<String> {
+        fn walk(v: &serde_json::Value, out: &mut Vec<String>) {
+            match v {
+                serde_json::Value::String(s) => out.push(s.clone()),
+                serde_json::Value::Array(a) => a.iter().for_each(|v| walk(v, out)),
+                serde_json::Value::Object(o) => o.values().for_each(|v| walk(v, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        let content = serde_json::to_value(&acp.tool_call.fields.content).unwrap();
+        walk(&content, &mut out);
+        out
+    }
+
+    #[test]
+    fn a_playbook_plan_is_sent_as_a_fenced_code_block() {
+        let plan = "Run playbook hi\n1. run_shell <!-- hidden --> [x](http://h)";
+        let acp = permission_request_to_acp(sid(), &playbook_request(plan), "call-1");
+        let texts = content_texts(&acp);
+        let text = texts.iter().find(|t| t.contains("Run playbook hi")).expect("no plan");
+        assert_eq!(text, &format!("```text\n{plan}\n```"), "{text}");
+    }
+
+    #[test]
+    fn a_fence_inside_a_playbook_plan_cannot_close_the_block() {
+        let plan = "1. run_shell echo\n```\n**not code**\n````x";
+        let acp = permission_request_to_acp(sid(), &playbook_request(plan), "call-1");
+        let texts = content_texts(&acp);
+        let text = texts.iter().find(|t| t.contains("run_shell")).expect("no plan");
+        // The fence is longer than any backtick run inside.
+        assert!(text.starts_with("`````text\n"), "{text}");
+        assert!(text.ends_with("\n`````"), "{text}");
+        assert!(text.contains(plan), "{text}");
     }
 
     #[test]
