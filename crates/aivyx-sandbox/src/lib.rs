@@ -29,7 +29,7 @@ pub use aivyx_confine::{
 #[cfg(all(feature = "sandbox-backend", target_os = "linux"))]
 pub use aivyx_confine::LandlockConfiner;
 pub use aivyx_injection_guard::{InjectionFinding, InjectionTaint, scan_for_injection_markers};
-pub use confirmation::ConfirmationGate;
+pub use confirmation::{ConfirmationGate, injection_pause_denial};
 
 /// The session IPC variables `LandlockConfiner` removes from every
 /// confined command — a copy of `aivyx-confine`'s own `SCRUBBED_ENV_VARS`,

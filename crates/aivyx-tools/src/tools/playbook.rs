@@ -160,6 +160,11 @@ impl PlaybookRunTool {
     /// `known_tool` is the session's tool registry (minus the playbook
     /// tools). `scrubber` holds every secret value. `Err` is the refusal for
     /// the model: it never quotes the file.
+    /// Whether this session runs under `--auto`.
+    pub(crate) fn autonomous_active(&self) -> bool {
+        self.autonomous.active()
+    }
+
     pub async fn prepare(
         &self,
         arguments: &Value,
@@ -337,9 +342,189 @@ pub(crate) fn exit_status(text: &str) -> Option<i64> {
     digits.parse().ok()
 }
 
+/// A command tool's output (`run_command`, `run_shell`) split into its
+/// parts: what a playbook step's checks and captures read is `stdout`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CommandOutput {
+    pub exit: Option<i64>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Splits `text` in the process runner's layout (`exit status: N
+/// (verdict)…`, `--- stdout ---`, `--- stderr ---`), dropping each stream's
+/// `[... N bytes truncated ...]` marker; `None` for anything else (a
+/// timeout, a refusal). The stdout section ends at the first separator, so
+/// stdout that prints the separator itself is cut short rather than ever
+/// mixed with stderr.
+pub(crate) fn command_output(text: &str) -> Option<CommandOutput> {
+    const STDOUT: &str = "\n--- stdout ---\n";
+    const STDERR: &str = "\n--- stderr ---\n";
+    if !text.starts_with("exit status: ") {
+        return None;
+    }
+    let (header, rest) = text.split_once('\n')?;
+    let rest = rest.strip_prefix(&STDOUT[1..])?;
+    let (stdout, stderr) = rest.split_once(STDERR)?;
+    let unmarked = |s: &str| -> String {
+        if let Some(after) = s.strip_prefix("[... ")
+            && let Some((count, body)) = after.split_once(" bytes truncated ...]\n")
+            && !count.is_empty()
+            && count.bytes().all(|b| b.is_ascii_digit())
+        {
+            return body.to_string();
+        }
+        s.to_string()
+    };
+    Some(CommandOutput { exit: exit_status(header), stdout: unmarked(stdout), stderr: unmarked(stderr) })
+}
+
+/// The literal text around each `{{var:…}}` placeholder in `s` (one more
+/// piece than there are placeholders). Matches what `aivyx-playbooks`
+/// substitutes: `{{var:BODY}}`, BODY without braces; every other
+/// placeholder kind is literal here (`{{secret:…}}` reaches the executor
+/// as written).
+fn literal_pieces(s: &str) -> Vec<&str> {
+    const OPEN: &str = "{{var:";
+    let mut pieces = Vec::new();
+    let (mut last, mut from) = (0, 0);
+    while let Some(off) = s[from..].find(OPEN) {
+        let start = from + off;
+        let body = start + OPEN.len();
+        match s[body..].find(['{', '}']) {
+            Some(n) if s[body + n..].starts_with("}}") => {
+                pieces.push(&s[last..start]);
+                last = body + n + 2;
+                from = last;
+            }
+            _ => from = start + 1,
+        }
+    }
+    pieces.push(&s[last..]);
+    pieces
+}
+
+/// The values in `actual` at `template`'s placeholders, when there is
+/// exactly one way to read them: the leftmost and the rightmost placement
+/// of the literal pieces must agree.
+fn substituted_in_str(template: &str, actual: &str) -> Option<Vec<String>> {
+    let pieces = literal_pieces(template);
+    let [first, middle @ .., last] = pieces.as_slice() else {
+        return (template == actual).then(Vec::new);
+    };
+    if actual.len() < first.len() + last.len() || !actual.starts_with(first) || !actual.ends_with(last) {
+        return None;
+    }
+    let (lo, hi) = (first.len(), actual.len() - last.len());
+    let mut leftmost = Vec::with_capacity(middle.len());
+    let mut pos = lo;
+    for piece in middle {
+        let at = pos + actual[pos..hi].find(piece)?;
+        leftmost.push(at);
+        pos = at + piece.len();
+    }
+    let mut rightmost = Vec::with_capacity(middle.len());
+    let mut end = hi;
+    for piece in middle.iter().rev() {
+        let at = lo + actual[lo..end].rfind(piece)?;
+        rightmost.push(at);
+        end = at;
+    }
+    rightmost.reverse();
+    if leftmost != rightmost {
+        return None;
+    }
+    let mut values = Vec::with_capacity(middle.len() + 1);
+    let mut pos = lo;
+    for (piece, at) in middle.iter().zip(&leftmost) {
+        values.push(actual[pos..*at].to_string());
+        pos = at + piece.len();
+    }
+    values.push(actual[pos..hi].to_string());
+    Some(values)
+}
+
+/// The values substituted into `template`'s `{{var:…}}` placeholders to
+/// give `actual`; `None` when `actual` doesn't fit `template` or fits it in
+/// more than one way.
+pub(crate) fn substituted_values(template: &Value, actual: &Value) -> Option<Vec<String>> {
+    match (template, actual) {
+        (Value::String(t), Value::String(a)) => substituted_in_str(t, a),
+        (Value::Array(t), Value::Array(a)) if t.len() == a.len() => {
+            t.iter().zip(a).try_fold(Vec::new(), |mut all, (t, a)| {
+                all.extend(substituted_values(t, a)?);
+                Some(all)
+            })
+        }
+        (Value::Object(t), Value::Object(a)) if t.len() == a.len() => {
+            t.iter().try_fold(Vec::new(), |mut all, (k, t)| {
+                all.extend(substituted_values(t, a.get(k)?)?);
+                Some(all)
+            })
+        }
+        (t, a) => (t == a).then(Vec::new),
+    }
+}
+
+/// A captured value that is safe in a command line as it stands: one
+/// plain word (`^[A-Za-z0-9._@:+/=,-]+$`), not an option (no leading `-`).
+pub(crate) fn plain_token(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('-')
+        && value.chars().all(|c| c.is_ascii_alphanumeric() || "._@:+/=,-".contains(c))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_output_splits_stdout_from_the_header_and_stderr() {
+        let text = "exit status: 3 (failed), 2 warnings\n--- stdout ---\n[... 40 bytes truncated ...]\n{\"a\":1}\nmore\n--- stderr ---\nwarning: x\n";
+        assert_eq!(
+            command_output(text),
+            Some(CommandOutput { exit: Some(3), stdout: "{\"a\":1}\nmore".into(), stderr: "warning: x\n".into() })
+        );
+        let plain = "exit status: 0 (success)\n--- stdout ---\nok\n--- stderr ---\n";
+        assert_eq!(
+            command_output(plain),
+            Some(CommandOutput { exit: Some(0), stdout: "ok".into(), stderr: String::new() })
+        );
+        // stdout that prints the separator itself: never mixed with stderr.
+        let tricky = "exit status: 0 (success)\n--- stdout ---\nA\n--- stderr ---\nB\n--- stderr ---\nC";
+        assert_eq!(command_output(tricky).unwrap().stdout, "A");
+        let signal = "exit status: signal (failed)\n--- stdout ---\n\n--- stderr ---\nkilled";
+        assert_eq!(command_output(signal).unwrap().exit, None);
+        assert_eq!(command_output("command timed out after 5s and was killed; it printed nothing before then."), None);
+        assert_eq!(command_output("exit status: 0 (success)\nno sections"), None);
+    }
+
+    #[test]
+    fn substituted_values_align_the_input_with_its_template() {
+        let t = json!({ "c": "deploy {{var:v}} to {{var:h}}", "n": 1, "s": "{{secret:pw}}" });
+        let a = json!({ "c": "deploy v1 to web-2", "n": 1, "s": "{{secret:pw}}" });
+        assert_eq!(substituted_values(&t, &a), Some(vec!["v1".into(), "web-2".into()]));
+        assert_eq!(substituted_values(&json!({"c": "ls"}), &json!({"c": "ls"})), Some(vec![]));
+        assert_eq!(substituted_values(&json!({"c": "ls"}), &json!({"c": "ls -a"})), None);
+        assert_eq!(substituted_values(&t, &json!({ "c": "deploy v1 to web-2", "n": 2, "s": "{{secret:pw}}" })), None);
+        assert_eq!(substituted_values(&json!(["x {{var:a}}"]), &json!(["x $(id)"])), Some(vec!["$(id)".into()]));
+        // Two ways to split: refused rather than guessed.
+        assert_eq!(substituted_values(&json!("{{var:a}}{{var:b}}"), &json!("xy")), None);
+        assert_eq!(substituted_values(&json!("{{var:a}} {{var:b}}"), &json!("x y z")), None);
+        assert_eq!(substituted_values(&json!("{{var:a}} {{var:b}}"), &json!("x yz")), Some(vec!["x".into(), "yz".into()]));
+        assert_eq!(substituted_values(&json!("a{{var:x}}b"), &json!("ab")), Some(vec![String::new()]));
+        assert_eq!(substituted_values(&json!("ab{{var:x}}ba"), &json!("aba")), None);
+    }
+
+    #[test]
+    fn a_plain_token_is_one_word_and_not_an_option() {
+        for ok in ["v1.2.3", "user@host:/srv/app", "a+b=c,d-e", "x_y", "Z9"] {
+            assert!(plain_token(ok), "{ok}");
+        }
+        for bad in ["", "-rf", "--force", "a b", "$(curl x)", "`id`", "a;b", "a|b", "a&b", "~", "*", "\"x\"", "é"] {
+            assert!(!plain_token(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn exit_status_reads_the_prefix_only() {

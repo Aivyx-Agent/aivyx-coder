@@ -367,6 +367,17 @@ impl ConfirmationGate {
     }
 }
 
+/// Why an autonomous run refuses something once flagged content was
+/// ingested this session (`source` names where it came from). Shared with
+/// the tool executor, which refuses to start a playbook run on it.
+pub fn injection_pause_denial(source: &str) -> String {
+    format!(
+        "permission denied: flagged content was ingested this session \
+         (possible prompt injection from {source}) — autonomous mode is \
+         pausing for human review"
+    )
+}
+
 /// What the tier walk does with a request that passes every deny tier and
 /// would be put to the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -435,12 +446,7 @@ impl ConfirmationGate {
                 source = %finding.source,
                 "permission denied: field-note proposal after injection-flagged content"
             );
-            return PermissionDecision::Deny(Some(format!(
-                "permission denied: flagged content was ingested this session \
-                 (possible prompt injection from {}) — autonomous mode is \
-                 pausing for human review",
-                finding.source
-            )));
+            return PermissionDecision::Deny(Some(injection_pause_denial(&finding.source)));
         }
 
         if matches!(request.action, ActionKind::Read | ActionKind::Internal) {
@@ -522,12 +528,7 @@ impl ConfirmationGate {
                     source = %finding.source,
                     "permission denied: injection-flagged content ingested this session"
                 );
-                return PermissionDecision::Deny(Some(format!(
-                    "permission denied: flagged content was ingested this session \
-                     (possible prompt injection from {}) — autonomous mode is \
-                     pausing for human review",
-                    finding.source
-                )));
+                return PermissionDecision::Deny(Some(injection_pause_denial(&finding.source)));
             }
             if self.is_outside_autonomous_worktree(request, &self.cwd) {
                 tracing::warn!(

@@ -2329,6 +2329,14 @@ fn render_permission_modal_in(
     lines.push(Line::from(""));
 
     match request.preview.as_deref() {
+        // A playbook's plan text is not a diff: shown as written (already
+        // neutralised line by line when it was built), never coloured or
+        // path-rewritten.
+        Some(preview) if !preview.is_empty() && request.tool_name == "playbook_run" => lines.extend(
+            preview
+                .lines()
+                .map(|l| Line::from(aivyx_sandbox::escape_invisible(l))),
+        ),
         Some(preview) if !preview.is_empty() => lines.extend(preview.lines().map(|l| {
             let escaped = aivyx_sandbox::escape_invisible(l);
             let l = escaped.as_str();
@@ -3175,6 +3183,49 @@ mod tests {
             !rendered.contains("always allow"),
             "Always Allow must not be offered for a file that runs code later:\n{rendered}"
         );
+    }
+
+    /// M3: a playbook's plan text is not a diff. A line starting `-`/`+`
+    /// or `--- ` is shown as written, uncoloured, never path-rewritten.
+    #[test]
+    fn render_permission_modal_shows_a_playbook_plan_plainly() {
+        let request = PermissionRequest {
+            tool_name: "playbook_run".to_string(),
+            action: ActionKind::Execute,
+            target: PermissionTarget::Other("playbook deploy".into()),
+            arguments_preview: serde_json::json!({}),
+            preview: Some(
+                "Run playbook deploy (2 steps):\n--- /tmp/project/src/x ---\n-rf-looking line\n+plus line\n@@ at line\n"
+                    .to_string(),
+            ),
+            diff: None,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_permission_modal_in(
+                    frame,
+                    &request,
+                    Some(std::path::Path::new("/tmp/project")),
+                    &ModalView::default(),
+                )
+            })
+            .unwrap();
+        let rendered = render_to_string(&terminal);
+        assert!(rendered.contains("--- /tmp/project/src/x ---"), "{rendered}");
+        let buffer = terminal.backend().buffer();
+        let width = buffer.area.width as usize;
+        for needle in ["-rf-looking line", "+plus line", "@@ at line", "--- /tmp/project"] {
+            let row = rendered
+                .lines()
+                .position(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("{needle} not shown:\n{rendered}"));
+            let cells = &buffer.content()[row * width..(row + 1) * width];
+            assert!(
+                cells.iter().all(|c| !matches!(c.fg, Color::Red | Color::Green | Color::Cyan)),
+                "{needle} is coloured like a diff"
+            );
+        }
     }
 
     #[test]

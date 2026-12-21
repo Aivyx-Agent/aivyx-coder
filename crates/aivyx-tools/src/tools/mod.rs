@@ -60,7 +60,7 @@ pub use playbook::{
     PLAYBOOK_LIST, PLAYBOOK_RUN, PlaybookListTool, PlaybookNotes, PlaybookRunTool, PlaybookSource,
     PlaybookSummary, PreparedRun, approval_text, is_playbook_tool,
 };
-pub(crate) use playbook::exit_status;
+pub(crate) use playbook::{command_output, exit_status, plain_token, substituted_values};
 pub use read_file::ReadFileTool;
 pub use remember_preference::RememberPreferenceTool;
 pub use repl::{

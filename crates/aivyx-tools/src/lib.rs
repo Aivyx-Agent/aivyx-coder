@@ -352,8 +352,9 @@ pub(crate) enum GateMode {
     Normal,
     /// One step of an approved playbook run. `capture_fed`: the step's
     /// input is not one the plan text showed verbatim (a captured value
-    /// was substituted into it).
-    Step { capture_fed: bool },
+    /// was substituted into it). `capture_not_plain`: some value
+    /// substituted into it is not a plain token (or couldn't be told).
+    Step { capture_fed: bool, capture_not_plain: bool },
 }
 
 pub type SecretNotes = Arc<dyn Fn() -> Option<String> + Send + Sync>;
@@ -934,7 +935,9 @@ impl ToolExecutor {
         use aivyx_sandbox::PermissionDecision;
         let ask = match mode {
             GateMode::Normal => true,
-            GateMode::Step { capture_fed } => self.step_needs_prompt(&permission_request, capture_fed),
+            GateMode::Step { capture_fed, capture_not_plain } => {
+                self.step_needs_prompt(&permission_request, capture_fed, capture_not_plain)
+            }
         };
         let decision = if ask {
             aivyx_sandbox::CURRENT_TOOL_CALL_ID
@@ -1042,11 +1045,23 @@ impl ToolExecutor {
     /// injection (by now, including by an earlier step of this run), or
     /// with no taint wired at all (fail closed); (b) an input the plan did
     /// not show verbatim (a captured value was substituted in) aimed at a
-    /// file that runs code later. Every deny tier applies either way.
-    fn step_needs_prompt(&self, request: &PermissionRequest, capture_fed: bool) -> bool {
+    /// file that runs code later; (c) a command (a `Command` target, an
+    /// `Execute` or an MCP tool call) once the session is flagged; (d) a
+    /// command fed a captured value that is not a plain token (or whose
+    /// values couldn't be told apart). Every deny tier applies either way.
+    fn step_needs_prompt(
+        &self,
+        request: &PermissionRequest,
+        capture_fed: bool,
+        capture_not_plain: bool,
+    ) -> bool {
         let tainted = self.injection_taint.as_ref().is_none_or(|t| t.current().is_some());
+        let command = matches!(request.action, ActionKind::Execute | ActionKind::McpTool)
+            || matches!(request.target, PermissionTarget::Command { .. });
         (request.action == ActionKind::Network && tainted)
             || (capture_fed && aivyx_sandbox::runs_code_later_for_request(request).is_some())
+            || (command && tainted)
+            || (command && capture_fed && capture_not_plain)
     }
 
     /// `playbook_run`: plan once, one permission request whose preview is
@@ -1062,6 +1077,14 @@ impl ToolExecutor {
     ) -> Result<ToolOutput, ToolError> {
         if cancellation.is_cancelled() {
             return Ok(ToolOutput::Error("cancelled before the playbook started".to_string()));
+        }
+        // An unattended run that has ingested flagged content is paused for
+        // human review: no run starts, before the file is even read.
+        if runner.autonomous_active()
+            && let Some(finding) =
+                self.injection_taint.as_ref().and_then(aivyx_sandbox::InjectionTaint::current)
+        {
+            return Ok(ToolOutput::Denied(aivyx_sandbox::injection_pause_denial(&finding.source)));
         }
         // Every secret value, for the approval text, the captures and the
         // report. Fails closed: a store that can't be read could hide a
@@ -1103,8 +1126,10 @@ impl ToolExecutor {
             }
         }
         // The approval is bound to the plan it showed: the plan run is the
-        // one object planned above, never re-read. Checked anyway, so a
-        // later change that re-plans can't run something else.
+        // one object planned above, never re-read. Defence in depth: as
+        // written this can't fail (both sides render the same `Plan` with
+        // the same scrubber); it is here so a later change that re-plans
+        // between the prompt and the run can't run something else.
         if prepared.request.preview.as_deref()
             != Some(approval_text(&prepared.plan, &scrubber).as_str())
         {
@@ -1120,9 +1145,11 @@ impl ToolExecutor {
             cancellation: cancellation.clone(),
             parent: call,
             next: std::sync::atomic::AtomicUsize::new(0),
+            stderr: std::sync::Mutex::new(Vec::new()),
         };
         let cancelled = || cancellation.is_cancelled();
-        let report = aivyx_playbooks::run(&prepared.plan, &steps, &scrubber, &cancelled).await;
+        let mut report = aivyx_playbooks::run(&prepared.plan, &steps, &scrubber, &cancelled).await;
+        steps.add_stderr_tails(&mut report, &scrubber);
         let text = scrubber.scrub_str(&report.text());
         Ok(match report.outcome {
             aivyx_playbooks::RunOutcome::Succeeded => ToolOutput::Ok(text),
@@ -1148,6 +1175,40 @@ struct PlaybookSteps<'a> {
     cancellation: CancellationToken,
     parent: &'a ToolCall,
     next: std::sync::atomic::AtomicUsize,
+    /// Per call, in order (retries included): a command step's stderr,
+    /// which its checks and captures never see.
+    stderr: std::sync::Mutex<Vec<Option<String>>>,
+}
+
+impl PlaybookSteps<'_> {
+    /// A failed command step's report shows the end of its stderr after
+    /// the end of its stdout (still the last `OUTPUT_TAIL_BYTES`), so it
+    /// says why. Calls map to steps by their attempt counts.
+    fn add_stderr_tails(&self, report: &mut aivyx_playbooks::Report, scrubber: &aivyx_secrets::Scrubber) {
+        let stderr = std::mem::take(
+            &mut *self.stderr.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        let mut calls = stderr.into_iter();
+        for step in &mut report.steps {
+            let last = calls.by_ref().take(step.attempts as usize).last().flatten();
+            if step.passed {
+                continue;
+            }
+            if let Some(err) = last.filter(|e| !e.trim().is_empty()) {
+                let both = format!("{}\n--- stderr ---\n{}", step.output_tail, scrubber.scrub_str(&err));
+                step.output_tail = tail_bytes(&both, aivyx_playbooks::OUTPUT_TAIL_BYTES);
+            }
+        }
+    }
+}
+
+/// The last `max` bytes of `s`, on a character boundary.
+fn tail_bytes(s: &str, max: usize) -> String {
+    let mut start = s.len().saturating_sub(max);
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    s[start..].to_string()
 }
 
 #[async_trait]
@@ -1163,12 +1224,22 @@ impl aivyx_playbooks::StepExecutor for PlaybookSteps<'_> {
             return fail("a playbook cannot start another playbook");
         }
         // Not capture-fed when the plan text showed this exact call: a
-        // step without `{{var:…}}` arrives as planned.
-        let capture_fed = !self
-            .plan
-            .steps
-            .iter()
-            .any(|p| p.step.tool == tool && p.step.input == input);
+        // step without `{{var:…}}` arrives as planned. Otherwise the values
+        // substituted in are read back by aligning the input with every
+        // planned template for this tool; any non-plain value, or an input
+        // that fits no template unambiguously, counts as not plain.
+        let (mut capture_fed, mut fits, mut not_plain) = (true, false, false);
+        for planned in self.plan.steps.iter().filter(|p| p.step.tool == tool) {
+            match tools::substituted_values(&planned.step.input, &input) {
+                Some(values) if values.is_empty() => capture_fed = false,
+                Some(values) => {
+                    fits = true;
+                    not_plain |= !values.iter().all(|v| tools::plain_token(v));
+                }
+                None => {}
+            }
+        }
+        let capture_not_plain = !fits || not_plain;
         let n = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let call = ToolCall {
             id: aivyx_types::ToolCallId(format!("{}.step{n}", self.parent.id.0)),
@@ -1178,7 +1249,12 @@ impl aivyx_playbooks::StepExecutor for PlaybookSteps<'_> {
         };
         let output = self
             .executor
-            .dispatch_inner_with(&call, self.cwd, self.cancellation.clone(), GateMode::Step { capture_fed })
+            .dispatch_inner_with(
+                &call,
+                self.cwd,
+                self.cancellation.clone(),
+                GateMode::Step { capture_fed, capture_not_plain },
+            )
             .await
             .unwrap_or_else(|err| ToolOutput::Error(err.to_string()));
         // A step's images are not shown to anyone.
@@ -1195,7 +1271,20 @@ impl aivyx_playbooks::StepExecutor for PlaybookSteps<'_> {
         {
             taint.flag(finding);
         }
-        aivyx_playbooks::StepOutcome { ok, exit: if ok { tools::exit_status(&text) } else { None }, text }
+        // A command step's checks and captures read its stdout: not the
+        // `exit status` header (that is `exit`), not stderr (kept for the
+        // report of a failed step).
+        let command = if ok && matches!(tool, "run_command" | "run_shell") {
+            tools::command_output(&text)
+        } else {
+            None
+        };
+        let (exit, text, stderr) = match command {
+            Some(c) => (c.exit, c.stdout, Some(c.stderr)),
+            None => (if ok { tools::exit_status(&text) } else { None }, text, None),
+        };
+        self.stderr.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(stderr);
+        aivyx_playbooks::StepOutcome { ok, exit, text }
     }
 }
 
