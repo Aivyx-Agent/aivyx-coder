@@ -84,10 +84,10 @@ giving it a pty) or with stdin from `/dev/null`.
       write-then-run warning for step 3 ("that text will run without a
       prompt") and the loose-capture warning for steps 4 and 5 (the MCP
       step counts as a command step); "ready to run", exit 0.
-- [ ] TUI: `/playbook run` modal, plan-mode refusal, `/undo` of a run, and
-      Ctrl+C mid-run — for the user.
-- [ ] ACP: `/playbook run` through the editor's permission prompt — for the
-      user.
+- [x] TUI: `/playbook run` modal, plan-mode refusal, `/undo` of a run, and
+      Ctrl+C mid-run — passed by the operator, 2026-12-22.
+- [x] ACP: `/playbook run` through the editor's permission prompt — for the
+      user: passed by the operator, 2026-12-22.
 
 No bugs found. One doc fix came out of it (the taint step above: the
 "normal per-step check" still allows an exact `allowed_commands` entry,
