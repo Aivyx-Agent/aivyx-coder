@@ -488,3 +488,83 @@ directories where the platform and environment actually put them
 `~/.config/aivyx-coder` and `~/.local/state/aivyx-coder` defaults. Commands
 are confined by Landlock on Linux (writes only under the project); on macOS
 there is no OS confinement, so an approved command could still write it.
+
+## Playbooks
+
+A playbook is a fixed, checked sequence of tool calls that runs with no
+model deciding the next step. Day-to-day use is in
+[Playbooks](../guide/19-playbooks.md); this section is the security
+contract.
+
+**One approval per run.** Starting a run (`playbook_run`, `/playbook run`,
+`aivyx-coder playbook run`) is one permission request whose text is the
+whole plan: every step's tool and input with params filled in, secrets as
+handles, and each `{{var:…}}` with the pattern it must match. The approval
+is bound to that plan: the plan that runs is the one object that was shown,
+never re-read from the file. A run is never "always allowed" (an
+always-allow answer is forgotten at once). Plan mode refuses a run and
+doesn't offer `playbook_run`. Delegated sub-agents, specialist teams and the
+MCP server get no playbook tools, and a playbook can't start another.
+
+**Every step goes through the gate's deny tiers.** Each step is an ordinary
+dispatch through `PermissionGate::check_preapproved`: `deny_paths`, the
+`.git` metadata guard, `read_only_paths`, plan mode, the autonomous-mode
+tiers (allowed commands only, no MCP tools, the worktree boundary, the
+injection pause) all deny exactly as they would for a model's call. Then
+the sandbox, checkpoints, secret substitution and output scrubbing apply.
+The approval only skips the per-step prompt, and never adds to the
+always-allow cache.
+
+**When a step asks anyway.** A step uses the normal per-step check
+(`PermissionGate::check`, as for a model's call: it prompts interactively
+unless the exact command is in `allowed_commands`, and is denied under
+`--auto`) when:
+
+- the session is flagged for prompt injection (by an earlier tool output,
+  including an earlier step of this run) and the step is a network request
+  or a command (`run_command`, `run_shell`, an MCP tool call);
+- the step's input holds a captured value and its target runs code later
+  (a shell profile, a git hook, …);
+- the step is a command fed a captured value that isn't a plain token
+  (`^[A-Za-z0-9._@:+/=,-]+$`, not starting with `-`).
+
+**Unattended runs.** Under `--auto` only a playbook marked
+`unattended = true` runs. Its command steps must still be exactly one of
+your `[[permissions.allowed_commands]]`: the run's approval is no
+exemption. An `--auto` session that has read injection-flagged content
+starts no run.
+
+**`--yes` is for scripts.** `aivyx-coder playbook run --yes` approves the
+plan without a terminal, so a script can run a playbook. That run is not
+under `--auto`'s limits: any playbook runs (not only `unattended` ones),
+and its command steps need not be in `allowed_commands`. This is intended:
+the person who writes the script approves the plan. A step that must ask on
+its own (the list above) is still refused when there is no terminal.
+
+**Reports.** A command step's checks and captures read its stdout; when the
+step fails, the report adds the end of its stderr. Every output tail is the
+last 2 KB after scrubbing; inputs show secret handles, never values.
+Captured values must be one line, at most 256 characters, unchanged by the
+secret scrubber and free of `{{`, or the step fails.
+
+**Freezing.** A frozen draft holds the calls as the model wrote them, with
+any literal secret value replaced by its handle; if the secrets can't be
+read, nothing is frozen. Drafts are owner-only (`0600`), every check is
+`TODO` (the draft can't run until each is replaced), and a draft is never
+`unattended`. Playbook runs themselves are never frozen.
+
+**`playbook check` warnings are heuristics.** They point at an unattended
+command or MCP step `--auto` will deny, a capture written into a file that
+a later command step runs (that content runs **without a prompt**, since
+the write is an ordinary write — keep capture regexes tight), and a loose
+capture regex feeding a command. A step may still ask when no warning
+fired, and a plain token can still be a whole command or a host name.
+
+**Storage.** Playbooks live in `~/.config/aivyx-coder/playbooks`, inside
+coder's config directory, which is always in the effective `deny_paths`:
+the agent's file tools can't write one.
+
+**Known limits.** A cancel during a step's retry wait takes effect after
+that wait (no tool starts after the cancel). A run's file edits don't
+trigger `--auto`'s enforced verification or its batch rollback; each step
+that changes files is checkpointed like any other call.

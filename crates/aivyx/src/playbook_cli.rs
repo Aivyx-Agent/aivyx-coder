@@ -235,6 +235,10 @@ async fn run_playbook(
         }
     });
     let result = built.agent.run_playbook(name, params, &built.cwd, cancel).await;
+    // The printer ends because dropping the agent drops every `events_tx`
+    // clone (the agent and its collaborators hold the only ones), which
+    // closes the channel. Anything new that keeps a clone alive past this
+    // point would make `playbook run` hang here.
     drop(built.agent);
     let _ = printer.await;
     println!("{}", neutralise_text(&result.text));

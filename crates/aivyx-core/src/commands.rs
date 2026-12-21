@@ -137,7 +137,7 @@ pub const COMMANDS: &[CommandInfo] = &[
         name: "/playbook",
         description: "List your playbooks, run one (`run NAME k=v`), or save the last N tool calls as a draft (`freeze N`)",
         tier: CommandTier::AgentState,
-        args_hint: Some("run NAME | freeze N (optional)"),
+        args_hint: Some("[run NAME k=v | freeze N [NAME]]"),
     },
     CommandInfo {
         name: "/help",

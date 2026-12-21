@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Playbooks: fixed, checked sequences of tool calls in `~/.config/aivyx-coder/playbooks/<name>.toml`, run again exactly as written with no model deciding the next step (the format Aivyx PA uses too, from the shared aivyx-playbooks block). Every step has a check (`exit`, `output_contains`, `output_matches`, `json`, or an explicit `"none"`), with optional retries, `on_fail = "continue"`, params, captures (`{{var:…}}`), field notes and secret handles. Run one with `/playbook run NAME k=v`, `aivyx-coder playbook run NAME k=v` (no model; `--yes` approves the plan for scripts), or the agent's `playbook_run` tool (`playbook_list` lists them). Make one by freezing calls a session already ran (`/playbook freeze N [NAME]`, `aivyx-coder playbook freeze --session … --last N --out NAME`): the draft keeps the inputs as the model wrote them, with any literal secret value replaced by its handle, saved `0600` with every check `TODO` until you write a real one. `aivyx-coder playbook list|show|check` read them; `check` lists the problems that stop a run and warns about an unattended step `--auto` will deny, a captured value written into a file a later command runs, and a loose capture feeding a command. The report shows each step's input (handles, never values), the last 2 KB of its output (scrubbed; a failed command step adds the end of its stderr), its check, captures, retries and time. See the playbooks guide page.
+
+### Security
+
+- Playbooks: one permission prompt per run, showing the whole plan; the approval is bound to that plan and is never "always allowed". Every step still goes through the gate's deny rules (`deny_paths`, the `.git` guard, read-only paths, plan mode, `--auto`'s limits, the injection pause, the worktree boundary), the sandbox, checkpoints and secret scrubbing; only the per-step prompt is skipped. A step is asked about anyway (denied under `--auto`) when the session is flagged for prompt injection and the step is a network request or a command (including MCP tools), when a captured value reaches a file that runs code later, or when a command is fed a captured value that isn't a plain token. Under `--auto` only `unattended = true` playbooks run, their command steps must still be in `[[permissions.allowed_commands]]`, and a session that read flagged content starts no run. Plan mode refuses a run; sub-agents, specialist teams and the MCP server get no playbook tools; the playbooks directory is in the built-in `deny_paths`. `aivyx-coder playbook run --yes` from a script is not under `--auto`'s limits (intended: the script's author approves the plan). Known limits: a cancel during a step's retry wait takes effect after that wait, and a run's file edits don't trigger `--auto`'s enforced verification or batch rollback (each step is checkpointed).
+
 ## [2.4.2] - 2026-12-21
 
 ### Security

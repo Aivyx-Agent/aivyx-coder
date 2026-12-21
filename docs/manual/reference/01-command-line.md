@@ -365,22 +365,28 @@ its report is printed.
 `TODO` or empty check, an unknown or playbook tool, an undeclared param or
 capture, a bad regex, too many steps or retries) and exits non-zero if there
 are any. Then its warnings, which don't stop it: an `unattended` command
-step whose exact command isn't in `[[permissions.allowed_commands]]` (`--auto`
-will deny it), a captured value written into a file a later command step
-runs (it runs without a prompt), and a loose capture (`\S+`, `.+`, `.*`, any
-`json:`) feeding a command (the step will ask). MCP tool names and
-field-note targets are checked when it runs.
+step whose exact command isn't in `[[permissions.allowed_commands]]`, or an
+`unattended` MCP tool step (`--auto` will deny either), a captured value
+written into a file a later command step runs (it runs without a prompt),
+and a loose capture (`\S+`, `.+`, `.*`, any `json:`) feeding a command or
+MCP tool step (the step will ask). Warnings are heuristics: a step may
+still ask when none fired. MCP tool names and field-note targets are
+checked when it runs.
 
 ### `playbook run`
 
 `aivyx-coder playbook run <name> [<param>=<value>...] [--yes]` — runs the
 playbook with no model: builds this project's session (tools,
 `allowed_commands`, deny paths, sandbox, checkpoints), shows the plan on
-stderr and asks once; a step that must ask on its own (after a flagged tool
-output, or a captured value that isn't a plain token in a command) asks
-again. With no terminal the answer is no. `--yes` approves the plan without
-asking. The report goes to stdout; the exit status is non-zero unless the run
-succeeded. Needs a `config.toml`.
+stderr and asks once; every step still goes through the deny rules, and a
+step that must ask on its own (a network or command step after a flagged
+tool output, a captured value aimed at a file that runs code later, or a
+captured value that isn't a plain token in a command) asks again. With no
+terminal the answer is no. `--yes` approves the plan without asking; a run
+started this way, from a script, is not under `--auto`'s limits (any
+playbook, any command its steps name), which is intended. The report goes
+to stdout; the exit status is non-zero unless the run succeeded. Needs a
+`config.toml`.
 
 ### `playbook freeze`
 

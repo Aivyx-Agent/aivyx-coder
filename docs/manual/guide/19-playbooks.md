@@ -97,22 +97,28 @@ them).
 Either way you are asked **once**, for the whole run: the prompt shows the
 plan — every step's tool and input, with params filled in, secrets as
 handles, and each `{{var:…}}` with the pattern it must match. A playbook run
-is never "always allowed". Then each step goes through coder's normal
-path: `deny_paths`, read-only paths, the `.git` guard, plan mode, the
-sandbox, checkpoints, secret substitution and scrubbing all apply to every
-step. The approval only skips the per-step prompt — and not always:
+is never "always allowed", and what runs is exactly the plan you saw.
+Then each step goes through coder's normal path: every deny rule applies
+(`deny_paths`, the `.git` guard, read-only paths, plan mode, and under
+`--auto` its own limits: allowed commands only, no MCP tools, nothing
+outside the project, the pause after flagged content), then the sandbox,
+checkpoints, secret substitution and scrubbing. The approval only skips the
+per-step prompt — and not always. A step gets the normal per-step check
+(what the same call from the model would get: you are asked, unless it is
+exactly one of your `allowed_commands`; under `--auto` it is denied) when:
 
-- after a tool output (in this run or earlier in the session) looked like a
-  prompt injection, every network step and every command step asks again;
-- a step whose input holds a captured value asks when it writes a file that
-  runs code later (a shell profile, a git hook, …);
-- a command step asks when a captured value in it is anything but a plain
-  token (letters, digits and `._@:+/=,-`, not starting with `-`).
+- a tool output (in this run or earlier in the session) looked like a
+  prompt injection, and the step is a network request or a command
+  (`run_command`, `run_shell`, an MCP tool);
+- its input holds a captured value and it writes a file that runs code
+  later (a shell profile, a git hook, …);
+- it is a command fed a captured value that is anything but a plain token
+  (letters, digits and `._@:+/=,-`, not starting with `-`).
 
 The report says, for each step, its input (handles, never values), the end
 of its output (the last 2 KB, scrubbed), the check result, captures, retries
-and time, and where and why the run stopped. Ctrl+C stops the run before the
-next step starts (a step already in its retry wait finishes that wait
+and time, and where and why the run stopped. Ctrl+C stops the run: no tool
+starts after it (a step already in its retry wait finishes that wait
 first). After `/playbook run`, the model is told the outcome with your next
 message, and `/undo` can take the run's changes back like a turn's.
 
@@ -122,14 +128,24 @@ no terminal it can't ask, so the run is refused; `--yes` approves the plan
 without asking (for scripts), but a step that must ask on its own is still
 refused there. It exits non-zero unless the run succeeded.
 
+A script that runs `playbook run --yes` is **not** under `--auto`'s limits:
+any playbook runs, `unattended` or not, and its command steps need not be in
+`allowed_commands`. That is intended — whoever writes the script approves
+the plan — but treat such a script like any other script that runs
+commands.
+
 ### Plan mode, `--auto`, and who gets the tools
 
 - Plan mode refuses a run, and doesn't offer `playbook_run`.
 - An `--auto` run may only run a playbook marked `unattended = true`. Its
   steps still follow `--auto`'s rules: a command runs only if it is exactly
-  one of your `[[permissions.allowed_commands]]`, and a step that would ask
-  fails (no one is there to answer). An `--auto` run that has read flagged
+  one of your `[[permissions.allowed_commands]]` (the run's approval is no
+  exemption), an MCP tool step is denied, and a step that would ask fails
+  (no one is there to answer). An `--auto` run that has read flagged
   content starts no playbook.
+- A run's file edits don't trigger `--auto`'s enforced verification or its
+  batch rollback; each step that changes files is checkpointed like any
+  other call.
 - Delegated sub-agents, specialist teams and the MCP server get no playbook
   tools.
 
@@ -167,16 +183,29 @@ aivyx-coder playbook check NAME     problems and warnings
 
 **Problems** stop a playbook running (and `check` exits non-zero): a `TODO`
 or empty check, an unknown tool, a param or capture that isn't declared, a
-bad regex, too many steps or retries. **Warnings** don't:
+bad regex, too many steps or retries. **Warnings** don't. They are
+heuristics: a step may still ask when no warning fired. MCP tool steps
+count as command steps here.
 
 - an `unattended` command step whose exact command isn't in
-  `[[permissions.allowed_commands]]` — `--auto` will deny it;
+  `[[permissions.allowed_commands]]`, or an `unattended` MCP tool step —
+  `--auto` will deny it;
 - a captured value written into a file that a later command step runs
   (`write_file deploy.sh` with `{{var:…}}`, then `sh deploy.sh`) — that text
   runs **without a prompt**, since the write itself is an ordinary write;
 - a capture whose regex can hold spaces or shell syntax (`\S+`, `.+`, `.*`,
   any `json:` capture) feeding a command — the step will ask, and fail under
   `--auto`.
+
+For example:
+
+```text
+$ aivyx-coder playbook check writerun
+writerun is ready to run.
+warning: step 3: runs deploy/tag.sh, which step 2 writes with captured text ({{var:v}}): that text will run without a prompt. Keep those captures' regexes tight (a plain token can still be a whole command or host)
+warning: step 4: runs a command with {{var:v}}, which step 1 captures with "regex:(.+)": that can hold spaces or shell syntax, so this step will ask before it runs (and fail under --auto). Tighten the capture to a plain token, e.g. "regex:id=([A-Za-z0-9._-]+)"
+(MCP tool names and field-note targets are checked when it runs.)
+```
 
 Keep captures tight: `"regex:^([0-9a-f]{12})$"`, not `"regex:(\\S+)"`. Even a
 plain token can be a whole command or host name, so capture only what the

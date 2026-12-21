@@ -295,7 +295,8 @@ fn names_path(text: &str, path: &str) -> bool {
 
 /// What `aivyx-coder playbook check` points out that doesn't stop a run
 /// (problems do): an unattended command step `--auto` will deny (its exact
-/// command isn't in `allowed_commands`), a captured value written into a
+/// command isn't in `allowed_commands`, or it is an MCP tool call, which
+/// `--auto` always denies), a captured value written into a
 /// file a later command step runs (it runs without a prompt), and a loose
 /// capture fed into a command (the step will ask). Unneutralised: the
 /// caller prints them neutralised.
@@ -307,8 +308,17 @@ pub fn warnings(pb: &Playbook, allowed: &[aivyx_config::AllowedCommand]) -> Vec<
     let mut written: Vec<(usize, String, Vec<String>)> = Vec::new();
     for (i, step) in pb.steps.iter().enumerate() {
         let n = i + 1;
-        let command = COMMAND_TOOLS.contains(&step.tool.as_str());
-        if command && pb.unattended {
+        let mcp = step.tool.starts_with("mcp__");
+        // An MCP tool call is a command for these rules, as it is for the
+        // step loop (`step_needs_prompt`).
+        let command = COMMAND_TOOLS.contains(&step.tool.as_str()) || mcp;
+        if mcp && pb.unattended {
+            out.push(format!(
+                "step {n}: unattended, but it calls the MCP tool {}, and --auto denies \
+                 every MCP tool call",
+                step.tool
+            ));
+        } else if command && pb.unattended {
             let line = step.input.get("command").and_then(serde_json::Value::as_str);
             let allowed_here = match (step.tool.as_str(), line) {
                 ("run_command", Some(name)) => allowed.iter().any(|c| c.name == name),
@@ -634,6 +644,37 @@ check = "none"
         // Not unattended: no such warning.
         let attended = text.replace("unattended = true", "unattended = false");
         assert!(warnings(&parse(&attended), &allow).is_empty());
+    }
+
+    #[test]
+    fn mcp_steps_count_as_command_steps() {
+        let text = r#"
+name = "w"
+unattended = true
+
+[[step]]
+tool = "read_file"
+input = { path = "VERSION" }
+check = "none"
+capture = { v = "regex:v=(.+)" }
+
+[[step]]
+tool = "mcp__deploy__release"
+input = { version = "{{var:v}}" }
+check = "none"
+"#;
+        let w = warnings(&parse(text), &[]);
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(
+            w[0].starts_with("step 2:") && w[0].contains("mcp__deploy__release") && w[0].contains("--auto"),
+            "{w:?}"
+        );
+        assert!(w[1].starts_with("step 2:") && w[1].contains("Tighten"), "{w:?}");
+        // Attended, with a tight capture: no warning.
+        let quiet = text
+            .replace("unattended = true", "unattended = false")
+            .replace("regex:v=(.+)", "regex:v=([0-9.]+)");
+        assert!(warnings(&parse(&quiet), &[]).is_empty());
     }
 
     #[test]

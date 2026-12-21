@@ -82,6 +82,10 @@ and command waits for your approval (`y` to allow).
   ways, Docker.
   [Editor integration](docs/manual/guide/12-editor-integration.md) ·
   [MCP](docs/manual/guide/13-mcp.md) · [Containers](docs/manual/guide/14-docker.md)
+- **Repeats a job exactly** — freeze the tool calls a session made into a
+  playbook, add a check to each step, and run it again with no model: one
+  approval for the whole plan, every step still through the safety checks.
+  [Playbooks](docs/manual/guide/19-playbooks.md)
 - **Takes on a specialty** — signed packs add instructions, skills, a team
   and MCP servers for one kind of work, switched on per project.
   [Packs](docs/manual/guide/16-packs.md)

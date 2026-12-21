@@ -125,9 +125,10 @@ set it says field notes are unavailable. See
 `/playbook` lists your playbooks: each one's name, `(unattended)` if it is
 marked so, its description and whether it is ready (or how many problems
 `aivyx-coder playbook check NAME` will name). `/playbook run NAME
-[param=value ...]` runs one with no model: you approve its plan once, then
-every step goes through the normal checks (deny paths, plan mode, sandbox,
-checkpoints, secrets); the report appears in the transcript, the model is
+[param=value ...]` runs one with no model: you approve its plan once (never
+"always"), then every step goes through the normal checks (deny paths, plan
+mode, sandbox, checkpoints, secrets), and a step that must ask on its own
+still asks; the report appears in the transcript, the model is
 told the outcome with your next message, and `/undo` takes the run back like
 a turn. A value can't contain a space here; use the CLI for that.
 `/playbook freeze N [NAME]` saves the last N tool calls this session ran as
