@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-22
+
 ### Added
 
 - Playbooks: fixed, checked sequences of tool calls in `~/.config/aivyx-coder/playbooks/<name>.toml`, run again exactly as written with no model deciding the next step (the format Aivyx PA uses too, from the shared aivyx-playbooks block). Every step has a check (`exit`, `output_contains`, `output_matches`, `json`, or an explicit `"none"`), with optional retries, `on_fail = "continue"`, params, captures (`{{var:…}}`), field notes and secret handles. Run one with `/playbook run NAME k=v`, `aivyx-coder playbook run NAME k=v` (no model; `--yes` approves the plan for scripts), or the agent's `playbook_run` tool (`playbook_list` lists them). Make one by freezing calls a session already ran (`/playbook freeze N [NAME]`, `aivyx-coder playbook freeze --session … --last N --out NAME`): the draft keeps the inputs as the model wrote them, with any literal secret value replaced by its handle, saved `0600` with every check `TODO` until you write a real one. `aivyx-coder playbook list|show|check` read them; `check` lists the problems that stop a run and warns about an unattended step `--auto` will deny, a captured value written into a file a later command runs, and a loose capture feeding a command. The report shows each step's input (handles, never values), the last 2 KB of its output (scrubbed; a failed command step adds the end of its stderr), its check, captures, retries and time. See the playbooks guide page.
