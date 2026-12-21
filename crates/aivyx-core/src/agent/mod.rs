@@ -28,6 +28,7 @@ use crate::undo::TurnMark;
 mod change_commands;
 mod progress_check;
 use progress_check::kept_edits_notice;
+mod playbook_commands;
 mod session_commands;
 mod test_command;
 #[cfg(test)]
@@ -249,6 +250,9 @@ pub struct Agent {
     /// targets this project is granted, and the secrets values are checked
     /// against. `None` = no grant, so nothing to review.
     field_notes: Option<crate::notes_command::FieldNotesAccess>,
+    /// The operator's playbooks, for `/playbook` (list, run, freeze).
+    /// `None` where the session has none (delegates, specialists).
+    playbooks: Option<crate::playbook_command::PlaybookAccess>,
     /// Field notes are off for this run (`AIVYX_CODER_NO_FIELD_NOTES`, set
     /// for a worker another program spawned): `/notes` says so.
     field_notes_off: bool,
@@ -621,6 +625,7 @@ impl Agent {
             executor,
             secret_store: None,
             field_notes: None,
+            playbooks: None,
             field_notes_off: false,
             system_prompt: system_prompt.into(),
             plan_mode_system_prompt: None,
@@ -1114,6 +1119,11 @@ impl Agent {
     /// Wires field notes for `/notes` and the proposal count.
     pub fn set_field_notes(&mut self, access: crate::notes_command::FieldNotesAccess) {
         self.field_notes = Some(access);
+    }
+
+    /// Wires the operator's playbooks for `/playbook`.
+    pub fn set_playbooks(&mut self, access: crate::playbook_command::PlaybookAccess) {
+        self.playbooks = Some(access);
     }
 
     /// Turns field notes off for this run: no `/notes`, no count, no
@@ -2845,6 +2855,18 @@ impl Agent {
             self.emit(AgentEvent::TurnComplete);
             return Ok(());
         }
+        // `/playbook` lists, freezes or runs a playbook directly -- never a
+        // model turn. A run is bracketed for `/undo` like a turn.
+        if let Some(command) = crate::playbook_command::parse(&user_input) {
+            let bracket = matches!(command, crate::playbook_command::PlaybookCommand::Run { .. });
+            let turn_before =
+                if bracket { self.undo_snapshot("turn-start").await } else { None };
+            self.run_playbook_command(command, cwd, cancellation).await;
+            self.record_undoable_turn(turn_before, crate::undo::text_preview(&user_input))
+                .await;
+            self.emit(AgentEvent::TurnComplete);
+            return Ok(());
+        }
         let turn_before = self.undo_snapshot("turn-start").await;
         let turn_preview = crate::undo::text_preview(&user_input);
         if self.first_user_text.is_none() {
@@ -2869,6 +2891,17 @@ impl Agent {
                 },
             },
         };
+        self.record_undoable_turn(turn_before, turn_preview).await;
+        if result.is_ok() || self.session_owns_slot {
+            self.persist();
+            self.session_owns_slot = true;
+        }
+        result
+    }
+
+    /// Records a turn for `/undo` when the worktree changed since
+    /// `turn_before` (the `turn-start` snapshot), and says what changed.
+    async fn record_undoable_turn(&mut self, turn_before: Option<(String, String)>, turn_preview: String) {
         if let Some((before_ref, before_oid)) = turn_before
             && let Some((_, after_oid)) = self.undo_snapshot("turn-end").await
             && let Some(cwd) = self.executor.checkpoint_cwd().map(Path::to_path_buf)
@@ -2887,11 +2920,6 @@ impl Agent {
             self.emit_change_summary(&cwd, &before_oid, &after_oid)
                 .await;
         }
-        if result.is_ok() || self.session_owns_slot {
-            self.persist();
-            self.session_owns_slot = true;
-        }
-        result
     }
 
     /// The [`GeneratedFilter`] for the repository `cwd` is in, built once

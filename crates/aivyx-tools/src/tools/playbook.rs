@@ -257,7 +257,16 @@ pub fn approval_text(plan: &Plan, scrubber: &Scrubber) -> String {
         .join("\n")
 }
 
-fn neutralise_line(line: &str) -> String {
+/// `text` as lines, each through [`neutralise_line`]: what a frontend or
+/// terminal prints from a playbook file or report.
+pub fn neutralise_text(text: &str) -> String {
+    text.lines().map(neutralise_line).collect::<Vec<_>>().join("\n")
+}
+
+/// One line with every control character (except tab) and every
+/// invisible-format character shown as its escape, so it can't rewrite or
+/// hide anything on a terminal.
+pub fn neutralise_line(line: &str) -> String {
     let kept: String = line
         .chars()
         .map(|c| if c.is_control() && c != '\t' { c.escape_default().to_string() } else { c.to_string() })

@@ -29,6 +29,7 @@ looking things up, and a developer part for contributors.
 16. [Packs](guide/16-packs.md)
 17. [Secrets](guide/17-secrets.md)
 18. [Field notes](guide/18-field-notes.md)
+19. [Playbooks](guide/19-playbooks.md)
 
 ## Part 2 — Reference
 

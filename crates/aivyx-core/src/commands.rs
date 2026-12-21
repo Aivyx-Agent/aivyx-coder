@@ -134,6 +134,12 @@ pub const COMMANDS: &[CommandInfo] = &[
         args_hint: Some("[approve N [value] | reject N]"),
     },
     CommandInfo {
+        name: "/playbook",
+        description: "List your playbooks, run one (`run NAME k=v`), or save the last N tool calls as a draft (`freeze N`)",
+        tier: CommandTier::AgentState,
+        args_hint: Some("run NAME | freeze N (optional)"),
+    },
+    CommandInfo {
         name: "/help",
         description: "List available commands",
         tier: CommandTier::FrontendOnly,

@@ -11,6 +11,7 @@ pub mod editor_context;
 mod failing_tests;
 pub mod mission_tools;
 pub mod notes_command;
+pub mod playbook_command;
 pub mod routing_commands;
 pub mod run_facts;
 pub mod secrets_command;

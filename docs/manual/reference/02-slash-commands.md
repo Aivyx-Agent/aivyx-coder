@@ -118,6 +118,23 @@ refused and `/notes` only lists the queue; with `AIVYX_CODER_NO_FIELD_NOTES`
 set it says field notes are unavailable. See
 [Field notes](../guide/18-field-notes.md).
 
+## Playbooks
+
+### `/playbook`
+
+`/playbook` lists your playbooks: each one's name, `(unattended)` if it is
+marked so, its description and whether it is ready (or how many problems
+`aivyx-coder playbook check NAME` will name). `/playbook run NAME
+[param=value ...]` runs one with no model: you approve its plan once, then
+every step goes through the normal checks (deny paths, plan mode, sandbox,
+checkpoints, secrets); the report appears in the transcript, the model is
+told the outcome with your next message, and `/undo` takes the run back like
+a turn. A value can't contain a space here; use the CLI for that.
+`/playbook freeze N [NAME]` saves the last N tool calls this session ran as
+a draft playbook (named `frozen-<date>-<time>` without a NAME), with secret
+values replaced by their handles and every check `TODO`, and shows where it
+went. See [Playbooks](../guide/19-playbooks.md).
+
 ## Bigger moves
 
 ### `/architect`

@@ -756,3 +756,69 @@ async fn an_unsafe_capture_fed_command_is_denied_when_the_user_refuses() {
     assert!(t.contains("stopped: step 2 failed"), "{t}");
     assert_eq!(f.ran(), vec!["fake_cmd"]);
 }
+
+/// Two plain values that fit their template more than one way
+/// (`{{var:a}}-{{var:b}}` from `x-y` and `z`: `x`/`y-z` or `x-y`/`z`) can't
+/// be told apart, so the command asks. The `{{var:a}} {{var:b}}` form of
+/// the same ambiguity always holds a space, which isn't plain anyway.
+#[tokio::test]
+async fn an_ambiguous_capture_fed_command_is_prompted() {
+    for (out, template) in [
+        ("a=x-y b=z", "{{var:a}}-{{var:b}}"),
+        ("a=x b=y z", "{{var:a}} {{var:b}}"),
+    ] {
+        let f = fx(opts()).await;
+        let text_pb = pb(
+            "amb",
+            false,
+            &[
+                step(
+                    "fake_cmd",
+                    &format!("{{ c = {out:?} }}"),
+                    r#"capture = { a = "regex:a=(\\S+)", b = "regex:b=(.+)" }"#,
+                ),
+                step("fake_cmd", &format!("{{ c = {template:?} }}"), ""),
+            ],
+        );
+        f.lib.put("amb", &text_pb);
+        let out = f.run("amb").await;
+        assert!(matches!(out, ToolOutput::Ok(_)), "{template}: {out:?}");
+        assert_eq!(f.prompted(), vec!["playbook_run", "fake_cmd"], "{template}");
+    }
+}
+
+/// Every call the step loop answers records one stderr entry, even one
+/// refused before it starts (cancelled, or a nested playbook), so a failed
+/// step's stderr is read from its own calls.
+#[tokio::test]
+async fn every_step_call_records_its_stderr_slot() {
+    let f = fx(opts()).await;
+    let pb_text = pb("one", false, &[step("fake_cmd", r#"{ c = "x" }"#, "")]);
+    let playbook = Playbook::from_toml(&pb_text, "one").unwrap();
+    let plan = playbook
+        .plan(&[], &std::collections::BTreeMap::new(), &|_, _| None)
+        .unwrap();
+    let parent = ToolCall {
+        id: ToolCallId("p".into()),
+        name: "playbook_run".into(),
+        arguments: json!({}),
+        source: ToolCallSource::Native,
+    };
+    let cancel = CancellationToken::new();
+    let steps = crate::PlaybookSteps {
+        executor: &f.exec,
+        plan: &plan,
+        cwd: f.cwd.path(),
+        cancellation: cancel.clone(),
+        parent: &parent,
+        next: std::sync::atomic::AtomicUsize::new(0),
+        stderr: Mutex::new(Vec::new()),
+    };
+    use aivyx_playbooks::StepExecutor;
+    let nested = steps.execute("playbook_run", json!({})).await;
+    assert!(!nested.ok);
+    cancel.cancel();
+    let cancelled = steps.execute("fake_cmd", json!({ "c": "x" })).await;
+    assert!(!cancelled.ok);
+    assert_eq!(steps.stderr.lock().unwrap().len(), 2);
+}

@@ -13,6 +13,7 @@ directories are the platform's equivalents.
 | The log, including every permission decision | `~/.config/aivyx-coder/aivyx.log` |
 | Installed packs | `~/.config/aivyx-coder/packs/<name>/<version>/` |
 | Which pack each project uses, and the MCP servers you allowed | `~/.config/aivyx-coder/packs/active.toml` (mode `0600`) |
+| Playbooks | `~/.config/aivyx-coder/playbooks/<name>.toml` (frozen drafts are saved mode `0600`) |
 
 ## Per-project state
 

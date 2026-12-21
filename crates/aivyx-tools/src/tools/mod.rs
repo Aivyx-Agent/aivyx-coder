@@ -58,7 +58,7 @@ pub use move_file::MoveFileTool;
 pub use patch_file::PatchFileTool;
 pub use playbook::{
     PLAYBOOK_LIST, PLAYBOOK_RUN, PlaybookListTool, PlaybookNotes, PlaybookRunTool, PlaybookSource,
-    PlaybookSummary, PreparedRun, approval_text, is_playbook_tool,
+    PlaybookSummary, PreparedRun, approval_text, is_playbook_tool, neutralise_line, neutralise_text,
 };
 pub(crate) use playbook::{command_output, exit_status, plain_token, substituted_values};
 pub use read_file::ReadFileTool;

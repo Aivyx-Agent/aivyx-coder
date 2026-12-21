@@ -41,6 +41,16 @@ aivyx-coder pack remove <name>
 aivyx-coder pack use --global
 aivyx-coder pack use --yes
 aivyx-coder pack use <name>
+aivyx-coder playbook check <name>
+aivyx-coder playbook freeze --from <I>
+aivyx-coder playbook freeze --last <N>
+aivyx-coder playbook freeze --out <NAME>
+aivyx-coder playbook freeze --session <SESSION>
+aivyx-coder playbook freeze --to <J>
+aivyx-coder playbook run --yes
+aivyx-coder playbook run <name>
+aivyx-coder playbook run <params>
+aivyx-coder playbook show <name>
 aivyx-coder secret bind --command <COMMAND>
 aivyx-coder secret bind --host <HOST>
 aivyx-coder secret bind --path <PATH>

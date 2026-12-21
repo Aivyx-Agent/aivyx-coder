@@ -134,8 +134,6 @@ impl PlaybookLibrary {
     }
 
     /// The file's text as written.
-    // The `playbook` CLI and freezing (C3) are the callers.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn text(&self, name: &str) -> Result<String, String> {
         self.read_text(name)
     }
@@ -144,8 +142,6 @@ impl PlaybookLibrary {
     /// (a frozen draft's `TODO` checks are expected; `list` reports them).
     /// An existing file is never overwritten. Unix: the file is created
     /// with mode 0600 (a draft holds the calls' inputs).
-    // The `playbook` CLI and freezing (C3) are the callers.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn save_draft(&self, name: &str, toml: &str) -> Result<PathBuf, String> {
         use std::io::Write;
         let path = self.file(name)?;
@@ -184,6 +180,191 @@ impl PlaybookLibrary {
     ) -> Vec<Problem> {
         pb.validate(known_tool, notes_visible)
     }
+}
+
+/// Tools whose step runs a command line.
+const COMMAND_TOOLS: &[&str] = &["run_command", "run_shell"];
+/// Tools whose step writes a file (its `path`).
+const WRITE_TOOLS: &[&str] = &["write_file", "edit_file", "patch_file"];
+
+/// The `sh -c` line an allowed command is pre-approved as (the same
+/// escaping `agent_builder` uses to seed the gate).
+fn shell_form(c: &aivyx_config::AllowedCommand) -> String {
+    let mut line = shell_escape::escape(c.program.as_str().into()).into_owned();
+    for arg in &c.args {
+        line.push(' ');
+        line.push_str(&shell_escape::escape(arg.as_str().into()));
+    }
+    line
+}
+
+/// Whether a character can turn a captured value into more than one word
+/// or into shell syntax: any ASCII character outside a plain token's set
+/// (letters, digits and `._@:+/=,-`). Other letters and digits are fine.
+fn unsafe_ascii(c: char) -> bool {
+    c.is_ascii() && !(c.is_ascii_alphanumeric() || "._@:+/=,-".contains(c))
+}
+
+/// The part of a capture regex whose match is the captured value: group 1,
+/// else the whole pattern.
+fn captured_part(h: &regex_syntax::hir::Hir) -> Option<&regex_syntax::hir::Hir> {
+    use regex_syntax::hir::HirKind;
+    match h.kind() {
+        HirKind::Capture(c) if c.index == 1 => Some(&c.sub),
+        HirKind::Capture(c) => captured_part(&c.sub),
+        HirKind::Repetition(r) => captured_part(&r.sub),
+        HirKind::Concat(v) | HirKind::Alternation(v) => v.iter().find_map(captured_part),
+        _ => None,
+    }
+}
+
+/// Whether `h` can match a character [`unsafe_ascii`] calls unsafe (its
+/// fixed literals are what the author wrote, so only classes count).
+fn can_match_unsafe(h: &regex_syntax::hir::Hir) -> bool {
+    use regex_syntax::hir::{Class, HirKind};
+    match h.kind() {
+        HirKind::Class(Class::Unicode(c)) => c.ranges().iter().any(|r| {
+            (r.start()..=r.end().min('\u{7f}')).any(unsafe_ascii)
+        }),
+        HirKind::Class(Class::Bytes(c)) => c.ranges().iter().any(|r| {
+            (r.start()..=r.end().min(0x7f)).any(|b| unsafe_ascii(b as char))
+        }),
+        HirKind::Repetition(r) => can_match_unsafe(&r.sub),
+        HirKind::Capture(c) => can_match_unsafe(&c.sub),
+        HirKind::Concat(v) | HirKind::Alternation(v) => v.iter().any(can_match_unsafe),
+        _ => false,
+    }
+}
+
+/// Whether a capture spec can hold spaces or shell syntax: a `regex:`
+/// whose captured part can match such a character (or doesn't parse), or a
+/// `json:` capture (any text).
+fn loose_capture(spec: &str) -> bool {
+    match spec.split_once(':') {
+        Some(("regex", r)) => match regex_syntax::parse(r) {
+            Ok(hir) => can_match_unsafe(captured_part(&hir).unwrap_or(&hir)),
+            Err(_) => true,
+        },
+        _ => true,
+    }
+}
+
+/// The `{{var:…}}` names in every string of `v`.
+fn vars_in(v: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    aivyx_playbooks::template::walk_strings(v, &mut |s| {
+        for p in aivyx_playbooks::template::placeholders(s) {
+            if p.kind == aivyx_playbooks::template::Kind::Var && !out.contains(&p.body) {
+                out.push(p.body);
+            }
+        }
+    });
+    out
+}
+
+/// What a command step's text says, for "does it name this file": its
+/// input's strings, plus the program and arguments of the allowed command
+/// a `run_command` step names.
+fn command_text(step: &aivyx_playbooks::Step, allowed: &[aivyx_config::AllowedCommand]) -> String {
+    let mut text = String::new();
+    aivyx_playbooks::template::walk_strings(&step.input, &mut |s| {
+        text.push_str(s);
+        text.push('\n');
+    });
+    if step.tool == "run_command"
+        && let Some(c) = step
+            .input
+            .get("command")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|name| allowed.iter().find(|c| c.name == name))
+    {
+        text.push_str(&shell_form(c));
+    }
+    text
+}
+
+/// Whether `text` names the file `path` (as written, or by its file name).
+fn names_path(text: &str, path: &str) -> bool {
+    let path = path.trim_start_matches("./");
+    if path.is_empty() {
+        return false;
+    }
+    let file = Path::new(path).file_name().and_then(|f| f.to_str()).unwrap_or(path);
+    text.contains(path) || text.contains(file)
+}
+
+/// What `aivyx-coder playbook check` points out that doesn't stop a run
+/// (problems do): an unattended command step `--auto` will deny (its exact
+/// command isn't in `allowed_commands`), a captured value written into a
+/// file a later command step runs (it runs without a prompt), and a loose
+/// capture fed into a command (the step will ask). Unneutralised: the
+/// caller prints them neutralised.
+pub fn warnings(pb: &Playbook, allowed: &[aivyx_config::AllowedCommand]) -> Vec<String> {
+    let mut out = Vec::new();
+    // capture name -> (step, spec)
+    let mut captures: std::collections::BTreeMap<String, (usize, String)> = Default::default();
+    // (writing step, path, the captures written into it)
+    let mut written: Vec<(usize, String, Vec<String>)> = Vec::new();
+    for (i, step) in pb.steps.iter().enumerate() {
+        let n = i + 1;
+        let command = COMMAND_TOOLS.contains(&step.tool.as_str());
+        if command && pb.unattended {
+            let line = step.input.get("command").and_then(serde_json::Value::as_str);
+            let allowed_here = match (step.tool.as_str(), line) {
+                ("run_command", Some(name)) => allowed.iter().any(|c| c.name == name),
+                (_, Some(line)) => allowed.iter().any(|c| shell_form(c) == line),
+                (_, None) => false,
+            };
+            if !allowed_here {
+                out.push(format!(
+                    "step {n}: unattended, but its exact command ({}) is not in \
+                     [[permissions.allowed_commands]], so --auto will deny it",
+                    line.unwrap_or("none given")
+                ));
+            }
+        }
+        if command {
+            for var in vars_in(&step.input) {
+                if let Some((k, spec)) = captures.get(&var)
+                    && loose_capture(spec)
+                {
+                    out.push(format!(
+                        "step {n}: runs a command with {{{{var:{var}}}}}, which step {k} captures \
+                         with {spec:?}: that can hold spaces or shell syntax, so this step will \
+                         ask before it runs (and fail under --auto). Tighten the capture to a \
+                         plain token, e.g. \"regex:id=([A-Za-z0-9._-]+)\""
+                    ));
+                }
+            }
+            let text = command_text(step, allowed);
+            for (w, path, vars) in &written {
+                if names_path(&text, path) {
+                    out.push(format!(
+                        "step {n}: runs {path}, which step {w} writes with captured text \
+                         ({}): that text will run without a prompt. Keep those captures' \
+                         regexes tight (a plain token can still be a whole command or host)",
+                        vars.iter().map(|v| format!("{{{{var:{v}}}}}")).collect::<Vec<_>>().join(", ")
+                    ));
+                }
+            }
+        }
+        if WRITE_TOOLS.contains(&step.tool.as_str())
+            && let Some(path) = step.input.get("path").and_then(serde_json::Value::as_str)
+        {
+            let mut rest = step.input.clone();
+            if let Some(o) = rest.as_object_mut() {
+                o.remove("path");
+            }
+            let vars = vars_in(&rest);
+            if !vars.is_empty() {
+                written.push((n, path.to_string(), vars));
+            }
+        }
+        for (name, spec) in &step.capture {
+            captures.insert(name.clone(), (n, spec.clone()));
+        }
+    }
+    out
 }
 
 /// The playbook tools read the library through this.
@@ -398,6 +579,150 @@ check = "TODO"
         let pb = lib.load("good").unwrap();
         let p = lib.problems(&pb, &|_| true, &|_| false);
         assert!(matches!(p[0], Problem::NoteNotVisible { .. }), "{p:?}");
+    }
+
+    fn allowed(name: &str, program: &str, args: &[&str]) -> aivyx_config::AllowedCommand {
+        aivyx_config::AllowedCommand {
+            name: name.into(),
+            program: program.into(),
+            args: args.iter().map(|a| a.to_string()).collect(),
+            timeout_secs: None,
+            env: Default::default(),
+        }
+    }
+
+    fn parse(text: &str) -> Playbook {
+        Playbook::from_toml(text, "w").unwrap()
+    }
+
+    #[test]
+    fn an_unattended_command_step_outside_allowed_commands_is_warned_about() {
+        let text = r#"
+name = "w"
+unattended = true
+
+[[step]]
+tool = "run_command"
+input = { command = "test" }
+check = { exit = 0 }
+
+[[step]]
+tool = "run_shell"
+input = { command = "cargo test" }
+check = { exit = 0 }
+
+[[step]]
+tool = "run_command"
+input = { command = "deploy" }
+check = { exit = 0 }
+
+[[step]]
+tool = "run_shell"
+input = { command = "rm -rf target" }
+check = { exit = 0 }
+
+[[step]]
+tool = "read_file"
+input = { path = "x" }
+check = "none"
+"#;
+        let allow = [allowed("test", "cargo", &["test"])];
+        let w = warnings(&parse(text), &allow);
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w[0].starts_with("step 3:") && w[0].contains("(deploy)") && w[0].contains("--auto"), "{w:?}");
+        assert!(w[1].starts_with("step 4:") && w[1].contains("rm -rf target"), "{w:?}");
+        // Not unattended: no such warning.
+        let attended = text.replace("unattended = true", "unattended = false");
+        assert!(warnings(&parse(&attended), &allow).is_empty());
+    }
+
+    #[test]
+    fn a_capture_written_into_a_file_a_later_step_runs_is_warned_about() {
+        let text = r#"
+name = "w"
+
+[[step]]
+tool = "run_shell"
+input = { command = "curl -s http://cfg/version" }
+check = { exit = 0 }
+capture = { v = "regex:^([0-9a-f]{12})$" }
+
+[[step]]
+tool = "write_file"
+input = { path = "./deploy.sh", content = "docker pull app:{{var:v}}" }
+check = "none"
+
+[[step]]
+tool = "run_shell"
+input = { command = "sh deploy.sh" }
+check = { exit = 0 }
+"#;
+        let w = warnings(&parse(text), &[]);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].starts_with("step 3:") && w[0].contains("step 2 writes"), "{w:?}");
+        assert!(w[0].contains("{{var:v}}") && w[0].contains("without a prompt"), "{w:?}");
+        // A run_command naming an allowed command that runs the file counts too.
+        let via_allowed = text.replace(
+            "tool = \"run_shell\"\ninput = { command = \"sh deploy.sh\" }",
+            "tool = \"run_command\"\ninput = { command = \"deploy\" }",
+        );
+        let w = warnings(&parse(&via_allowed), &[allowed("deploy", "sh", &["deploy.sh"])]);
+        assert_eq!(w.len(), 1, "{w:?}");
+        // A write of fixed text, or a command that runs something else: none.
+        let fixed = text.replace("app:{{var:v}}", "app:latest");
+        assert!(warnings(&parse(&fixed), &[]).is_empty());
+        let other = text.replace("sh deploy.sh", "sh build.sh");
+        assert!(warnings(&parse(&other), &[]).is_empty());
+    }
+
+    #[test]
+    fn a_loose_capture_fed_into_a_command_is_warned_about() {
+        let pb_with = |spec: &str| {
+            format!(
+                r#"
+name = "w"
+
+[[step]]
+tool = "read_file"
+input = {{ path = "VERSION" }}
+check = "none"
+capture = {{ v = {spec:?} }}
+
+[[step]]
+tool = "run_shell"
+input = {{ command = "git checkout {{{{var:v}}}}" }}
+check = {{ exit = 0 }}
+"#
+            )
+        };
+        for loose in [
+            r"regex:v=(\S+)",
+            "regex:v=(.+)",
+            "regex:(.*)",
+            r"regex:v=([^\n]+)",
+            "regex:v=([a-z ]+)",
+            "json:version",
+        ] {
+            let w = warnings(&parse(&pb_with(loose)), &[]);
+            assert_eq!(w.len(), 1, "{loose}: {w:?}");
+            assert!(w[0].starts_with("step 2:") && w[0].contains("step 1 captures"), "{w:?}");
+            assert!(w[0].contains("Tighten"), "{w:?}");
+        }
+        for tight in [
+            "regex:v=([0-9a-f]{12})",
+            "regex:v=([A-Za-z0-9._-]+)",
+            r"regex:.* v=(\d+)",
+            r"regex:v=(\w+)",
+            "regex:^[0-9]+$",
+        ] {
+            assert!(warnings(&parse(&pb_with(tight)), &[]).is_empty(), "{tight}");
+        }
+        // A loose capture fed into a file write (not a command) is not this warning.
+        let write = pb_with("regex:v=(.+)").replace(
+            "tool = \"run_shell\"\ninput = { command = \"git checkout {{var:v}}\" }",
+            "tool = \"write_file\"\ninput = { path = \"notes.txt\", content = \"{{var:v}}\" }",
+        );
+        assert!(warnings(&parse(&write), &[]).is_empty());
     }
 
     // The playbooks directory must not be writable by the agent's own file

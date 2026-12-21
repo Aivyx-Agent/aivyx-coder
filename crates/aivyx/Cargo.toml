@@ -61,6 +61,9 @@ reqwest = { version = "0.13.4", default-features = false, features = ["json", "s
 serde_json = "1.0.150"
 toml = "1.1.2"
 shell-escape = "0.1.5"
+# What a playbook capture regex can match (`playbook check`'s loose-capture
+# warning); the version regex itself uses.
+regex-syntax = "0.8"
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "signal", "time"] }
 tokio-util = "0.7.18"
 tracing = "0.1.44"

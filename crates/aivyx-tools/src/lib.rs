@@ -65,7 +65,7 @@ pub use tools::{
     ListMcpResourcesTool, LoadSkillTool, McpToolAdapter, MemoryForgetTool, MemoryReadTool,
     MemoryWriteTool, MoveFileTool, PLAYBOOK_LIST, PLAYBOOK_RUN, PatchFileTool, PlaybookListTool,
     PlaybookNotes, PlaybookRunTool, PlaybookSource, PlaybookSummary, PreparedRun, ReadFileTool,
-    ReadMcpResourceTool, approval_text, is_playbook_tool,
+    ReadMcpResourceTool, approval_text, is_playbook_tool, neutralise_line, neutralise_text,
     RememberPreferenceTool, ReplResizeTarget, ReplSendTool, ReplStartTool, ReplStopTool,
     RunCommandTool, RunShellTool, SetTasksTool, SharedReplSession, UpscaleImageTool, WebFetchTool,
     WebSearchTool, WriteFileTool, new_shared_repl_session,
@@ -1214,7 +1214,12 @@ fn tail_bytes(s: &str, max: usize) -> String {
 #[async_trait]
 impl aivyx_playbooks::StepExecutor for PlaybookSteps<'_> {
     async fn execute(&self, tool: &str, input: serde_json::Value) -> aivyx_playbooks::StepOutcome {
-        let fail = |text: &str| aivyx_playbooks::StepOutcome { ok: false, exit: None, text: text.to_string() };
+        // A call refused before it starts still takes its stderr slot, so
+        // the calls keep mapping to steps by their attempt counts.
+        let fail = |text: &str| {
+            self.stderr.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(None);
+            aivyx_playbooks::StepOutcome { ok: false, exit: None, text: text.to_string() }
+        };
         // No step tool starts after a cancel (the crate also checks
         // between steps; this covers a retry).
         if self.cancellation.is_cancelled() {

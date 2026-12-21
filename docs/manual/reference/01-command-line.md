@@ -181,8 +181,10 @@ Print the version and exit.
 `aivyx-coder pack …` manages config packs — see [Packs](../guide/16-packs.md).
 `aivyx-coder secret …` manages secret handles — see
 [Secrets](../guide/17-secrets.md). `aivyx-coder notes …` manages field
-notes — see [Field notes](../guide/18-field-notes.md). None of them starts a
-model or a session, and none creates `config.toml`.
+notes — see [Field notes](../guide/18-field-notes.md). `aivyx-coder playbook …`
+manages playbooks — see [Playbooks](../guide/19-playbooks.md). None of them
+starts a model, and none creates `config.toml`; only `playbook run` builds a
+session (its tools, gate and sandbox), and it never asks the model anything.
 
 ### `pack install`
 
@@ -343,3 +345,49 @@ aivyx-coder or Aivyx PA (at most 1 MiB). It prints what would change (new
 targets with their kind, description and expiry; added and changed facts)
 and asks unless `--yes`. Existing targets keep their kind and description;
 imported facts keep their check and expiry dates.
+
+### `playbook list`
+
+`aivyx-coder playbook list` — every playbook in
+`~/.config/aivyx-coder/playbooks`: its name, `(unattended)` if marked so, the
+first line of its description, and each problem that stops it running (a
+file that doesn't parse shows the parse error).
+
+### `playbook show`
+
+`aivyx-coder playbook show <name>` — prints the file. Control and invisible
+characters are shown as escapes, line by line, as everywhere a playbook or
+its report is printed.
+
+### `playbook check`
+
+`aivyx-coder playbook check <name>` — lists the playbook's problems (a
+`TODO` or empty check, an unknown or playbook tool, an undeclared param or
+capture, a bad regex, too many steps or retries) and exits non-zero if there
+are any. Then its warnings, which don't stop it: an `unattended` command
+step whose exact command isn't in `[[permissions.allowed_commands]]` (`--auto`
+will deny it), a captured value written into a file a later command step
+runs (it runs without a prompt), and a loose capture (`\S+`, `.+`, `.*`, any
+`json:`) feeding a command (the step will ask). MCP tool names and
+field-note targets are checked when it runs.
+
+### `playbook run`
+
+`aivyx-coder playbook run <name> [<param>=<value>...] [--yes]` — runs the
+playbook with no model: builds this project's session (tools,
+`allowed_commands`, deny paths, sandbox, checkpoints), shows the plan on
+stderr and asks once; a step that must ask on its own (after a flagged tool
+output, or a captured value that isn't a plain token in a command) asks
+again. With no terminal the answer is no. `--yes` approves the plan without
+asking. The report goes to stdout; the exit status is non-zero unless the run
+succeeded. Needs a `config.toml`.
+
+### `playbook freeze`
+
+`aivyx-coder playbook freeze --session <n|id> (--last <n> | --from <i> --to
+<j>) --out <name>` — saves tool calls from one of this project's saved
+conversations (its number in `/sessions`, 1 = newest, or its id) as a draft
+playbook `<name>`: the calls that ran, as the model wrote them, with any
+secret value replaced by its handle (refused if your secrets can't be read),
+every check `TODO` and `unattended = false`. Calls are numbered from 1,
+oldest first. Saved owner-only (`0600`), never over an existing playbook.

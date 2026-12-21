@@ -13,6 +13,7 @@ mod headless;
 mod locked_file;
 mod notes_store;
 mod packs;
+mod playbook_cli;
 mod playbooks;
 mod routing;
 mod notes_cli;
@@ -947,6 +948,12 @@ enum Command {
         #[command(subcommand)]
         action: notes_cli::NotesAction,
     },
+    /// Playbooks: fixed, checked sequences of tool calls you can list,
+    /// check, run with no model, or freeze from a session.
+    Playbook {
+        #[command(subcommand)]
+        action: playbook_cli::PlaybookAction,
+    },
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -1317,6 +1324,11 @@ async fn run_main(cli: Cli, headless: bool) -> anyhow::Result<()> {
     // `notes …` talks to the field-notes file only: no model, no session.
     if let Some(Command::Notes { action }) = cli.command {
         return notes_cli::run(action).await;
+    }
+    // `playbook …` reads the playbook files; `run` builds the agent (no
+    // model turn) and never writes config.toml.
+    if let Some(Command::Playbook { action }) = &cli.command {
+        return playbook_cli::run(&cli, action).await;
     }
 
     let run_stop = headless.then(CancellationToken::new);

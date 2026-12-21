@@ -1444,9 +1444,10 @@ pub(crate) async fn build_agent(
 
     // The operator's playbooks: main session only (every non-main
     // registry excludes both tools).
+    let playbook_library = Arc::new(crate::playbooks::PlaybookLibrary::current());
     wire_playbooks(
         &mut registry,
-        Arc::new(crate::playbooks::PlaybookLibrary::current()),
+        Arc::clone(&playbook_library) as Arc<dyn aivyx_tools::PlaybookSource>,
         field_notes.as_ref().map(|f| aivyx_tools::PlaybookNotes {
             store: Arc::clone(&f.access.store),
             visible: f.access.visible.clone(),
@@ -1970,6 +1971,13 @@ pub(crate) async fn build_agent(
     if let Some(store) = secrets_for_commands {
         agent.set_secret_store(store);
     }
+    // `/playbook`: the same library the tools read; drafts are saved
+    // owner-only, never over an existing playbook.
+    let drafts = Arc::clone(&playbook_library);
+    agent.set_playbooks(aivyx_core::playbook_command::PlaybookAccess {
+        source: playbook_library,
+        save_draft: Arc::new(move |name: &str, toml: &str| drafts.save_draft(name, toml)),
+    });
     if let Some(router) = &router {
         agent.set_router(Arc::clone(router));
     }

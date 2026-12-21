@@ -11873,3 +11873,190 @@ mod notes_review {
         assert_eq!((pending[0].target.as_str(), pending[0].key.as_str(), pending[0].cited), ("vm", "address", false));
     }
 }
+
+// ---- /playbook ----
+
+/// A playbook library over in-memory files, for `/playbook`.
+#[derive(Default)]
+struct PlaybookFiles(Mutex<std::collections::HashMap<String, String>>);
+
+impl aivyx_tools::PlaybookSource for PlaybookFiles {
+    fn list(&self) -> Vec<aivyx_tools::PlaybookSummary> {
+        let mut out: Vec<_> = self
+            .0
+            .lock()
+            .unwrap()
+            .keys()
+            .map(|name| aivyx_tools::PlaybookSummary {
+                name: name.clone(),
+                description: "Says hi".into(),
+                unattended: false,
+                problems: 0,
+            })
+            .collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+    fn load(&self, name: &str) -> Result<aivyx_playbooks::Playbook, String> {
+        let files = self.0.lock().unwrap();
+        let text = files.get(name).ok_or("no such file")?;
+        aivyx_playbooks::Playbook::from_toml(text, name).map_err(|e| e.to_string())
+    }
+}
+
+/// `say {text}`: answers `exit status: 0` plus the text.
+struct SayTool;
+
+#[async_trait::async_trait]
+impl Tool for SayTool {
+    fn name(&self) -> &str {
+        "say"
+    }
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition { name: "say".into(), description: "t".into(), parameters_schema: serde_json::json!({}) }
+    }
+    fn needs_checkpoint(&self) -> bool {
+        false
+    }
+    fn permission_request(&self, a: &serde_json::Value, _cwd: &Path) -> Result<PermissionRequest, ToolError> {
+        Ok(PermissionRequest {
+            tool_name: "say".into(),
+            action: ActionKind::Execute,
+            target: PermissionTarget::Command { program: "say".into(), args: vec![a["text"].as_str().unwrap_or("").into()] },
+            arguments_preview: a.clone(),
+            preview: None,
+            diff: None,
+        })
+    }
+    async fn execute(&self, a: serde_json::Value, _ctx: &ToolExecutionContext) -> Result<ToolOutput, ToolError> {
+        Ok(ToolOutput::Ok(format!("exit status: 0 (success)\n{}", a["text"].as_str().unwrap_or(""))))
+    }
+}
+
+type Saved = Arc<Mutex<Vec<(String, String)>>>;
+
+fn playbook_agent(
+    files: &[(&str, &str)],
+) -> (Agent, UnboundedReceiver<AgentEvent>, Arc<MockBackend>, Saved) {
+    let lib = Arc::new(PlaybookFiles::default());
+    for (name, text) in files {
+        lib.0.lock().unwrap().insert(name.to_string(), text.to_string());
+    }
+    let mut registry = ToolRegistry::new();
+    registry.register(Arc::new(SayTool));
+    registry.register(Arc::new(aivyx_tools::PlaybookRunTool::new(
+        Arc::clone(&lib) as Arc<dyn aivyx_tools::PlaybookSource>,
+        None,
+        AutonomousMode::new(),
+    )));
+    let (mut agent, rx, mock) = build_agent(vec![], registry, 10);
+    let saved: Saved = Arc::default();
+    let sink = Arc::clone(&saved);
+    agent.set_playbooks(crate::playbook_command::PlaybookAccess {
+        source: lib,
+        save_draft: Arc::new(move |name: &str, toml: &str| {
+            sink.lock().unwrap().push((name.to_string(), toml.to_string()));
+            Ok(PathBuf::from(format!("/pb/{name}.toml")))
+        }),
+    });
+    (agent, rx, mock, saved)
+}
+
+const SAY_PB: &str = "name = \"hi\"\ndescription = \"Says hi\"\n\n[[step]]\ntool = \"say\"\ninput = { text = \"hello\" }\ncheck = { exit = 0, output_contains = \"hello\" }\n";
+
+#[tokio::test]
+async fn slash_playbook_lists_without_a_model_turn() {
+    let (mut agent, mut rx, mock, _) = playbook_agent(&[("hi", SAY_PB)]);
+    agent.run_turn("/playbook".into(), Path::new("/tmp"), CancellationToken::new()).await.unwrap();
+    let shown = infos(&mut rx).join("\n");
+    assert!(shown.contains("hi  Says hi  ready"), "{shown}");
+    assert!(mock.received.lock().unwrap().is_empty());
+    assert!(agent.history.is_empty());
+}
+
+#[tokio::test]
+async fn slash_playbook_run_runs_through_the_executor_and_tells_the_model() {
+    let (mut agent, mut rx, mock, _) = playbook_agent(&[("hi", SAY_PB)]);
+    agent.run_turn("/playbook run hi".into(), Path::new("/tmp"), CancellationToken::new()).await.unwrap();
+    let shown = infos(&mut rx).join("\n");
+    assert!(shown.contains("Playbook hi succeeded"), "{shown}");
+    assert!(mock.received.lock().unwrap().is_empty(), "no model turn");
+    assert!(agent.history.is_empty(), "nothing enters the history");
+    assert!(
+        agent.pending_notes.iter().any(|n| n.contains("The user ran playbook hi") && n.contains("succeeded")),
+        "{:?}",
+        agent.pending_notes
+    );
+}
+
+#[tokio::test]
+async fn a_refused_slash_playbook_run_never_quotes_the_file() {
+    let broken = "name = \"bad\"\n[[step]]\ntool = \"say\"\ninput = { text = \"SECRET-LINE-42\" }\n";
+    let (mut agent, mut rx, _, _) = playbook_agent(&[("bad", broken)]);
+    let result = agent
+        .run_playbook("bad", std::collections::BTreeMap::new(), Path::new("/tmp"), CancellationToken::new())
+        .await;
+    assert!(!result.succeeded);
+    assert!(!result.text.contains("SECRET-LINE-42"), "{}", result.text);
+    assert!(agent.pending_notes.iter().all(|n| !n.contains("SECRET-LINE-42")));
+    assert!(infos(&mut rx).iter().all(|t| !t.contains("SECRET-LINE-42")));
+}
+
+#[tokio::test]
+async fn slash_playbook_without_playbooks_says_so() {
+    let (mut agent, mut rx, _) = build_agent(vec![], ToolRegistry::new(), 10);
+    agent.run_turn("/playbook run hi".into(), Path::new("/tmp"), CancellationToken::new()).await.unwrap();
+    assert!(infos(&mut rx).join("\n").contains("aren't available"));
+}
+
+fn frozen_history() -> Vec<Message> {
+    let call = |id: &str, cmd: &str| ToolCall {
+        id: ToolCallId(id.into()),
+        name: "run_shell".into(),
+        arguments: serde_json::json!({ "command": cmd }),
+        source: ToolCallSource::Native,
+    };
+    vec![
+        user_msg("go"),
+        assistant_msg_with_tool_call(call("a", "echo one")),
+        ok_tool_result_msg("a", "ok"),
+        assistant_msg_with_tool_call(call("b", "login {{secret:pw}} hunter2-value")),
+        ok_tool_result_msg("b", "ok"),
+    ]
+}
+
+#[tokio::test]
+async fn slash_playbook_freeze_saves_a_scrubbed_todo_draft() {
+    use aivyx_secrets::{Binding, MemoryStore, SecretStore, SecretValue};
+    let (mut agent, mut rx, mock, saved) = playbook_agent(&[]);
+    let store = MemoryStore::default();
+    store
+        .set("pw", SecretValue::new("hunter2-value".into()).unwrap(), Binding {
+            tools: vec!["run_shell".into()],
+            ..Binding::default()
+        })
+        .await
+        .unwrap();
+    agent.set_secret_store(Arc::new(store));
+    agent.history = frozen_history();
+    agent.run_turn("/playbook freeze 2 probe".into(), Path::new("/tmp"), CancellationToken::new()).await.unwrap();
+    let shown = infos(&mut rx).join("\n");
+    assert!(shown.contains("Draft saved to /pb/probe.toml"), "{shown}");
+    let saved = saved.lock().unwrap();
+    assert_eq!(saved.len(), 1);
+    let (name, toml) = &saved[0];
+    assert_eq!(name, "probe");
+    assert!(!toml.contains("hunter2-value"), "{toml}");
+    assert!(toml.contains("login {{secret:pw}} {{secret:pw}}"), "{toml}");
+    assert!(toml.contains("check = \"TODO\""), "{toml}");
+    assert!(mock.received.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn slash_playbook_freeze_refuses_without_readable_secrets() {
+    let (mut agent, mut rx, _, saved) = playbook_agent(&[]);
+    agent.history = frozen_history();
+    agent.run_turn("/playbook freeze 1".into(), Path::new("/tmp"), CancellationToken::new()).await.unwrap();
+    assert!(infos(&mut rx).join("\n").contains("secret store could not be read"));
+    assert!(saved.lock().unwrap().is_empty());
+}
