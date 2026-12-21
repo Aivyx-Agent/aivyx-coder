@@ -13,6 +13,7 @@ mod headless;
 mod locked_file;
 mod notes_store;
 mod packs;
+mod playbooks;
 mod routing;
 mod notes_cli;
 mod secret_cli;

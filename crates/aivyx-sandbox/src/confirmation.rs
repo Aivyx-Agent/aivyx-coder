@@ -367,9 +367,28 @@ impl ConfirmationGate {
     }
 }
 
-#[async_trait]
-impl PermissionGate for ConfirmationGate {
-    async fn check(&self, request: &PermissionRequest) -> PermissionDecision {
+/// What the tier walk does with a request that passes every deny tier and
+/// would be put to the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OnAsk {
+    /// `check`: ask the user (terminal or editor).
+    Prompt,
+    /// `check_preapproved`: the user already approved the whole run (a
+    /// playbook's plan text), so allow it without asking and without
+    /// touching the Always-Allow cache.
+    Allow,
+}
+
+impl ConfirmationGate {
+    /// The one tier walk behind both `check` and `check_preapproved`:
+    /// deny_paths, the `.git`/global-git-config block, read-only paths, the
+    /// tainted field-note proposal, the Read/Internal fast path, plan mode,
+    /// every autonomous-mode denial (MCP, memory, interact, injection
+    /// taint, the worktree boundary, commands not in `allowed_commands`),
+    /// then the Always-Allow cache. Only the very last step, where `check`
+    /// would prompt, depends on `on_ask`, so a pre-approved call can never
+    /// skip a deny tier.
+    async fn decide(&self, request: &PermissionRequest, on_ask: OnAsk) -> PermissionDecision {
         if self.is_denied(request) {
             tracing::warn!(
                 tool = %request.tool_name,
@@ -622,6 +641,19 @@ impl PermissionGate for ConfirmationGate {
             return PermissionDecision::AllowAlways;
         }
 
+        // The prompt step. A pre-approved request (a playbook step the user
+        // approved as part of the run's plan text) is allowed here instead,
+        // once: nothing is cached, so a later ordinary call still asks.
+        if on_ask == OnAsk::Allow {
+            tracing::info!(
+                tool = %request.tool_name,
+                action = ?request.action,
+                target = ?request.target,
+                "permission allowed (pre-approved run)"
+            );
+            return PermissionDecision::Allow;
+        }
+
         let decision = match self.resolve_via_prompter_or_editor(request).await {
             UserResponse::Allow => PermissionDecision::Allow,
             UserResponse::AllowAlways if runs_code_later => {
@@ -661,6 +693,19 @@ impl PermissionGate for ConfirmationGate {
             ),
         }
         decision
+    }
+}
+
+#[async_trait]
+impl PermissionGate for ConfirmationGate {
+    async fn check(&self, request: &PermissionRequest) -> PermissionDecision {
+        self.decide(request, OnAsk::Prompt).await
+    }
+
+    /// Every tier `check` applies, unchanged; only where `check` would
+    /// prompt, this allows instead (see `decide`).
+    async fn check_preapproved(&self, request: &PermissionRequest) -> PermissionDecision {
+        self.decide(request, OnAsk::Allow).await
     }
 
     /// See the trait doc comment. Computes the key exactly the way `check`
@@ -3158,6 +3203,177 @@ mod tests {
             "the prompter must be asked again -- a runs_code_later target must never \
              be satisfied from the Always-Allow cache"
         );
+    }
+
+    // -- check_preapproved: a playbook run's one approval covers the
+    // prompt, never a deny tier.
+
+    fn counting_prompter() -> Arc<FakePrompter> {
+        Arc::new(FakePrompter {
+            response: UserResponse::Deny(None),
+            calls: AtomicUsize::new(0),
+        })
+    }
+
+    fn preapproved_gate(
+        prompter: Arc<FakePrompter>,
+    ) -> (ConfirmationGate, PlanMode, AutonomousMode, InjectionTaint) {
+        let (plan, auto, taint) = (PlanMode::new(), AutonomousMode::new(), InjectionTaint::new());
+        let gate = ConfirmationGate::new(
+            prompter,
+            vec![PathBuf::from("/home/user/.ssh")],
+            vec![],
+            plan.clone(),
+            auto.clone(),
+            PathBuf::from("/home/user/project"),
+            false,
+        )
+        .with_injection_taint(taint.clone())
+        .with_read_only_paths(vec![PathBuf::from("/home/user/project/BRIEF.md")]);
+        (gate, plan, auto, taint)
+    }
+
+    fn flag(taint: &InjectionTaint) {
+        taint.flag(InjectionFinding {
+            source: "read_file: notes.txt".to_string(),
+            matched_pattern: "ignore previous instructions".to_string(),
+            excerpt: "...".to_string(),
+        });
+    }
+
+    #[tokio::test]
+    async fn check_preapproved_still_denies_a_deny_path() {
+        let prompter = counting_prompter();
+        let (gate, ..) = preapproved_gate(prompter.clone());
+        let decision = gate
+            .check_preapproved(&write_request("/home/user/.ssh/id_ed25519"))
+            .await;
+        let PermissionDecision::Deny(Some(reason)) = decision else {
+            panic!("expected a denial, got {decision:?}");
+        };
+        assert!(reason.contains("deny_paths"), "{reason}");
+        assert_eq!(prompter.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn check_preapproved_still_denies_a_dot_git_write() {
+        let prompter = counting_prompter();
+        let (gate, ..) = preapproved_gate(prompter.clone());
+        let decision = gate
+            .check_preapproved(&write_request("/home/user/project/.git/hooks/pre-commit"))
+            .await;
+        assert_eq!(
+            decision,
+            PermissionDecision::Deny(Some(GIT_METADATA_WRITE_DENIAL.to_string()))
+        );
+        assert_eq!(prompter.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn check_preapproved_still_denies_a_read_only_path() {
+        let prompter = counting_prompter();
+        let (gate, ..) = preapproved_gate(prompter.clone());
+        let decision = gate
+            .check_preapproved(&write_request("/home/user/project/BRIEF.md"))
+            .await;
+        assert_eq!(decision, PermissionDecision::Deny(Some(READ_ONLY_DENIAL.to_string())));
+        assert_eq!(prompter.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn check_preapproved_still_denies_a_plan_mode_write() {
+        let prompter = counting_prompter();
+        let (gate, plan, ..) = preapproved_gate(prompter.clone());
+        plan.set_active(true);
+        let decision = gate
+            .check_preapproved(&write_request("/home/user/project/src/a.rs"))
+            .await;
+        assert_eq!(decision, PermissionDecision::Deny(Some(PLAN_MODE_DENIAL.to_string())));
+        assert_eq!(prompter.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn check_preapproved_still_denies_a_tainted_auto_write() {
+        let prompter = counting_prompter();
+        let (gate, _plan, auto, taint) = preapproved_gate(prompter.clone());
+        auto.set_active(true);
+        flag(&taint);
+        let decision = gate
+            .check_preapproved(&write_request("/home/user/project/src/a.rs"))
+            .await;
+        let PermissionDecision::Deny(Some(reason)) = decision else {
+            panic!("expected a denial, got {decision:?}");
+        };
+        assert!(reason.contains("notes.txt"), "{reason}");
+        assert_eq!(prompter.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn check_preapproved_keeps_the_autonomous_denials() {
+        let prompter = counting_prompter();
+        let (gate, _plan, auto, _taint) = preapproved_gate(prompter.clone());
+        auto.set_active(true);
+        // Outside the worktree.
+        let decision = gate.check_preapproved(&write_request("/home/user/other/a.rs")).await;
+        assert_eq!(
+            decision,
+            PermissionDecision::Deny(Some(AUTONOMOUS_OUTSIDE_CWD_DENIAL.to_string()))
+        );
+        // A command nobody pre-approved in config.
+        let command = PermissionRequest {
+            tool_name: "run_shell".to_string(),
+            action: ActionKind::Execute,
+            target: PermissionTarget::Command {
+                program: "sh".to_string(),
+                args: vec!["-c".to_string(), "make deploy".to_string()],
+            },
+            arguments_preview: serde_json::json!({}),
+            preview: None,
+            diff: None,
+        };
+        assert!(matches!(
+            gate.check_preapproved(&command).await,
+            PermissionDecision::Deny(_)
+        ));
+        // An MCP tool call.
+        let mcp = PermissionRequest {
+            tool_name: "mcp__srv__tool".to_string(),
+            action: ActionKind::McpTool,
+            target: PermissionTarget::Other("mcp__srv__tool".to_string()),
+            arguments_preview: serde_json::json!({}),
+            preview: None,
+            diff: None,
+        };
+        assert_eq!(
+            gate.check_preapproved(&mcp).await,
+            PermissionDecision::Deny(Some(AUTONOMOUS_MCP_TOOL_DENIAL.to_string()))
+        );
+        assert_eq!(prompter.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn check_preapproved_allows_without_prompting_a_write_check_would_ask_about() {
+        let prompter = counting_prompter();
+        let (gate, ..) = preapproved_gate(prompter.clone());
+        let request = write_request("/home/user/project/src/a.rs");
+        // `check` asks (and this prompter says no) ...
+        assert!(matches!(gate.check(&request).await, PermissionDecision::Deny(_)));
+        assert_eq!(prompter.calls.load(Ordering::SeqCst), 1);
+        // ... `check_preapproved` allows the same call without asking.
+        assert_eq!(gate.check_preapproved(&request).await, PermissionDecision::Allow);
+        assert_eq!(prompter.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn check_preapproved_never_adds_to_the_always_allow_cache() {
+        let prompter = counting_prompter();
+        let (gate, ..) = preapproved_gate(prompter.clone());
+        let request = write_request("/home/user/project/src/a.rs");
+        assert_eq!(gate.check_preapproved(&request).await, PermissionDecision::Allow);
+        assert!(gate.always_allow.lock().unwrap().is_empty());
+        // A later ordinary call still asks.
+        assert!(matches!(gate.check(&request).await, PermissionDecision::Deny(_)));
+        assert_eq!(prompter.calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]

@@ -390,6 +390,20 @@ pub enum UserResponse {
 pub trait PermissionGate: Send + Sync {
     async fn check(&self, request: &PermissionRequest) -> PermissionDecision;
 
+    /// `check` for a call the user has already approved as part of a
+    /// whole run (a playbook's plan text, approved once): every deny tier
+    /// still applies (deny_paths, the `.git` block, read-only paths, plan
+    /// mode, the autonomous-mode denials, injection taint, the worktree
+    /// boundary), and only where `check` would prompt is the call allowed
+    /// without asking. Nothing is added to an Always-Allow cache.
+    ///
+    /// Default: exactly `check` — a gate with no prompt step has nothing to
+    /// skip, and one that hasn't thought about pre-approval keeps prompting
+    /// (or denying), never allowing more.
+    async fn check_preapproved(&self, request: &PermissionRequest) -> PermissionDecision {
+        self.check(request).await
+    }
+
     /// Evicts any cached Always-Allow decision whose key matches `request`,
     /// if one exists. Called when history compaction drops the
     /// `ToolCall`/`ToolResult` pair that recorded an approval, so a call
@@ -722,6 +736,22 @@ impl PermissionGate for AlwaysDenyGate {
 #[cfg(test)]
 mod one_off_command_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn check_preapproved_defaults_to_check() {
+        let req = PermissionRequest {
+            tool_name: "write_file".to_string(),
+            action: ActionKind::Write,
+            target: PermissionTarget::Path(std::path::PathBuf::from("/tmp/a")),
+            arguments_preview: serde_json::json!({}),
+            preview: None,
+            diff: None,
+        };
+        assert_eq!(
+            AlwaysDenyGate.check_preapproved(&req).await,
+            AlwaysDenyGate.check(&req).await
+        );
+    }
 
     #[test]
     fn only_the_user_commands_are_one_off() {

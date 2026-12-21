@@ -39,6 +39,8 @@ aivyx-checkpoint = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = 
 aivyx-secrets = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.3" }
 # Field notes: operator-approved facts about named targets (shared with aivyx-pa).
 aivyx-fieldnotes = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.3" }
+# Playbooks: frozen, checked tool-call sequences (shared with aivyx-pa).
+aivyx-playbooks = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.3" }
 aivyx-kvcache = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.3" }
 aivyx-recall = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.3" }
 aivyx-injection-guard = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.2.3" }

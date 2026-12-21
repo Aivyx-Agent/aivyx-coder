@@ -33,6 +33,7 @@ aivyx-route = { workspace = true, features = ["discovery"] }
 aivyx-repomap = { version = "2.3.0", path = "../aivyx-repomap" }
 aivyx-sandbox = { version = "2.3.0", path = "../aivyx-sandbox", default-features = false }
 aivyx-fieldnotes = { workspace = true }
+aivyx-playbooks = { workspace = true }
 aivyx-secrets = { workspace = true }
 aivyx-skills = { workspace = true }
 aivyx-pack = { workspace = true }
