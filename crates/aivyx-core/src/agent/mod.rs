@@ -2873,13 +2873,17 @@ impl Agent {
             let bracket = matches!(command, crate::playbook_command::PlaybookCommand::Run { .. });
             let turn_before =
                 if bracket { self.undo_snapshot("turn-start").await } else { None };
-            self.run_playbook_command(command, cwd, cancellation).await;
-            self.record_undoable_turn(turn_before, crate::undo::text_preview(&user_input))
+            let succeeded = self.run_playbook_command(command, cwd, cancellation).await;
+            let recorded = self
+                .record_undoable_turn(turn_before, crate::undo::text_preview(&user_input))
                 .await;
-            // A run is saved like a successful turn (its `/undo` entry and
-            // the note for the model must survive a quit before the next
-            // turn), and so claims the session slot as one would.
-            if bracket {
+            // A run that succeeded or changed the worktree is saved like a
+            // successful turn (its `/undo` entry and the note for the model
+            // must survive a quit before the next turn), and claims the
+            // session slot as one would. A refused or failed run that
+            // changed nothing is saved only once the slot is ours (B1: a
+            // fresh process must not overwrite a saved session with it).
+            if bracket && (succeeded || recorded || self.session_owns_slot) {
                 self.persist();
                 self.session_owns_slot = true;
             }
@@ -2920,7 +2924,12 @@ impl Agent {
 
     /// Records a turn for `/undo` when the worktree changed since
     /// `turn_before` (the `turn-start` snapshot), and says what changed.
-    async fn record_undoable_turn(&mut self, turn_before: Option<(String, String)>, turn_preview: String) {
+    /// Whether a mark was recorded.
+    async fn record_undoable_turn(
+        &mut self,
+        turn_before: Option<(String, String)>,
+        turn_preview: String,
+    ) -> bool {
         if let Some((before_ref, before_oid)) = turn_before
             && let Some((_, after_oid)) = self.undo_snapshot("turn-end").await
             && let Some(cwd) = self.executor.checkpoint_cwd().map(Path::to_path_buf)
@@ -2938,7 +2947,9 @@ impl Agent {
             // git failure just means no summary.
             self.emit_change_summary(&cwd, &before_oid, &after_oid)
                 .await;
+            return true;
         }
+        false
     }
 
     /// The [`GeneratedFilter`] for the repository `cwd` is in, built once

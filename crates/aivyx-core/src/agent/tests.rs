@@ -12202,3 +12202,23 @@ async fn a_playbook_run_first_in_a_batch_is_rolled_back_and_named() {
     assert!(error.contains("rolled back 1 earlier edit(s)"), "{error}");
     assert!(error.contains("playbook edit"), "{error}");
 }
+
+#[tokio::test]
+async fn a_refused_first_slash_playbook_run_does_not_write_the_session() {
+    // B1: a fresh process writes only once something succeeded. A refused
+    // run (no such playbook) changes nothing worth saving.
+    let (mut agent, _rx, _, _) = playbook_agent(&[]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.json");
+    std::fs::write(&path, "ORIGINAL").unwrap();
+    agent.set_session_path(path.clone());
+    agent.run_turn("/playbook run nope".into(), Path::new("/tmp"), CancellationToken::new()).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "ORIGINAL", "the file was overwritten");
+
+    let (mut agent, _rx, _, _) = playbook_agent(&[]);
+    let store_dir = dir.path().join("store");
+    agent.set_session_store(crate::session::SessionStore::new(store_dir.clone()));
+    agent.run_turn("/playbook run nope".into(), Path::new("/tmp"), CancellationToken::new()).await.unwrap();
+    let saved = std::fs::read_dir(&store_dir).map(|d| d.count()).unwrap_or(0);
+    assert_eq!(saved, 0, "an empty conversation was saved");
+}

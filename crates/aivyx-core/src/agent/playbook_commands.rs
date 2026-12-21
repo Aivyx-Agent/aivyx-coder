@@ -21,15 +21,16 @@ const NOT_HERE: &str = "Playbooks aren't available in this session.";
 const NOTE_MAX_BYTES: usize = 4096;
 
 impl Agent {
+    /// Runs one `/playbook` command; `true` only for a run that succeeded.
     pub(super) async fn run_playbook_command(
         &mut self,
         command: PlaybookCommand,
         cwd: &Path,
         cancellation: CancellationToken,
-    ) {
+    ) -> bool {
         let Some(access) = self.playbooks.clone() else {
             self.info(NOT_HERE);
-            return;
+            return false;
         };
         match command {
             PlaybookCommand::Usage => self.info(USAGE),
@@ -47,8 +48,10 @@ impl Agent {
             PlaybookCommand::Run { name, params } => {
                 let result = self.run_playbook(&name, params, cwd, cancellation).await;
                 self.info(aivyx_tools::neutralise_text(&result.text));
+                return result.succeeded;
             }
         }
+        false
     }
 
     /// A draft from the last `n` tool calls of this session that ran, with
