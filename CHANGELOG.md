@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2.5.2] - 2026-12-23
+
 ### Fixed
 
 - A playbook step that was refused (the user declined its prompt, or a deny rule blocked it) is no longer retried: with retries left it was put to the user again after the retry wait, and an Allow then ran it. It now fails at once, with no wait, and its `on_fail` decides (aivyx-blocks v1.2.5, `StepExecutor::should_retry`).
