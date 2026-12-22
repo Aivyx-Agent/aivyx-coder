@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2.5.1] - 2026-12-22
+
 ### Changed
 
 - The shared crates come from aivyx-blocks v1.2.4.
