@@ -134,8 +134,8 @@ write.
 The report says, for each step, its input (handles, never values), the end
 of its output (the last 2 KB, scrubbed), the check result, captures, retries
 and time, and where and why the run stopped. Ctrl+C stops the run: no tool
-starts after it (a step already in its retry wait finishes that wait
-first). After `/playbook run`, the model is told the outcome with your next
+starts after it, and a step in its retry wait stops within a fraction of
+a second (the run ends as "cancelled during step N"). After `/playbook run`, the model is told the outcome with your next
 message, and `/undo` can take the run's changes back like a turn's.
 
 `aivyx-coder playbook run` builds this project's session (the same tools,

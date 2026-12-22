@@ -431,6 +431,22 @@ async fn no_step_starts_after_a_cancel() {
 }
 
 #[tokio::test]
+async fn a_cancel_while_a_step_has_retries_left_ends_the_run_as_cancelled() {
+    let f = fx(opts()).await;
+    // The step cancels the run, then fails its check with retries left and a
+    // long retry wait: the run must end at once, as cancelled (not failed),
+    // and the step must not run again.
+    let flaky = "[[step]]\ntool = \"fake_cancel\"\ninput = {}\ncheck = { output_contains = \"never\" }\nretries = 2\nretry_delay_secs = 60\n".to_string();
+    f.lib.put("can2", &pb("can2", false, &[flaky, step("fake_cmd", r#"{ c = "two" }"#, "")]));
+    let started = std::time::Instant::now();
+    let out = f.run("can2").await;
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "waited out the retry delay");
+    assert!(matches!(out, ToolOutput::Error(_)), "{out:?}");
+    assert!(text(&out).contains("cancelled during step 1"), "{out:?}");
+    assert_eq!(f.ran(), vec!["fake_cancel"]);
+}
+
+#[tokio::test]
 async fn a_cancelled_turn_neither_prompts_nor_runs() {
     let f = fx(opts()).await;
     f.lib.put("three", &three_steps());

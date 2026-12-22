@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The shared crates come from aivyx-blocks v1.2.4.
+
+### Fixed
+
+- Playbooks: a cancel (Ctrl+C) during a step's retry wait now ends the run within a fraction of a second instead of after the wait, and no further attempt starts. A cancel while a step still had retries left is reported as "cancelled during step N" rather than as a failure.
+
 ## [2.5.0] - 2026-12-22
 
 ### Added

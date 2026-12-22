@@ -575,9 +575,6 @@ fired, and a plain token can still be a whole command or a host name.
 coder's config directory, which is always in the effective `deny_paths`:
 the agent's file tools can't write one.
 
-**Known limits.** A cancel during a step's retry wait takes effect after
-that wait (no tool starts after the cancel).
-
 **A run's edits in the agent loop.** `playbook_run` itself is not
 checkpointed, but each of its steps is dispatched (and checkpointed) on its
 own, and the executor reports what they did (`take_playbook_effects`).
