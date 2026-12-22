@@ -506,6 +506,39 @@ async fn an_interactive_tainted_network_step_the_user_refuses_stops_the_run() {
     assert!(f.ran().is_empty());
 }
 
+/// A refusal is final even with retries left: the user isn't asked again
+/// (the next answer queued would allow it), there is no retry wait, and
+/// the step's `on_fail` decides.
+#[tokio::test]
+async fn a_refused_step_with_retries_left_is_not_retried_or_asked_again() {
+    let f = fx(Opts { answers: vec![UserResponse::Allow, UserResponse::Deny(None)], ..opts() }).await;
+    f.lib.put(
+        "fetch3",
+        &pb(
+            "fetch3",
+            false,
+            &[
+                step_nocheck(
+                    "fake_fetch",
+                    r#"{ url = "http://example.test/" }"#,
+                    "retries = 2\nretry_delay_secs = 60",
+                ),
+                step("fake_cmd", r#"{ c = "after" }"#, ""),
+            ],
+        ),
+    );
+    f.taint.flag(aivyx_sandbox::scan_for_injection_markers(INJECTION, "test").unwrap());
+    let started = std::time::Instant::now();
+    let out = f.run("fetch3").await;
+    let t = text(&out);
+    assert!(t.contains("stopped: step 1 failed"), "{t}");
+    assert!(t.contains("the user denied"), "{t}");
+    assert!(t.contains("1 attempt,"), "{t}");
+    assert_eq!(f.prompted(), vec!["playbook_run", "fake_fetch"]);
+    assert!(f.ran().is_empty(), "{:?}", f.ran());
+    assert!(started.elapsed() < std::time::Duration::from_secs(30), "no retry wait");
+}
+
 /// Under `--auto` a tainted session never starts a run (M1), so the taint
 /// here comes from the run's own first step.
 #[tokio::test]
@@ -829,6 +862,7 @@ async fn every_step_call_records_its_stderr_slot() {
         parent: &parent,
         next: std::sync::atomic::AtomicUsize::new(0),
         stderr: Mutex::new(Vec::new()),
+        refused: std::sync::atomic::AtomicBool::new(false),
         effects: tokio::sync::Mutex::default(),
     };
     use aivyx_playbooks::StepExecutor;

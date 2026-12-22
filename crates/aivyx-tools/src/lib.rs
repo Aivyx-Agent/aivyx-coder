@@ -1207,6 +1207,7 @@ impl ToolExecutor {
             parent: call,
             next: std::sync::atomic::AtomicUsize::new(0),
             stderr: std::sync::Mutex::new(Vec::new()),
+            refused: std::sync::atomic::AtomicBool::new(false),
             effects: tokio::sync::Mutex::new(PlaybookRunEffects {
                 name: prepared.plan.name.clone(),
                 anchor_ok: true,
@@ -1247,6 +1248,9 @@ struct PlaybookSteps<'a> {
     /// Per call, in order (retries included): a command step's stderr,
     /// which its checks and captures never see.
     stderr: std::sync::Mutex<Vec<Option<String>>>,
+    /// The attempt just run was refused (denied by the gate, or a nested
+    /// playbook): no retry would change that, so `should_retry` says no.
+    refused: std::sync::atomic::AtomicBool,
     /// What the steps did, for `ToolExecutor::take_playbook_effects`.
     effects: tokio::sync::Mutex<PlaybookRunEffects>,
 }
@@ -1297,6 +1301,7 @@ impl aivyx_playbooks::StepExecutor for PlaybookSteps<'_> {
             return fail("cancelled before this step started");
         }
         if is_playbook_tool(tool) {
+            self.refused.store(true, std::sync::atomic::Ordering::Relaxed);
             return fail("a playbook cannot start another playbook");
         }
         // Not capture-fed when the plan text showed this exact call: a
@@ -1355,6 +1360,9 @@ impl aivyx_playbooks::StepExecutor for PlaybookSteps<'_> {
         }
         // A step's images are not shown to anyone.
         drop(self.executor.take_images(&call.id));
+        if matches!(output, ToolOutput::Denied(_)) {
+            self.refused.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         let (ok, text) = match output {
             ToolOutput::Ok(t) => (true, t),
             ToolOutput::Error(t) | ToolOutput::Denied(t) => (false, t),
@@ -1381,6 +1389,18 @@ impl aivyx_playbooks::StepExecutor for PlaybookSteps<'_> {
         };
         self.stderr.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(stderr);
         aivyx_playbooks::StepOutcome { ok, exit, text }
+    }
+
+    /// A refused step is final: the user isn't asked again and a deny
+    /// rule won't change, so it fails now and its `on_fail` decides.
+    fn should_retry(&self, _report: &aivyx_playbooks::StepReport) -> bool {
+        !self.refused.swap(false, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// A refusal on a step's last attempt (no retry asked about) is never
+    /// read as the next step's.
+    fn step_finished(&self, _report: &aivyx_playbooks::StepReport) {
+        self.refused.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

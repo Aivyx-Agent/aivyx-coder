@@ -62,8 +62,10 @@ retry_delay_secs = 5
   the checks read the command's stdout (stderr shows in the report when the
   step fails), and `exit` is its exit status.
 - **`retries`** (at most 10) and **`retry_delay_secs`** (at most 600 s of
-  waiting in all) repeat a step whose check failed. `on_fail = "continue"`
-  goes on to the next step instead of stopping.
+  waiting in all) repeat a step whose check failed. A step that was
+  refused (you declined its prompt, or a deny rule blocked it) is never
+  retried: it fails at once. `on_fail = "continue"` goes on to the next
+  step instead of stopping.
 - **Placeholders** in inputs: `{{param:NAME}}` (given when you run it),
   `{{var:NAME}}` (captured by an earlier step), `{{note:TARGET.key}}` (a
   [field note](18-field-notes.md) of a target this project is granted), and
