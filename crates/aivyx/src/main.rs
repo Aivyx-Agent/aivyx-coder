@@ -87,6 +87,7 @@ mod tests {
         tracer.trace_simple_type::<aivyx_config::BackendKind>().unwrap();
         tracer.trace_simple_type::<aivyx_config::EditFormat>().unwrap();
         tracer.trace_simple_type::<aivyx_config::PermissionMode>().unwrap();
+        tracer.trace_simple_type::<aivyx_config::UiTheme>().unwrap();
         tracer.trace_simple_type::<aivyx_route::Locality>().unwrap();
         tracer.trace_simple_type::<aivyx_route::Capability>().unwrap();
         tracer.trace_simple_type::<aivyx_route::EndpointKind>().unwrap();
@@ -1588,6 +1589,11 @@ async fn run_main(cli: Cli, headless: bool) -> anyhow::Result<()> {
         built.plan_mode,
         autonomous_run,
         built.repl_resize,
+        match settings.ui.theme {
+            aivyx_config::UiTheme::Dark => aivyx_tui::Theme::Dark,
+            aivyx_config::UiTheme::Light => aivyx_tui::Theme::Light,
+            aivyx_config::UiTheme::Terminal => aivyx_tui::Theme::Terminal,
+        },
     )
     .await
 }

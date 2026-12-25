@@ -202,3 +202,7 @@ enabled = false
 # supervisory override, so a specialist-owned session doesn't get
 # permanently stranded if its owning specialist's own session ever goes
 # away.
+
+# How the terminal looks.
+[ui]
+theme = "dark"  # or "light", or "terminal": keep your terminal's own background and text colours. NO_COLOR in the environment turns colour off

@@ -283,6 +283,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "aivyx-line"
+version = "1.3.0"
+dependencies = [
+ "ratatui",
+ "unicode-width 0.2.0",
+]
+
+[[package]]
 name = "aivyx-llm"
 version = "2.5.2"
 dependencies = [
@@ -512,19 +520,21 @@ name = "aivyx-tui"
 version = "2.5.2"
 dependencies = [
  "aivyx-core",
+ "aivyx-line",
  "aivyx-sandbox",
  "aivyx-types",
  "anyhow",
  "async-trait",
+ "chrono",
  "crossterm",
  "futures",
  "ratatui",
  "serde_json",
+ "similar",
  "tempfile",
  "tokio",
  "tokio-util",
  "tui-textarea-2",
- "unicode-width 0.2.0",
 ]
 
 [[package]]

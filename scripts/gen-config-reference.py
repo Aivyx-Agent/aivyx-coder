@@ -77,6 +77,7 @@ GROUPS = [
     ("Context the model gets", ["repo_map", "agents_file", "editor_context", "skills", "field_notes", "pack"]),
     ("Ways of working", ["verification", "autonomous", "architect", "council", "sub_agent", "team"]),
     ("Tools", ["web", "lsp", "repl", "vision", "mcp", "persona"]),
+    ("How it looks", ["ui"]),
     ("Running inside other tools", ["mcp_server", "editor_approval"]),
 ]
 
@@ -106,6 +107,7 @@ INTROS = {
     "vision": f"The `generate_image`, `upscale_image` and `generate_3d` tools, which need `mold serve` and aivyx-broker running (`generate_svg` needs neither and is always there). Not the `vision` model capability in `[routing]`. See [Image generation]({GUIDE}/09-local-model-servers.md#image-generation-vision).",
     "mcp": f"MCP servers whose tools the model can use, one `[[mcp.servers]]` block each. See [MCP]({GUIDE}/13-mcp.md).",
     "persona": f"Whether the model may propose additions to your personal `AGENTS.md`. This is narrower than Aivyx PA's `[persona]`, which governs its whole learned Persona. See [Memory and learning]({GUIDE}/07-memory-and-learning.md).",
+    "ui": f"How the terminal looks. See [A working session]({GUIDE}/03-a-working-session.md#colours).",
     "mcp_server": f"Running aivyx-coder as an MCP server (`--mcp-server`). Refuses to start until `max_access_level` is set. See [MCP]({GUIDE}/13-mcp.md).",
     "editor_approval": f"Answering approval prompts from your editor instead of the terminal. See [Editor integration]({GUIDE}/12-editor-integration.md).",
 }

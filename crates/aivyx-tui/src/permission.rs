@@ -12,14 +12,17 @@ use tokio::sync::{mpsc, oneshot};
 /// one themselves.
 pub struct ModalRequest {
     pub(crate) request: PermissionRequest,
+    /// The model's tool call this is about, so its strip can be held.
+    /// `None` for the person's own commands (`/commit`, `/undo`).
+    pub(crate) call_id: Option<String>,
     pub(crate) reply_tx: oneshot::Sender<UserResponse>,
 }
 
 pub type PermissionModalReceiver = mpsc::UnboundedReceiver<ModalRequest>;
 
 /// The `PermissionPrompter` side of the bridge: `ConfirmationGate::check`
-/// runs on the background agent task and awaits `prompt()`, but the modal
-/// itself has to render in the TUI's render-loop task — so this just hands
+/// runs on the background agent task and awaits `prompt()`, but the held
+/// strip itself has to render in the TUI's render-loop task — so this just hands
 /// the request across a channel and waits for the render loop to reply.
 pub struct TuiPrompter {
     tx: mpsc::UnboundedSender<ModalRequest>,
@@ -33,6 +36,7 @@ impl PermissionPrompter for TuiPrompter {
             .tx
             .send(ModalRequest {
                 request: request.clone(),
+                call_id: aivyx_sandbox::CURRENT_TOOL_CALL_ID.try_with(String::clone).ok(),
                 reply_tx,
             })
             .is_err()

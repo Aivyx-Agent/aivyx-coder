@@ -104,6 +104,7 @@ team.enabled = false
 team.max_concurrent_specialist_sessions = 3
 team.roster_path = null
 team.specialist_session_idle_timeout_secs = 600
+ui.theme = "dark" (one of: dark | light | terminal)
 verification.command = null
 verification.final_check_retries = 2
 verification.final_checks = []

@@ -358,6 +358,16 @@ Whether the model may propose additions to your personal `AGENTS.md`. This is na
 |---|---|---|---|
 | `enabled` | bool |  | Turn this on or off. |
 
+## How it looks
+
+### `[ui]`
+
+How the terminal looks. See [A working session](../guide/03-a-working-session.md#colours).
+
+| Key | Type | Example | Meaning |
+|---|---|---|---|
+| `theme` | `dark` \| `light` \| `terminal` | `"dark"` | The colours: `dark`, `light`, or `terminal` to keep your terminal's own background and text colours. `NO_COLOR` in the environment turns colour off whatever this says. |
+
 ## Running inside other tools
 
 ### `[mcp_server]`

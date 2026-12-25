@@ -104,6 +104,8 @@ pub struct Settings {
     pub vision: VisionSettings,
     pub mcp: McpSettings,
     pub persona: PersonaSettings,
+    /// How the terminal looks.
+    pub ui: UiSettings,
     pub repl: ReplSettings,
     pub skills: SkillsSettings,
     /// Field notes: which operator-approved targets (hosts, services, ...)
@@ -363,6 +365,25 @@ impl Default for EditorApprovalSettings {
     fn default() -> Self {
         Self { enabled: true }
     }
+}
+
+/// `[ui]`: how the terminal looks.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiSettings {
+    /// The colours: `dark`, `light`, or `terminal` to keep your terminal's
+    /// own background and text colours. `NO_COLOR` in the environment turns
+    /// colour off whatever this says.
+    pub theme: UiTheme,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiTheme {
+    #[default]
+    Dark,
+    Light,
+    Terminal,
 }
 
 /// Gates whether the agent can propose edits to its own global
