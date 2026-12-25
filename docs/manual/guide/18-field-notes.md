@@ -80,11 +80,11 @@ when its value or reason looks like a prompt injection, or when the tool
 output it was cited from did. An `--auto` run that has read flagged content
 can't propose at all for the rest of the run. You decide.
 
-In the terminal UI, the status line shows how many proposals are waiting;
+In the terminal UI, the row above the input box shows how many proposals are waiting;
 `/notes` opens them one at a time: `y` approves, `r` rejects, `e` stops the
 review and puts `/notes approve N <value>` in the input box for you to edit
 and send, and `n`, `Esc` or `Enter` leaves the proposal queued and moves to
-the next. `a` shows all of a long proposal, `j`/`k` scroll it, and `Ctrl+C`
+the next. `a` goes to the end of a long proposal, `j`/`k` scroll it, and `Ctrl+C`
 leaves it queued and cancels. `/notes approve N [value]` and `/notes reject
 N` act on one proposal. From the shell:
 
@@ -119,7 +119,7 @@ session shows it, the fact's check date moves forward without asking you —
 nothing changes, the fact was just confirmed. Not when that output looked
 like a prompt injection: then the proposal waits in the queue, flagged. This is best effort: the
 output may be one the agent produced itself (see "Cited does not mean true"
-above). A refresh shows in the transcript as the `field_notes_propose`
+above). A refresh shows as the `field_notes_propose`
 call's result (`refreshed: target.key is checked as of now`) and moves the
 `checked` date `aivyx-coder notes show` prints; coder keeps no separate log
 of refreshes.

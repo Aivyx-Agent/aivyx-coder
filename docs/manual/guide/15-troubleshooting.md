@@ -79,7 +79,7 @@ Deliberately not (yet) addressed — documented rather than hidden:
   pattern-based heuristic, not a structural fix, and its response to a hit
   differs by mode. In interactive mode (the TUI, and editors via ACP) a hit
   surfaces as a passive notice after the turn — it doesn't pause or block
-  anything — because the permission modal (a human reviewing the actual
+  anything — because the approval (a human reviewing the actual
   command/diff before it executes) is already the primary mitigation there.
   **Autonomous mode** goes further precisely because there's no
   human reviewing each prompt: it pauses the run outright on a
@@ -227,7 +227,7 @@ Deliberately not (yet) addressed — documented rather than hidden:
   not by the type system.
 - **Git specifics**: `git_commit` (re)stages the paths it commits, so a
   carefully staged partial hunk within those paths is staged in full (the
-  modal preview shows the full scope first). Commit signing (GPG/SSH) and
+  preview shows the full scope first). Commit signing (GPG/SSH) and
   hooks that read paths outside the sandbox's grants will fail under
   confinement. `git_read`'s status/diff exclude `deny_paths` via pathspecs,
   but `log` shows committed history as-is — anything already committed is

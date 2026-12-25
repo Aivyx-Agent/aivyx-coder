@@ -13,7 +13,7 @@ files, respects `.gitignore`, skips identical states, and keeps the newest
 50. Turn it off with `checkpoints = false` under `[git]`.
 
 If a snapshot fails (git refuses it, say), the change still goes ahead and a
-notice in the transcript says so, with git's message. Nothing can go back to
+notice says so, with git's message. Nothing can go back to
 just before that change, and nothing goes back further either: an `--auto`
 rewind keeps that round of edits, and a failed call doesn't roll back the
 earlier edits in the same reply, since the only snapshot left would also
@@ -22,11 +22,11 @@ failure after a snapshot that worked gets a notice again.
 
 ## See what changed
 
-After every turn that changed files, a dim line sums it up:
+After every turn that changed files, a line on the reply's page sums it up:
 `Changed: stats.py (+3 −1) · test_stats.py (+12, new)`.
 
-- **`/diff`** — every uncommitted change in a scrollable view (↑ ↓,
-  PgUp/PgDn, Home/End; Esc closes).
+- **`/diff`** — every uncommitted change, on its own strip: ↑ ↓ and
+  PgUp/PgDn scroll it, Esc goes back to the newest strip.
 - **`/diff turn`** — just the last turn's changes.
 
 ## Take it back

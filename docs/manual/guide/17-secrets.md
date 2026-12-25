@@ -10,7 +10,7 @@ in the conversation, in the model's context or in a file in the project.
 You store a secret under a name. The agent writes its **handle**,
 `{{secret:NAME}}`, where the value belongs, in a tool call's arguments. When
 the tool runs, aivyx-coder swaps the handle for the real value; the model,
-the transcript, the session file and the approval prompt only ever show the
+the screen, the session file and the approval prompt only ever show the
 handle. Whatever the tool prints is scrubbed of the value before the model
 reads it.
 

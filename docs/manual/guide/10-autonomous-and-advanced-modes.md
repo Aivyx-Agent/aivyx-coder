@@ -174,8 +174,8 @@ recommendation. Bare `/council` reviews the assistant's last answer.
   just your question and a short digest of the recent conversation.
 - **Slow on purpose.** On one GPU the members run one after another; use it
   where a second opinion is worth minutes.
-- **Only the conclusion stays.** The full discussion shows in the
-  transcript; only the chairman's recommendation joins the conversation.
+- **Only the conclusion stays.** The full discussion shows on the
+  command's strip; only the chairman's recommendation joins the conversation.
 
 ```toml
 [council]
@@ -193,8 +193,8 @@ It needs at least two members and a chairman.
 The model can hand a bounded piece of work to a fresh sub-agent with its
 own, separate conversation — useful for exploring something without
 cluttering the main context. The sub-agent works under the same approvals,
-checkpoints and plan mode as you; its steps show in the transcript prefixed
-`sub-agent>`, and only its final answer comes back. It has its own budget
+checkpoints and plan mode as you; its steps show on the page of the strip that
+started it, and only its final answer comes back. It has its own budget
 (`[sub_agent] max_iterations`, default 10), can't delegate further, and
 can't use interactive processes.
 

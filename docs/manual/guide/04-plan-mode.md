@@ -1,13 +1,13 @@
 # Plan mode
 
 Plan mode lets the model look around and propose a plan before it touches
-anything. Turn it on with **Ctrl+P**, or start with `aivyx-coder --plan`. A
-magenta **PLAN** badge in the status line shows it's on.
+anything. Turn it on with **Ctrl+P**, or start with `aivyx-coder --plan`. The
+now line then says *planning, nothing will be changed*.
 
 ## What changes
 
-- The model can **read, search and build a task list** — the task panel
-  becomes the plan you review.
+- The model can **read, search and build a task list** — the planned strips
+  above the now line become the plan you review.
 - Tools that write files or run commands are **withheld** from the model,
   and if it invents a call anyway, the permission gate refuses it. This is
   enforced, not a suggestion: approvals you gave earlier don't apply while

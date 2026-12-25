@@ -23,7 +23,7 @@ the call's task ranks the rest by tier and strengths.
 | `/model auto` | Let routing choose again |
 
 When the conversation first picks a model, or moves to another, the
-transcript shows `routing → <model>: <reason>` and the status line shows
+reply's page shows `routing → <model>: <reason>` and the row above the input box shows
 the model. The rest of this chapter is the full setup.
 
 ## Configuration
@@ -100,7 +100,7 @@ summarize = { tier = "small" }
   calls — the main loop, `/architect` without an `[architect]` model and
   `/commit` drafts are all routed — so unless another local model is a
   candidate, every turn fails with a routing error. Only calls that carry
-  no routing hint still go to it. Startup says so in the transcript. If
+  no routing hint still go to it. A start-up note says so. If
   the server is on your own network, set `locality = "local"` in
   `[backend]`; otherwise add a capable local model to
   `[[routing.models]]`.
@@ -247,7 +247,7 @@ inside the agent, so they work in both the TUI and ACP.
 pin.
 
 On the conversation's first routed call, and whenever it moves to a
-different model, the TUI prints a `routing → <model>: <reason>` notice and the status line shows
+different model, the TUI prints a `routing → <model>: <reason>` notice and the row above the input box shows
 `model <id@endpoint>`.
 
 ## Interactions with other settings

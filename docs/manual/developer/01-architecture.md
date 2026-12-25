@@ -65,7 +65,7 @@ such a call if the model invents one. The model has no path to the flag.
 ## Front ends
 
 The TUI, ACP and MCP-server front ends all run the same `Agent`, built the
-same way; they differ only in the `PermissionPrompter` (a TUI modal, ACP's
+same way; they differ only in the `PermissionPrompter` (a held strip in the TUI, ACP's
 `session/request_permission`, or the MCP tier filter) and in how events are
 rendered.
 

@@ -169,13 +169,14 @@ Every tool call passes through the gate before it runs:
    way to exit it. Belt-and-braces: in plan mode the mutating tools aren't
    even offered to the model in the request, so this gate tier is the
    backstop for a hallucinated call, not the primary UX.
-5. **Everything else** → an interactive confirmation modal, showing the exact
+5. **Everything else** → a held strip that asks for a signature, showing the exact
    target/command and (for edits) a diff. Choosing **Always Allow** caches that
    *exact* target `(program, args)` or path for the rest of the session —
    except for a target flagged by `runs_code_later` (below), where Always
-   Allow isn't offered at all. A command or diff taller than the modal is
-   wrapped and scrolls (Down/Up, PgDn/PgUp, Home/End); a marker row says how
-   many lines are below, and Always Allow (`A`) is offered only once the end of the
+   Allow isn't offered at all. A command or diff longer than the
+   strip's page is wrapped and scrolls (Down/Up, PgDn/PgUp, Home/End); a row
+   says which lines are on screen and how many there are, `y` does nothing in
+   a window too small to show any of it, and Always Allow (`A`) is offered only once the end of the
    text has been on screen; `a` jumps to the end. Enter denies.
 6. **Pre-approved commands**: entries in `permissions.allowed_commands` are
    seeded into the Always-Allow cache at startup, so a command you already
@@ -196,9 +197,9 @@ an XDG autostart entry (`~/.config/autostart/`), or a systemd user unit
 every time it's triggered — a new shell, a login, a service start — not
 just within this session, and Landlock only ever scopes *this* process's
 spawned children. These aren't blocked (editing your own dotfiles is a
-legitimate, common request), but tier 5's confirmation modal shows an
-extra warning line ("⚠ This file runs every time you open a shell —
-approving lets it run code outside the sandbox.") and doesn't offer
+legitimate, common request), but tier 5's request shows an
+extra warning line (in the terminal: "runs later: this file runs every time
+you open a shell, outside the sandbox") and doesn't offer
 **Always Allow** at all for such a target, in both the TUI and ACP's
 `session/request_permission` — one approval must not silently bless every
 future edit to a file with this kind of reach.
@@ -469,7 +470,7 @@ refreshes its check date without asking, unless the citation is suspicious
 other change waits for you.
 Because "cited" can be self-produced, a refresh says only that the model
 claims to have seen the value again. It changes no value, shows in the
-transcript as the propose call's `refreshed: …` result, and moves the
+conversation as the propose call's `refreshed: …` result, and moves the
 `checked` date `aivyx-coder notes show` prints. coder keeps no separate
 audit log of refreshes (Aivyx PA's audit log records them).
 

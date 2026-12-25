@@ -57,8 +57,8 @@ List the turns `/undo` can take back (the newest 50 snapshots are kept).
 
 ### `/diff`
 
-Show everything uncommitted in a scrollable view (↑ ↓, PgUp/PgDn,
-Home/End; Esc closes). `/diff turn` shows just the last turn's changes.
+Show everything uncommitted on its own strip (↑ ↓ and PgUp/PgDn scroll
+it; Esc goes back to the newest strip). `/diff turn` shows just the last turn's changes.
 Files on your deny list are never shown.
 
 ### `/commit`
@@ -128,7 +128,7 @@ marked so, its description and whether it is ready (or how many problems
 [param=value ...]` runs one with no model: you approve its plan once (never
 "always"), then every step goes through the normal checks (deny paths, plan
 mode, sandbox, checkpoints, secrets), and a step that must ask on its own
-still asks; the report appears in the transcript, the model is
+still asks; the report appears on the command's strip, the model is
 told the outcome with your next message, and `/undo` takes the run back like
 a turn. A value can't contain a space here; use the CLI for that.
 `/playbook freeze N [NAME]` saves the last N tool calls this session ran as

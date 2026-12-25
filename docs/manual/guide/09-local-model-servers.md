@@ -27,7 +27,7 @@ know: Ollama serves its *own* default context window (typically 4096)
 unless the model sets `num_ctx` or the service sets
 `OLLAMA_CONTEXT_LENGTH` — `/v1` cannot request more, and a too-small
 window truncates responses mid-thought (reasoning models burn it
-invisibly). aivyx probes for this at startup and warns in the transcript;
+invisibly). aivyx probes for this at startup and warns in a start-up note;
 the fix is a derived model (see `context_tokens` in the [configuration reference](../reference/03-configuration.md)).
 
 ### llama-server — recommended for serious use

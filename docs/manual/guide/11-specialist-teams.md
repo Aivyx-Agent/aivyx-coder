@@ -38,7 +38,8 @@ enabled = true
 Every specialist action goes through the same approvals as yours: you'll
 see prompts for a specialist's edits and commands just as for the lead's.
 Each specialist gets its own private temporary directory, and its steps
-show in the transcript.
+show on the page of the strip that started it. The plan's steps are strips
+of their own, marked with the specialist's name.
 
 ## Your own roster
 

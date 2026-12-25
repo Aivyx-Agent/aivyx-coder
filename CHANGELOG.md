@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **The terminal looks and reads differently.** Every message, tool call, task and mission step is a strip. What is planned stands above a red line that marks now, what needs your signature is held on it in yellow, and what runs or is done is below. Opening a strip shows its diff or output with the model's reason in the margin. This replaces the scrolling transcript, the task and mission panels, the approval pop-up and the full-screen `/diff` view. Slash commands and approval keys are the same.
+- ↑ and ↓ scroll the open strip and then open the next one; Ctrl+↑ and Ctrl+↓ go strip by strip; Esc goes back to the newest.
+- An approval says when it leaves this machine, and when it follows text that looked like a prompt injection.
+- `y` does nothing in a window too small to show any of what it would allow.
+
+### Added
+
+- `[ui] theme`: `dark` (default), `light` or `terminal`. `NO_COLOR` is honoured.
+
 ## [2.5.2] - 2026-12-23
 
 ### Fixed
