@@ -1,9 +1,9 @@
 # aivyx-coder
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/logos/aivyx-lockup-horizontal-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/logos/aivyx-lockup-horizontal-light.svg">
-  <img alt="aivyx-coder" src="docs/logos/aivyx-lockup-horizontal-light.svg" width="280">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/logos/coder-lockup-horizontal-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/logos/coder-lockup-horizontal-light.svg">
+  <img alt="aivyx-coder" src="docs/logos/coder-lockup-horizontal-light.svg" width="280">
 </picture>
 
 **Website:** [aivyx-ecosystem.com/coder](https://aivyx-ecosystem.com/coder/) · [User manual](https://aivyx-ecosystem.com/coder/manual/) · [Get started](https://aivyx-ecosystem.com/start/)
