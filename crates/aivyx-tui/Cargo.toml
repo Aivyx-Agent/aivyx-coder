@@ -7,7 +7,7 @@ publish.workspace = true
 
 [dependencies]
 aivyx-core = { version = "2.0.0", path = "../aivyx-core", default-features = false }
-aivyx-line = { path = "../../../aivyx-blocks/crates/line", features = ["tui"] }
+aivyx-line = { workspace = true, features = ["tui"] }
 aivyx-sandbox = { version = "2.0.0", path = "../aivyx-sandbox", default-features = false }
 aivyx-types = { version = "2.0.0", path = "../aivyx-types" }
 anyhow = "1.0.103"
