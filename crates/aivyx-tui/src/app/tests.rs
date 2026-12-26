@@ -1339,3 +1339,19 @@ fn a_frame_stays_quick_with_thousands_of_strips() {
     let frame = start.elapsed() / 10;
     assert!(frame < Duration::from_millis(150), "{frame:?} a frame, unoptimised");
 }
+
+#[tokio::test]
+async fn keys_pressed_together_arrive_together_and_later_ones_wake_it() {
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    let mut keys = rx;
+    tx.unbounded_send(1).unwrap();
+    tx.unbounded_send(2).unwrap();
+    assert_eq!(pressed(&mut keys).await, Some(vec![1, 2]));
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        tx.unbounded_send(3).unwrap();
+    });
+    let next = tokio::time::timeout(Duration::from_secs(5), pressed(&mut keys)).await;
+    assert_eq!(next.expect("a later key wakes it"), Some(vec![3]));
+    assert_eq!(pressed(&mut keys).await, None);
+}

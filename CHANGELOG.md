@@ -13,6 +13,10 @@
 
 - `[ui] theme`: `dark` (default), `light` or `terminal`. `NO_COLOR` is honoured.
 
+### Fixed
+
+- Keys pressed quickly no longer wait for a redraw each. In a long conversation they could fall behind, and an Enter among them could add a line instead of sending the message.
+
 ## [2.5.2] - 2026-12-23
 
 ### Fixed

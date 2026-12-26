@@ -10,7 +10,7 @@ use aivyx_line::tui::{InputBox, LineView, MIN_WIDTH, Styles};
 use aivyx_sandbox::{InjectionFinding, InjectionTaint, PlanMode, UserResponse};
 use aivyx_types::ToolOutput;
 use crossterm::event::{Event as CtEvent, EventStream, KeyCode, KeyEventKind, KeyModifiers};
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 use ratatui::layout::{Alignment, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Wrap};
@@ -271,168 +271,170 @@ pub async fn run(
     let mut agent_events_open = true;
     let mut permissions_open = true;
 
-    loop {
+    'session: loop {
         guard.terminal().draw(|frame| app.render(frame))?;
 
         let redraw_after = app.redraw_after();
         tokio::select! {
-            maybe_event = crossterm_events.next() => {
-                let Some(event) = maybe_event else { break };
-                let event = event?;
+            events = pressed(&mut crossterm_events) => {
+                let Some(events) = events else { break };
+                for event in events {
+                    let event = event?;
 
-                // A paste (with bracketed paste, one event) goes into the
-                // input box as text: never to an open prompt, and its line
-                // breaks don't send it.
-                if let CtEvent::Paste(text) = &event {
-                    app.paste(text);
-                    continue;
-                }
-
-                if let CtEvent::Key(key) = &event
-                    && key.kind == KeyEventKind::Press
-                {
-                    let now = Instant::now();
-                    let previous_key = app.last_key_at.replace(now);
-                    if app.approval.is_some() {
-                        let ctrl_c =
-                            key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL;
-                        if ctrl_c {
-                            app.resolve_permission(UserResponse::Deny(None));
-                            if let Some(cancellation) = active_cancellation.lock().unwrap().as_ref() {
-                                cancellation.cancel();
-                                app.cancel_requested = true;
-                            }
-                        } else {
-                            app.approval_key(key.code, key.modifiers, now);
-                        }
+                    // A paste (with bracketed paste, one event) goes into the
+                    // input box as text: never to an open prompt, and its line
+                    // breaks don't send it.
+                    if let CtEvent::Paste(text) = &event {
+                        app.paste(text);
                         continue;
                     }
 
-                    match (key.code, key.modifiers) {
-                        (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
-                            let cancellation = active_cancellation.lock().unwrap().clone();
-                            match cancellation {
-                                Some(cancellation) => {
+                    if let CtEvent::Key(key) = &event
+                        && key.kind == KeyEventKind::Press
+                    {
+                        let now = Instant::now();
+                        let previous_key = app.last_key_at.replace(now);
+                        if app.approval.is_some() {
+                            let ctrl_c =
+                                key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL;
+                            if ctrl_c {
+                                app.resolve_permission(UserResponse::Deny(None));
+                                if let Some(cancellation) = active_cancellation.lock().unwrap().as_ref() {
                                     cancellation.cancel();
                                     app.cancel_requested = true;
-                                    // Stopping usually means rethinking: what
-                                    // was queued goes back to the box.
-                                    app.unqueue_all();
                                 }
-                                None => break,
+                            } else {
+                                app.approval_key(key.code, key.modifiers, now);
                             }
                             continue;
                         }
-                        (KeyCode::Enter, KeyModifiers::NONE) => {
-                            if enter_is_part_of_paste(previous_key, now) {
-                                app.input.insert_newline();
+
+                        match (key.code, key.modifiers) {
+                            (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+                                let cancellation = active_cancellation.lock().unwrap().clone();
+                                match cancellation {
+                                    Some(cancellation) => {
+                                        cancellation.cancel();
+                                        app.cancel_requested = true;
+                                        // Stopping usually means rethinking: what
+                                        // was queued goes back to the box.
+                                        app.unqueue_all();
+                                    }
+                                    None => break 'session,
+                                }
                                 continue;
                             }
-                            let text = app.take_input();
-                            match classify_slash(&text) {
-                                SlashInput::Complete(name) => {
-                                    // The hint below the box says what it does;
-                                    // a second Enter runs it.
-                                    app.set_input(&command_with_room(name));
+                            (KeyCode::Enter, KeyModifiers::NONE) => {
+                                if enter_is_part_of_paste(previous_key, now) {
+                                    app.input.insert_newline();
                                     continue;
                                 }
-                                SlashInput::Unknown(word) => {
-                                    app.set_input(&text);
-                                    app.board.notice =
-                                        Some(format!("{word} isn't a command. /help lists them."));
-                                    continue;
+                                let text = app.take_input();
+                                match classify_slash(&text) {
+                                    SlashInput::Complete(name) => {
+                                        // The hint below the box says what it does;
+                                        // a second Enter runs it.
+                                        app.set_input(&command_with_room(name));
+                                        continue;
+                                    }
+                                    SlashInput::Unknown(word) => {
+                                        app.set_input(&text);
+                                        app.board.notice =
+                                            Some(format!("{word} isn't a command. /help lists them."));
+                                        continue;
+                                    }
+                                    SlashInput::Message | SlashInput::Command => {}
                                 }
-                                SlashInput::Message | SlashInput::Command => {}
-                            }
-                            if text.is_empty() {
-                                app.board.unfold();
-                            } else {
-                                if aivyx_core::commands::parse_slash_command(&text, "/quit").is_some() {
-                                    break;
-                                }
-                                if aivyx_core::commands::parse_slash_command(&text, "/help").is_some() {
-                                    app.show_help();
-                                } else if (aivyx_core::commands::parse_slash_command(&text, "/test")
-                                    .is_some()
-                                    || aivyx_core::commands::parse_slash_command(&text, "/resume")
-                                        .is_some())
-                                    && active_cancellation.lock().unwrap().is_some()
-                                {
-                                    app.board.notice = Some(
-                                        "Wait for the reply to finish (or press Ctrl+C) first."
-                                            .to_string(),
-                                    );
-                                } else if app.reject_input_after_autonomous_end() {
-                                    // Nothing reads `input_tx` any more.
-                                } else if app.inputs_in_flight > 0 {
-                                    // Sent when the reply in progress ends.
-                                    app.queued.push_back(text);
-                                    app.board.queue(&app.queued);
+                                if text.is_empty() {
+                                    app.board.unfold();
                                 } else {
-                                    app.push_user_message(text.clone());
-                                    app.inputs_in_flight += 1;
-                                    let _ = input_tx.send(text);
+                                    if aivyx_core::commands::parse_slash_command(&text, "/quit").is_some() {
+                                        break 'session;
+                                    }
+                                    if aivyx_core::commands::parse_slash_command(&text, "/help").is_some() {
+                                        app.show_help();
+                                    } else if (aivyx_core::commands::parse_slash_command(&text, "/test")
+                                        .is_some()
+                                        || aivyx_core::commands::parse_slash_command(&text, "/resume")
+                                            .is_some())
+                                        && active_cancellation.lock().unwrap().is_some()
+                                    {
+                                        app.board.notice = Some(
+                                            "Wait for the reply to finish (or press Ctrl+C) first."
+                                                .to_string(),
+                                        );
+                                    } else if app.reject_input_after_autonomous_end() {
+                                        // Nothing reads `input_tx` any more.
+                                    } else if app.inputs_in_flight > 0 {
+                                        // Sent when the reply in progress ends.
+                                        app.queued.push_back(text);
+                                        app.board.queue(&app.queued);
+                                    } else {
+                                        app.push_user_message(text.clone());
+                                        app.inputs_in_flight += 1;
+                                        let _ = input_tx.send(text);
+                                    }
                                 }
+                                continue;
                             }
-                            continue;
-                        }
-                        (KeyCode::Char('p'), KeyModifiers::CONTROL) => {
-                            if let Some(message) = app.toggle_plan_mode_and_maybe_approve() {
-                                app.inputs_in_flight += 1;
-                                let _ = input_tx.send(message);
+                            (KeyCode::Char('p'), KeyModifiers::CONTROL) => {
+                                if let Some(message) = app.toggle_plan_mode_and_maybe_approve() {
+                                    app.inputs_in_flight += 1;
+                                    let _ = input_tx.send(message);
+                                }
+                                continue;
                             }
-                            continue;
-                        }
-                        (KeyCode::Char('t'), KeyModifiers::CONTROL) => {
-                            app.board.toggle_reasoning();
-                            continue;
-                        }
-                        (KeyCode::Tab, KeyModifiers::NONE) => {
-                            let text = app.input.lines().join("\n");
-                            if let Some(completed) = complete_slash(&text) {
-                                app.set_input(&completed);
+                            (KeyCode::Char('t'), KeyModifiers::CONTROL) => {
+                                app.board.toggle_reasoning();
+                                continue;
                             }
-                            continue;
+                            (KeyCode::Tab, KeyModifiers::NONE) => {
+                                let text = app.input.lines().join("\n");
+                                if let Some(completed) = complete_slash(&text) {
+                                    app.set_input(&completed);
+                                }
+                                continue;
+                            }
+                            // Reading along the line. ↑/↓ do it while the
+                            // message is one line (in a longer one they move the
+                            // cursor); terminals that turn the mouse wheel into
+                            // ↑/↓ read with it too.
+                            (KeyCode::PageUp, _) => {
+                                app.board.scroll_page(false);
+                                continue;
+                            }
+                            (KeyCode::PageDown, _) => {
+                                app.board.scroll_page(true);
+                                continue;
+                            }
+                            (KeyCode::Up | KeyCode::Down, KeyModifiers::CONTROL) => {
+                                app.board.go(key.code == KeyCode::Down);
+                                continue;
+                            }
+                            (KeyCode::Up | KeyCode::Down, KeyModifiers::NONE)
+                                if app.input.lines().len() == 1 =>
+                            {
+                                app.board.arrow(key.code == KeyCode::Down);
+                                continue;
+                            }
+                            (KeyCode::Esc, KeyModifiers::NONE) | (KeyCode::End, KeyModifiers::CONTROL)
+                                if app.board.close() =>
+                            {
+                                continue;
+                            }
+                            (KeyCode::Esc, KeyModifiers::NONE) if app.take_back_queued() => {
+                                continue;
+                            }
+                            _ => {}
                         }
-                        // Reading along the line. ↑/↓ do it while the
-                        // message is one line (in a longer one they move the
-                        // cursor); terminals that turn the mouse wheel into
-                        // ↑/↓ read with it too.
-                        (KeyCode::PageUp, _) => {
-                            app.board.scroll_page(false);
-                            continue;
-                        }
-                        (KeyCode::PageDown, _) => {
-                            app.board.scroll_page(true);
-                            continue;
-                        }
-                        (KeyCode::Up | KeyCode::Down, KeyModifiers::CONTROL) => {
-                            app.board.go(key.code == KeyCode::Down);
-                            continue;
-                        }
-                        (KeyCode::Up | KeyCode::Down, KeyModifiers::NONE)
-                            if app.input.lines().len() == 1 =>
-                        {
-                            app.board.arrow(key.code == KeyCode::Down);
-                            continue;
-                        }
-                        (KeyCode::Esc, KeyModifiers::NONE) | (KeyCode::End, KeyModifiers::CONTROL)
-                            if app.board.close() =>
-                        {
-                            continue;
-                        }
-                        (KeyCode::Esc, KeyModifiers::NONE) if app.take_back_queued() => {
-                            continue;
-                        }
-                        _ => {}
                     }
-                }
 
-                if let CtEvent::Resize(cols, rows) = &event {
-                    repl_resize.resize(*cols, *rows);
-                }
+                    if let CtEvent::Resize(cols, rows) = &event {
+                        repl_resize.resize(*cols, *rows);
+                    }
 
-                app.input.input(event);
+                    app.input.input(event);
+                }
             }
             maybe_agent_event = agent_events_rx.recv(), if agent_events_open => {
                 match maybe_agent_event {
@@ -495,6 +497,26 @@ pub async fn run(
         println!("{summary}");
     }
     Ok(())
+}
+
+/// Every key already pressed, so they go into one frame: drawing after each
+/// would let them pile up behind a slow frame and look pasted. Polls with the
+/// task's own waker to the end, because the stream wakes only the last one
+/// that found it empty.
+async fn pressed<S: Stream + Unpin>(keys: &mut S) -> Option<Vec<S::Item>> {
+    use std::task::Poll;
+    let mut got = Vec::new();
+    std::future::poll_fn(|cx| {
+        loop {
+            match keys.poll_next_unpin(cx) {
+                Poll::Ready(Some(event)) => got.push(event),
+                Poll::Pending if got.is_empty() => return Poll::Pending,
+                Poll::Ready(None) if got.is_empty() => return Poll::Ready(None),
+                _ => return Poll::Ready(Some(std::mem::take(&mut got))),
+            }
+        }
+    })
+    .await
 }
 
 /// Handles every agent event already queued, so the next frame shows them
