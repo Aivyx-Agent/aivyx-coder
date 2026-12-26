@@ -43,691 +43,6 @@ fn validate_mcp_server_session_limits(ttl_secs: u64, max_concurrent: u32) -> any
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn config_notes_are_written_one_warning_per_line() {
-        let settings = Settings { load_notes: vec!["a".into(), "b".into()], ..Settings::default() };
-        let mut out = Vec::new();
-        write_config_notes(&settings, &mut out).unwrap();
-        assert_eq!(String::from_utf8(out).unwrap(), "warning: a\nwarning: b\n");
-    }
-
-    #[test]
-    fn a_build_result_passes_through_the_notes_helper_unchanged() {
-        let settings = Settings::default();
-        assert_eq!(notes_on_build_error::<_, String>(Ok(1), &settings), Ok(1));
-        assert_eq!(notes_on_build_error::<i32, _>(Err("boom".to_string()), &settings), Err("boom".to_string()));
-    }
-
-    /// Every config key, as `docs/stable/config.txt` lists it, one per line:
-    ///
-    /// - `path = default`: a key and its default (`null`: unset), from
-    ///   `Settings::default()`.
-    /// - `path[].field: type` and `path.*.field: type`: a field of each
-    ///   list entry or table entry (`?`: optional).
-    /// - ` (one of: a | b)`: the values an enum key accepts.
-    /// - `old (deprecated: use new)`: a deprecated spelling still read.
-    /// - ` (build-time feature)`: a key, or `key = "value"` for one enum
-    ///   value, only a non-default build uses
-    ///   (`aivyx_config::BUILD_TIME_FEATURE_CONFIG`); not stable.
-    ///
-    /// The keys and the enum values come from tracing `Settings`' own
-    /// `Deserialize` (serde-reflection), so a key skipped when serialized
-    /// (an unset `Option`) and the fields inside empty lists are listed too.
-    fn config_snapshot() -> Vec<String> {
-        use serde_reflection::{ContainerFormat, Format, Registry, Tracer, TracerConfig};
-
-        let mut tracer = Tracer::new(TracerConfig::default());
-        tracer.trace_simple_type::<Settings>().expect("Settings traces");
-        // Each enum is traced on its own so every variant is seen.
-        // `registry()` below fails, naming the enum, for one not listed here.
-        tracer.trace_simple_type::<aivyx_config::BackendKind>().unwrap();
-        tracer.trace_simple_type::<aivyx_config::EditFormat>().unwrap();
-        tracer.trace_simple_type::<aivyx_config::PermissionMode>().unwrap();
-        tracer.trace_simple_type::<aivyx_config::UiTheme>().unwrap();
-        tracer.trace_simple_type::<aivyx_route::Locality>().unwrap();
-        tracer.trace_simple_type::<aivyx_route::Capability>().unwrap();
-        tracer.trace_simple_type::<aivyx_route::EndpointKind>().unwrap();
-        tracer.trace_simple_type::<aivyx_route::Strength>().unwrap();
-        tracer.trace_simple_type::<aivyx_route::Tier>().unwrap();
-        let registry = tracer.registry().unwrap_or_else(|e| {
-            panic!("a config enum is not traced in config_snapshot (add it there): {e:?}")
-        });
-        // String keys parsed into a fixed set after loading.
-        let string_sets: [(&str, Vec<&str>); 1] = [(
-            "mcp_server.max_access_level",
-            aivyx_mcp_server::AccessLevel::ALL.iter().map(|l| l.as_str()).collect(),
-        )];
-        let defaults = serde_json::to_value(Settings::default()).unwrap();
-        use aivyx_config::BUILD_TIME_FEATURE_CONFIG as BUILD_TIME;
-        const BUILD_TIME_TAG: &str = " (build-time feature)";
-
-        fn variants(registry: &Registry, f: &Format) -> Option<Vec<String>> {
-            match f {
-                Format::Option(inner) | Format::Seq(inner) => variants(registry, inner),
-                Format::TypeName(t) => match registry.get(t) {
-                    Some(ContainerFormat::Enum(vs)) => {
-                        // serde-reflection names a variant by the last of its
-                        // aliases; `Locality::Shared` reads `"cloud"` as one
-                        // (until 3.0), so show the real name. Only for
-                        // `Locality`: any other `cloud` variant is real.
-                        let is_locality = t == "Locality";
-                        Some(
-                            vs.values()
-                                .map(|v| match v.name.as_str() {
-                                    "cloud" if is_locality => "shared".to_string(),
-                                    name => name.to_string(),
-                                })
-                                .collect(),
-                        )
-                    }
-                    _ => None,
-                },
-                _ => None,
-            }
-        }
-        fn type_name(registry: &Registry, f: &Format) -> String {
-            match f {
-                Format::Option(inner) => format!("{}?", type_name(registry, inner)),
-                Format::Seq(inner) => format!("[{}]", type_name(registry, inner)),
-                Format::Map { value, .. } => format!("{{{}}}", type_name(registry, value)),
-                Format::Str => "string".into(),
-                Format::Bool => "bool".into(),
-                Format::U8
-                | Format::U16
-                | Format::U32
-                | Format::U64
-                | Format::I32
-                | Format::I64 => "integer".into(),
-                Format::F32 | Format::F64 => "number".into(),
-                Format::TypeName(_) if variants(registry, f).is_some() => "enum".into(),
-                other => panic!("config_snapshot: no name for {other:?}"),
-            }
-        }
-        fn struct_of<'f>(registry: &Registry, f: &'f Format) -> Option<&'f str> {
-            match f {
-                Format::TypeName(t)
-                    if matches!(registry.get(t), Some(ContainerFormat::Struct(_))) =>
-                {
-                    Some(t)
-                }
-                _ => None,
-            }
-        }
-        struct Walk<'a> {
-            registry: &'a Registry,
-            defaults: &'a serde_json::Value,
-            string_sets: &'a [(&'a str, Vec<&'a str>)],
-            out: Vec<String>,
-        }
-        impl Walk<'_> {
-            fn default_of(&self, path: &str) -> String {
-                let mut v = self.defaults;
-                for seg in path.split('.') {
-                    match v.get(seg) {
-                        Some(next) => v = next,
-                        None => return "null".into(),
-                    }
-                }
-                v.to_string()
-            }
-            fn leaf(&mut self, path: &str, f: &Format, in_entry: bool) {
-                let mut line = if in_entry {
-                    format!("{path}: {}", type_name(self.registry, f))
-                } else {
-                    format!("{path} = {}", self.default_of(path))
-                };
-                let set = variants(self.registry, f).or_else(|| {
-                    self.string_sets
-                        .iter()
-                        .find(|(p, _)| *p == path)
-                        .map(|(_, vs)| vs.iter().map(|v| v.to_string()).collect())
-                });
-                if let Some(mut set) = set {
-                    // A build-time-feature value gets its own tagged line.
-                    for (_, value) in BUILD_TIME.iter().filter(|(k, _)| *k == path) {
-                        let Some(value) = value else { continue };
-                        let before = set.len();
-                        set.retain(|v| v != value);
-                        assert!(set.len() < before, "{path} has no value {value}");
-                        self.out.push(format!("{path} = \"{value}\"{BUILD_TIME_TAG}"));
-                    }
-                    line.push_str(&format!(" (one of: {})", set.join(" | ")));
-                }
-                if BUILD_TIME.contains(&(path, None)) {
-                    line.push_str(BUILD_TIME_TAG);
-                }
-                self.out.push(line);
-            }
-            fn fields(&mut self, prefix: &str, name: &str, in_entry: bool) {
-                let Some(ContainerFormat::Struct(fields)) = self.registry.get(name) else {
-                    panic!("config_snapshot: {name} is not a struct");
-                };
-                for field in fields {
-                    let path = if prefix.is_empty() {
-                        field.name.clone()
-                    } else {
-                        format!("{prefix}.{}", field.name)
-                    };
-                    if aivyx_config::DEPRECATED_KEYS.iter().any(|(old, _)| *old == path) {
-                        continue;
-                    }
-                    let inner = match &field.value {
-                        Format::Option(inner) => inner.as_ref(),
-                        other => other,
-                    };
-                    if let Some(s) = struct_of(self.registry, inner) {
-                        // An optional table (`council.chairman = null`): its
-                        // fields are listed like an entry's.
-                        let optional = matches!(field.value, Format::Option(_));
-                        if optional && !in_entry {
-                            self.out.push(format!("{path} = {}", self.default_of(&path)));
-                        }
-                        self.fields(&path, s, in_entry || optional);
-                        continue;
-                    }
-                    let entry = match inner {
-                        Format::Seq(e) => {
-                            struct_of(self.registry, e).map(|s| (format!("{path}[]"), s))
-                        }
-                        Format::Map { value, .. } => {
-                            struct_of(self.registry, value).map(|s| (format!("{path}.*"), s))
-                        }
-                        _ => None,
-                    };
-                    match entry {
-                        Some((entry_path, s)) => {
-                            if !in_entry {
-                                self.out.push(format!("{path} = {}", self.default_of(&path)));
-                            }
-                            self.fields(&entry_path, s, true);
-                        }
-                        None => self.leaf(&path, &field.value, in_entry),
-                    }
-                }
-            }
-        }
-        let mut walk = Walk {
-            registry: &registry,
-            defaults: &defaults,
-            string_sets: &string_sets,
-            out: Vec::new(),
-        };
-        walk.fields("", "Settings", false);
-        let mut config = walk.out;
-        // Deprecated spellings still read (and warned about) across 1.x.
-        for (old, new) in aivyx_config::DEPRECATED_KEYS {
-            config.push(format!("{old} (deprecated: use {new})"));
-        }
-        config.sort();
-        for (key, value) in BUILD_TIME {
-            let tagged = match value {
-                Some(value) => format!("{key} = \"{value}\"{BUILD_TIME_TAG}"),
-                None => format!("{key} = "),
-            };
-            assert!(
-                config.iter().any(|l| l.starts_with(&tagged) && l.ends_with(BUILD_TIME_TAG)),
-                "BUILD_TIME_FEATURE_CONFIG names {key} {value:?}, which no config line tags"
-            );
-        }
-        config
-    }
-
-    /// The stable surface coder 1.0 promises (docs/COMPATIBILITY.md): config
-    /// keys with their defaults, CLI flags, and format versions. A change here
-    /// fails until `UPDATE_STABLE_SURFACE=1 cargo test` rewrites docs/stable/
-    /// on purpose.
-    fn stable_surface() -> [(&'static str, String); 3] {
-        use clap::CommandFactory;
-        let config = config_snapshot();
-        // CLI: every subcommand path and its arguments with value names.
-        fn flags(path: &str, cmd: &clap::Command, out: &mut Vec<String>) {
-            for arg in cmd.get_arguments() {
-                if arg.is_hide_set() {
-                    continue;
-                }
-                let name = match (arg.get_long(), arg.get_short()) {
-                    (Some(l), _) => format!("--{l}"),
-                    (None, Some(s)) => format!("-{s}"),
-                    (None, None) => format!("<{}>", arg.get_id()),
-                };
-                let value = arg
-                    .get_value_names()
-                    .filter(|_| arg.get_action().takes_values() && arg.get_long().is_some())
-                    .map(|v| {
-                        format!(
-                            " <{}>",
-                            v.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" ")
-                        )
-                    })
-                    .unwrap_or_default();
-                out.push(format!("{path} {name}{value}"));
-            }
-            for sub in cmd.get_subcommands() {
-                if !sub.is_hide_set() {
-                    flags(&format!("{path} {}", sub.get_name()), sub, out);
-                }
-            }
-        }
-        let mut cli = Vec::new();
-        flags("aivyx-coder", &Cli::command(), &mut cli);
-        cli.sort();
-        // Formats: the version constants coder writes.
-        let formats = [
-            format!("report.report_version = {}", aivyx_core::run_facts::REPORT_VERSION),
-            format!("session.version = {}", aivyx_core::session::SESSION_VERSION),
-            "pack.formats = 2".to_string(),
-        ];
-        [
-            ("config.txt", config.join("\n") + "\n"),
-            ("cli.txt", cli.join("\n") + "\n"),
-            ("formats.txt", formats.join("\n") + "\n"),
-        ]
-    }
-
-    #[test]
-    fn stable_surface_matches_the_snapshot() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/stable");
-        let update = std::env::var_os("UPDATE_STABLE_SURFACE").is_some();
-        for (name, text) in stable_surface() {
-            let path = dir.join(name);
-            if update {
-                std::fs::create_dir_all(&dir).unwrap();
-                std::fs::write(&path, &text).unwrap();
-                continue;
-            }
-            let saved = std::fs::read_to_string(&path).unwrap_or_default();
-            assert!(
-                saved == text,
-                "docs/stable/{name} differs from the code: a change to coder's stable surface \
-                 (docs/COMPATIBILITY.md). If it is intended, run \
-                 UPDATE_STABLE_SURFACE=1 cargo test -p aivyx-coder stable_surface and commit docs/stable/"
-            );
-        }
-    }
-
-    #[test]
-    fn help_is_one_plain_line_per_flag() {
-        use clap::CommandFactory;
-        let short = Cli::command().render_help().to_string();
-        let long = Cli::command().render_long_help().to_string();
-        for text in [&short, &long] {
-            for internal in [
-                "InitializeResponse",
-                "session/set_mode",
-                "aivyx-acp",
-                "[autonomous]",
-                "[verification]",
-                "ACP's own",
-            ] {
-                assert!(!text.contains(internal), "{internal} in help:\n{text}");
-            }
-        }
-        // -h: every flag is a single line, however long its --help text is.
-        let options = short.split("Options:").nth(1).unwrap();
-        for line in options.lines().filter(|l| l.trim_start().starts_with('-')) {
-            assert!(line.len() < 130, "flag line too long for -h: {line}");
-        }
-        assert!(short.contains("--auto <AUTO>") && short.contains("Work unattended toward a goal"));
-        assert!(!short.contains("budget"), "the long text belongs to --help:\n{short}");
-        assert!(long.contains("budget"), "{long}");
-    }
-
-    #[test]
-    fn every_flag_has_a_command_line_reference_heading() {
-        use clap::CommandFactory;
-        let manual = include_str!("../../../docs/manual/reference/01-command-line.md");
-        let missing: Vec<String> = Cli::command()
-            .get_arguments()
-            .filter_map(|a| a.get_long())
-            .map(|l| format!("--{l}"))
-            .filter(|f| !manual.contains(&format!("### `{f}")))
-            .collect();
-        assert!(
-            missing.is_empty(),
-            "docs/manual/reference/01-command-line.md has no heading for: {missing:?}"
-        );
-    }
-
-    #[test]
-    fn every_subcommand_has_a_command_line_reference_heading() {
-        use clap::CommandFactory;
-        let manual = include_str!("../../../docs/manual/reference/01-command-line.md");
-        let mut missing = Vec::new();
-        for cmd in Cli::command().get_subcommands() {
-            for sub in cmd.get_subcommands() {
-                let heading = format!("### `{} {}`", cmd.get_name(), sub.get_name());
-                if !manual.contains(&heading) {
-                    missing.push(heading);
-                }
-            }
-        }
-        assert!(missing.is_empty(), "docs/manual/reference/01-command-line.md lacks: {missing:?}");
-    }
-
-    #[test]
-    fn every_secret_parse_error_is_free_of_raw_arguments() {
-        for args in [
-            vec!["aivyx-coder", "secret", "hunter2hunter2"],
-            vec!["aivyx-coder", "--plan", "secret", "set", "x", "hunter2hunter2"],
-            vec!["aivyx-coder", "secret", "set", "x"],
-            vec!["aivyx-coder", "secret", "set", "x", "--tools", "t", "--bogus=hunter2hunter2"],
-        ] {
-            let err = Cli::try_parse_from(&args).unwrap_err();
-            let shown = secret_cli::sanitized_parse_error(&err).unwrap();
-            assert!(!shown.contains("hunter2"), "{args:?}: {shown}");
-            assert!(
-                secret_cli::is_secret_invocation(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
-            );
-        }
-    }
-
-    #[test]
-    fn pack_subcommands_parse() {
-        let cli = Cli::try_parse_from(["aivyx-coder", "pack", "use", "bm", "--global"]).unwrap();
-        assert!(matches!(
-            cli.command,
-            Some(Command::Pack { action: PackAction::Use { ref name, global: true, yes: false } }) if name == "bm"
-        ));
-        let cli = Cli::try_parse_from(["aivyx-coder", "pack", "use", "bm", "--yes"]).unwrap();
-        assert!(matches!(
-            cli.command,
-            Some(Command::Pack { action: PackAction::Use { global: false, yes: true, .. } })
-        ));
-        assert!(Cli::try_parse_from(["aivyx-coder", "pack", "frobnicate"]).is_err());
-    }
-
-    #[test]
-    fn validate_mcp_server_session_limits_rejects_zero_ttl() {
-        let err = validate_mcp_server_session_limits(0, 8).unwrap_err();
-        assert!(err.to_string().contains("session_ttl_secs"));
-    }
-
-    #[test]
-    fn validate_mcp_server_session_limits_rejects_zero_max_concurrent() {
-        let err = validate_mcp_server_session_limits(1800, 0).unwrap_err();
-        assert!(err.to_string().contains("max_concurrent_sessions"));
-    }
-
-    #[test]
-    fn validate_mcp_server_session_limits_accepts_real_defaults() {
-        assert!(validate_mcp_server_session_limits(1800, 8).is_ok());
-    }
-
-    #[test]
-    fn headless_and_verbose_need_auto() {
-        let cli = Cli::try_parse_from(["aivyx-coder", "--auto", "go", "--headless", "-v"]).unwrap();
-        assert!(cli.headless && cli.verbose);
-        assert!(Cli::try_parse_from(["aivyx-coder", "--headless"]).is_err());
-        assert!(Cli::try_parse_from(["aivyx-coder", "--verbose"]).is_err());
-    }
-
-    #[test]
-    fn report_needs_auto() {
-        assert!(Cli::try_parse_from(["aivyx-coder", "--report", "r.json"]).is_err());
-        let cli =
-            Cli::try_parse_from(["aivyx-coder", "--auto", "go", "--report", "r.json"]).unwrap();
-        assert_eq!(cli.report, Some(std::path::PathBuf::from("r.json")));
-    }
-
-    #[test]
-    fn resume_flag_forms() {
-        assert_eq!(Cli::try_parse_from(["aivyx-coder"]).unwrap().resume, None);
-        assert_eq!(
-            Cli::try_parse_from(["aivyx-coder", "--resume"]).unwrap().resume,
-            Some(None)
-        );
-        assert_eq!(
-            Cli::try_parse_from(["aivyx-coder", "--resume=2"]).unwrap().resume,
-            Some(Some(2))
-        );
-        assert_eq!(
-            Cli::try_parse_from(["aivyx-coder", "--resume=0"]).unwrap().resume,
-            Some(Some(0))
-        );
-        assert!(Cli::try_parse_from(["aivyx-coder", "--resume=x"]).is_err());
-    }
-
-    use aivyx_tools::ToolExecutor;
-
-    fn prompt_test_executor() -> ToolExecutor {
-        use aivyx_sandbox::{
-            NoopConfiner, PermissionDecision, PermissionGate, PermissionRequest,
-        };
-        use aivyx_tools::{
-            DeleteFileTool, EditFileTool, GitCommitTool, GitReadTool, ReadFileTool, ReplSendTool,
-            ReplStartTool, ReplStopTool, RunShellTool, ToolRegistry, WriteFileTool,
-            new_shared_repl_session,
-        };
-
-        struct AllowAll;
-        #[async_trait::async_trait]
-        impl PermissionGate for AllowAll {
-            async fn check(&self, _r: &PermissionRequest) -> PermissionDecision {
-                PermissionDecision::Allow
-            }
-        }
-
-        let mut registry = ToolRegistry::new();
-        registry.register(Arc::new(ReadFileTool));
-        registry.register(Arc::new(WriteFileTool));
-        registry.register(Arc::new(EditFileTool));
-        registry.register(Arc::new(RunShellTool));
-        registry.register(Arc::new(GitReadTool::new(vec![])));
-        registry.register(Arc::new(GitCommitTool::new(vec![])));
-        // The tools whose descriptions name other tools: the "no hidden
-        // name anywhere" assertion is only meaningful with them present.
-        let session = new_shared_repl_session();
-        let window = std::time::Duration::from_millis(50);
-        registry.register(Arc::new(DeleteFileTool));
-        registry.register(Arc::new(ReplStartTool::new(
-            Arc::clone(&session),
-            window,
-            window,
-            window,
-        )));
-        registry.register(Arc::new(ReplSendTool::new(
-            Arc::clone(&session),
-            window,
-            window,
-            None,
-        )));
-        registry.register(Arc::new(ReplStopTool::new(session)));
-        ToolExecutor::new(registry, Arc::new(AllowAll), Arc::new(NoopConfiner))
-    }
-
-    /// The main agent's system prompt as it was built before the tool list
-    /// followed each request: the whole list rendered once, at startup.
-    fn legacy_static_prompt(
-        executor: &ToolExecutor,
-        edit_format: EditFormat,
-        hidden: &[&str],
-    ) -> String {
-        use std::fmt::Write as _;
-        let unattended = !hidden.is_empty();
-        let mut prompt = build_system_prompt(edit_format, unattended);
-        let definitions: Vec<_> = executor
-            .definitions()
-            .into_iter()
-            .filter(|d| {
-                edit_format == EditFormat::Native
-                    || (d.name != "edit_file" && d.name != "write_file")
-            })
-            .filter(|d| !hidden.contains(&d.name.as_str()))
-            .collect();
-        if definitions.is_empty() {
-            prompt.push_str("\n\nYou have no tools available in this session.");
-            return prompt;
-        }
-        prompt.push_str("\n\nAvailable tools:");
-        for def in &definitions {
-            let _ = write!(prompt, "\n- {}: {}", def.name, def.description);
-        }
-        prompt
-    }
-
-    /// An `Agent` over `prompt_test_executor()`, the way `agent_builder`
-    /// builds the main one: `system_prompt` plus, when `advertise`, the
-    /// per-request tool section.
-    fn prompt_test_agent(
-        system_prompt: String,
-        edit_format: EditFormat,
-        autonomous: bool,
-        advertise: bool,
-    ) -> aivyx_core::Agent {
-        prompt_test_agent_with_plan(
-            system_prompt,
-            edit_format,
-            autonomous,
-            advertise,
-            aivyx_sandbox::PlanMode::new(),
-        )
-    }
-
-    fn prompt_test_agent_with_plan(
-        system_prompt: String,
-        edit_format: EditFormat,
-        autonomous: bool,
-        advertise: bool,
-        plan_mode: aivyx_sandbox::PlanMode,
-    ) -> aivyx_core::Agent {
-        let llm: Arc<dyn aivyx_llm::LlmBackend> = Arc::new(
-            aivyx_llm::OpenAiCompatBackend::new("http://127.0.0.1:9/v1", "unused", None).unwrap(),
-        );
-        let autonomous_mode = aivyx_sandbox::AutonomousMode::new();
-        autonomous_mode.set_active(autonomous);
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut agent = aivyx_core::Agent::new(
-            llm,
-            prompt_test_executor(),
-            system_prompt,
-            aivyx_core::AgentConfig {
-                edit_format,
-                ..Default::default()
-            },
-            Arc::default(),
-            plan_mode,
-            autonomous_mode,
-            tx,
-        );
-        agent.set_advertise_tools(advertise);
-        agent
-    }
-
-    #[test]
-    fn interactive_system_prompt_lists_every_tool_and_promises_approvals() {
-        let agent = prompt_test_agent(
-            build_system_prompt(EditFormat::Native, false),
-            EditFormat::Native,
-            false,
-            true,
-        );
-        let prompt = agent.system_prompt_text();
-        assert!(prompt.starts_with(SYSTEM_PROMPT_PREAMBLE), "{prompt}");
-        assert!(prompt.contains(TOOL_GUIDANCE_NATIVE), "{prompt}");
-        assert!(prompt.contains(SANDBOX_RULE), "{prompt}");
-        assert!(prompt.contains(aivyx_core::FIXED_INPUTS_RULE), "{prompt}");
-        for tool in ["- run_shell:", "- git_commit:", "- read_file:", "- write_file:"] {
-            assert!(prompt.contains(tool), "{tool} missing: {prompt}");
-        }
-    }
-
-    #[test]
-    fn act_mode_system_prompt_is_byte_identical_to_the_static_one() {
-        for format in [EditFormat::Native, EditFormat::Prompted] {
-            let legacy = legacy_static_prompt(&prompt_test_executor(), format, &[]);
-            let before = prompt_test_agent(legacy, format, false, false).system_prompt_text();
-            let after = prompt_test_agent(build_system_prompt(format, false), format, false, true)
-                .system_prompt_text();
-            assert_eq!(after, before, "{format:?}");
-        }
-        // The prompted list really drops the edit tools (non-vacuous: the
-        // registry has both).
-        let prompted = prompt_test_agent(
-            build_system_prompt(EditFormat::Prompted, false),
-            EditFormat::Prompted,
-            false,
-            true,
-        )
-        .system_prompt_text();
-        assert!(!prompted.contains("- write_file:"), "{prompted}");
-        assert!(!prompted.contains("- edit_file:"), "{prompted}");
-    }
-
-    const WITHHELD_IN_PLAN: &[&str] = &[
-        "run_shell",
-        "git_commit",
-        "write_file",
-        "edit_file",
-        "delete_file",
-        "move_file",
-        "patch_file",
-        "repl_",
-    ];
-
-    #[test]
-    fn plan_mode_prompt_names_no_withheld_tool_and_act_prompt_returns() {
-        for format in [EditFormat::Native, EditFormat::Prompted] {
-            let plan = aivyx_sandbox::PlanMode::new();
-            let mut agent = prompt_test_agent_with_plan(
-                build_system_prompt(format, false),
-                format,
-                false,
-                true,
-                plan.clone(),
-            );
-            agent.set_plan_mode_system_prompt(build_plan_system_prompt());
-            let act = agent.system_prompt_text();
-            plan.set_active(true);
-            let planning = agent.system_prompt_text();
-            assert!(planning.contains(TOOL_GUIDANCE_PLAN), "{format:?}: {planning}");
-            assert!(planning.contains("PLAN MODE is active"), "{planning}");
-            assert!(!planning.contains("approval prompt"), "{planning}");
-            for hidden in WITHHELD_IN_PLAN {
-                assert!(
-                    !planning.contains(hidden),
-                    "{hidden} in plan-mode prompt ({format:?}): {planning}"
-                );
-            }
-            plan.set_active(false);
-            assert_eq!(agent.system_prompt_text(), act, "{format:?}");
-            // Act prompt is still the legacy one, byte for byte.
-            let legacy = legacy_static_prompt(&prompt_test_executor(), format, &[]);
-            assert_eq!(
-                act,
-                prompt_test_agent(legacy, format, false, false).system_prompt_text()
-            );
-        }
-    }
-
-    #[test]
-    fn autonomous_system_prompt_omits_the_tools_the_agent_withholds() {
-        for format in [EditFormat::Native, EditFormat::Prompted] {
-            let agent = prompt_test_agent(build_system_prompt(format, true), format, true, true);
-            let prompt = agent.system_prompt_text();
-            for hidden in aivyx_core::AUTONOMOUS_HIDDEN_TOOLS {
-                assert!(
-                    !prompt.contains(hidden),
-                    "{hidden} advertised under --auto: {prompt}"
-                );
-            }
-            assert!(!prompt.contains("approval prompt"), "{prompt}");
-            assert!(prompt.contains(SANDBOX_RULE), "{prompt}");
-            assert!(prompt.contains(aivyx_core::FIXED_INPUTS_RULE), "{prompt}");
-            assert!(prompt.contains("- read_file:"), "{prompt}");
-            assert!(prompt.contains("- git_read:"), "{prompt}");
-            let sent: Vec<String> =
-                agent.request_tool_definitions().into_iter().map(|d| d.name).collect();
-            for name in &sent {
-                assert!(prompt.contains(&format!("\n- {name}: ")), "{name}: {prompt}");
-            }
-        }
-    }
-}
-
 /// Applied when an `allowed_commands` entry doesn't set its own
 /// `timeout_secs`.
 const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 300;
@@ -1618,4 +933,689 @@ fn init_tracing() -> anyhow::Result<tracing_appender::non_blocking::WorkerGuard>
         .init();
 
     Ok(guard)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_notes_are_written_one_warning_per_line() {
+        let settings = Settings { load_notes: vec!["a".into(), "b".into()], ..Settings::default() };
+        let mut out = Vec::new();
+        write_config_notes(&settings, &mut out).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "warning: a\nwarning: b\n");
+    }
+
+    #[test]
+    fn a_build_result_passes_through_the_notes_helper_unchanged() {
+        let settings = Settings::default();
+        assert_eq!(notes_on_build_error::<_, String>(Ok(1), &settings), Ok(1));
+        assert_eq!(notes_on_build_error::<i32, _>(Err("boom".to_string()), &settings), Err("boom".to_string()));
+    }
+
+    /// Every config key, as `docs/stable/config.txt` lists it, one per line:
+    ///
+    /// - `path = default`: a key and its default (`null`: unset), from
+    ///   `Settings::default()`.
+    /// - `path[].field: type` and `path.*.field: type`: a field of each
+    ///   list entry or table entry (`?`: optional).
+    /// - ` (one of: a | b)`: the values an enum key accepts.
+    /// - `old (deprecated: use new)`: a deprecated spelling still read.
+    /// - ` (build-time feature)`: a key, or `key = "value"` for one enum
+    ///   value, only a non-default build uses
+    ///   (`aivyx_config::BUILD_TIME_FEATURE_CONFIG`); not stable.
+    ///
+    /// The keys and the enum values come from tracing `Settings`' own
+    /// `Deserialize` (serde-reflection), so a key skipped when serialized
+    /// (an unset `Option`) and the fields inside empty lists are listed too.
+    fn config_snapshot() -> Vec<String> {
+        use serde_reflection::{ContainerFormat, Format, Registry, Tracer, TracerConfig};
+
+        let mut tracer = Tracer::new(TracerConfig::default());
+        tracer.trace_simple_type::<Settings>().expect("Settings traces");
+        // Each enum is traced on its own so every variant is seen.
+        // `registry()` below fails, naming the enum, for one not listed here.
+        tracer.trace_simple_type::<aivyx_config::BackendKind>().unwrap();
+        tracer.trace_simple_type::<aivyx_config::EditFormat>().unwrap();
+        tracer.trace_simple_type::<aivyx_config::PermissionMode>().unwrap();
+        tracer.trace_simple_type::<aivyx_config::UiTheme>().unwrap();
+        tracer.trace_simple_type::<aivyx_route::Locality>().unwrap();
+        tracer.trace_simple_type::<aivyx_route::Capability>().unwrap();
+        tracer.trace_simple_type::<aivyx_route::EndpointKind>().unwrap();
+        tracer.trace_simple_type::<aivyx_route::Strength>().unwrap();
+        tracer.trace_simple_type::<aivyx_route::Tier>().unwrap();
+        let registry = tracer.registry().unwrap_or_else(|e| {
+            panic!("a config enum is not traced in config_snapshot (add it there): {e:?}")
+        });
+        // String keys parsed into a fixed set after loading.
+        let string_sets: [(&str, Vec<&str>); 1] = [(
+            "mcp_server.max_access_level",
+            aivyx_mcp_server::AccessLevel::ALL.iter().map(|l| l.as_str()).collect(),
+        )];
+        let defaults = serde_json::to_value(Settings::default()).unwrap();
+        use aivyx_config::BUILD_TIME_FEATURE_CONFIG as BUILD_TIME;
+        const BUILD_TIME_TAG: &str = " (build-time feature)";
+
+        fn variants(registry: &Registry, f: &Format) -> Option<Vec<String>> {
+            match f {
+                Format::Option(inner) | Format::Seq(inner) => variants(registry, inner),
+                Format::TypeName(t) => match registry.get(t) {
+                    Some(ContainerFormat::Enum(vs)) => {
+                        // serde-reflection names a variant by the last of its
+                        // aliases; `Locality::Shared` reads `"cloud"` as one
+                        // (until 3.0), so show the real name. Only for
+                        // `Locality`: any other `cloud` variant is real.
+                        let is_locality = t == "Locality";
+                        Some(
+                            vs.values()
+                                .map(|v| match v.name.as_str() {
+                                    "cloud" if is_locality => "shared".to_string(),
+                                    name => name.to_string(),
+                                })
+                                .collect(),
+                        )
+                    }
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        fn type_name(registry: &Registry, f: &Format) -> String {
+            match f {
+                Format::Option(inner) => format!("{}?", type_name(registry, inner)),
+                Format::Seq(inner) => format!("[{}]", type_name(registry, inner)),
+                Format::Map { value, .. } => format!("{{{}}}", type_name(registry, value)),
+                Format::Str => "string".into(),
+                Format::Bool => "bool".into(),
+                Format::U8
+                | Format::U16
+                | Format::U32
+                | Format::U64
+                | Format::I32
+                | Format::I64 => "integer".into(),
+                Format::F32 | Format::F64 => "number".into(),
+                Format::TypeName(_) if variants(registry, f).is_some() => "enum".into(),
+                other => panic!("config_snapshot: no name for {other:?}"),
+            }
+        }
+        fn struct_of<'f>(registry: &Registry, f: &'f Format) -> Option<&'f str> {
+            match f {
+                Format::TypeName(t)
+                    if matches!(registry.get(t), Some(ContainerFormat::Struct(_))) =>
+                {
+                    Some(t)
+                }
+                _ => None,
+            }
+        }
+        struct Walk<'a> {
+            registry: &'a Registry,
+            defaults: &'a serde_json::Value,
+            string_sets: &'a [(&'a str, Vec<&'a str>)],
+            out: Vec<String>,
+        }
+        impl Walk<'_> {
+            fn default_of(&self, path: &str) -> String {
+                let mut v = self.defaults;
+                for seg in path.split('.') {
+                    match v.get(seg) {
+                        Some(next) => v = next,
+                        None => return "null".into(),
+                    }
+                }
+                v.to_string()
+            }
+            fn leaf(&mut self, path: &str, f: &Format, in_entry: bool) {
+                let mut line = if in_entry {
+                    format!("{path}: {}", type_name(self.registry, f))
+                } else {
+                    format!("{path} = {}", self.default_of(path))
+                };
+                let set = variants(self.registry, f).or_else(|| {
+                    self.string_sets
+                        .iter()
+                        .find(|(p, _)| *p == path)
+                        .map(|(_, vs)| vs.iter().map(|v| v.to_string()).collect())
+                });
+                if let Some(mut set) = set {
+                    // A build-time-feature value gets its own tagged line.
+                    for (_, value) in BUILD_TIME.iter().filter(|(k, _)| *k == path) {
+                        let Some(value) = value else { continue };
+                        let before = set.len();
+                        set.retain(|v| v != value);
+                        assert!(set.len() < before, "{path} has no value {value}");
+                        self.out.push(format!("{path} = \"{value}\"{BUILD_TIME_TAG}"));
+                    }
+                    line.push_str(&format!(" (one of: {})", set.join(" | ")));
+                }
+                if BUILD_TIME.contains(&(path, None)) {
+                    line.push_str(BUILD_TIME_TAG);
+                }
+                self.out.push(line);
+            }
+            fn fields(&mut self, prefix: &str, name: &str, in_entry: bool) {
+                let Some(ContainerFormat::Struct(fields)) = self.registry.get(name) else {
+                    panic!("config_snapshot: {name} is not a struct");
+                };
+                for field in fields {
+                    let path = if prefix.is_empty() {
+                        field.name.clone()
+                    } else {
+                        format!("{prefix}.{}", field.name)
+                    };
+                    if aivyx_config::DEPRECATED_KEYS.iter().any(|(old, _)| *old == path) {
+                        continue;
+                    }
+                    let inner = match &field.value {
+                        Format::Option(inner) => inner.as_ref(),
+                        other => other,
+                    };
+                    if let Some(s) = struct_of(self.registry, inner) {
+                        // An optional table (`council.chairman = null`): its
+                        // fields are listed like an entry's.
+                        let optional = matches!(field.value, Format::Option(_));
+                        if optional && !in_entry {
+                            self.out.push(format!("{path} = {}", self.default_of(&path)));
+                        }
+                        self.fields(&path, s, in_entry || optional);
+                        continue;
+                    }
+                    let entry = match inner {
+                        Format::Seq(e) => {
+                            struct_of(self.registry, e).map(|s| (format!("{path}[]"), s))
+                        }
+                        Format::Map { value, .. } => {
+                            struct_of(self.registry, value).map(|s| (format!("{path}.*"), s))
+                        }
+                        _ => None,
+                    };
+                    match entry {
+                        Some((entry_path, s)) => {
+                            if !in_entry {
+                                self.out.push(format!("{path} = {}", self.default_of(&path)));
+                            }
+                            self.fields(&entry_path, s, true);
+                        }
+                        None => self.leaf(&path, &field.value, in_entry),
+                    }
+                }
+            }
+        }
+        let mut walk = Walk {
+            registry: &registry,
+            defaults: &defaults,
+            string_sets: &string_sets,
+            out: Vec::new(),
+        };
+        walk.fields("", "Settings", false);
+        let mut config = walk.out;
+        // Deprecated spellings still read (and warned about) across 1.x.
+        for (old, new) in aivyx_config::DEPRECATED_KEYS {
+            config.push(format!("{old} (deprecated: use {new})"));
+        }
+        config.sort();
+        for (key, value) in BUILD_TIME {
+            let tagged = match value {
+                Some(value) => format!("{key} = \"{value}\"{BUILD_TIME_TAG}"),
+                None => format!("{key} = "),
+            };
+            assert!(
+                config.iter().any(|l| l.starts_with(&tagged) && l.ends_with(BUILD_TIME_TAG)),
+                "BUILD_TIME_FEATURE_CONFIG names {key} {value:?}, which no config line tags"
+            );
+        }
+        config
+    }
+
+    /// The stable surface coder 1.0 promises (docs/COMPATIBILITY.md): config
+    /// keys with their defaults, CLI flags, and format versions. A change here
+    /// fails until `UPDATE_STABLE_SURFACE=1 cargo test` rewrites docs/stable/
+    /// on purpose.
+    fn stable_surface() -> [(&'static str, String); 3] {
+        use clap::CommandFactory;
+        let config = config_snapshot();
+        // CLI: every subcommand path and its arguments with value names.
+        fn flags(path: &str, cmd: &clap::Command, out: &mut Vec<String>) {
+            for arg in cmd.get_arguments() {
+                if arg.is_hide_set() {
+                    continue;
+                }
+                let name = match (arg.get_long(), arg.get_short()) {
+                    (Some(l), _) => format!("--{l}"),
+                    (None, Some(s)) => format!("-{s}"),
+                    (None, None) => format!("<{}>", arg.get_id()),
+                };
+                let value = arg
+                    .get_value_names()
+                    .filter(|_| arg.get_action().takes_values() && arg.get_long().is_some())
+                    .map(|v| {
+                        format!(
+                            " <{}>",
+                            v.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" ")
+                        )
+                    })
+                    .unwrap_or_default();
+                out.push(format!("{path} {name}{value}"));
+            }
+            for sub in cmd.get_subcommands() {
+                if !sub.is_hide_set() {
+                    flags(&format!("{path} {}", sub.get_name()), sub, out);
+                }
+            }
+        }
+        let mut cli = Vec::new();
+        flags("aivyx-coder", &Cli::command(), &mut cli);
+        cli.sort();
+        // Formats: the version constants coder writes.
+        let formats = [
+            format!("report.report_version = {}", aivyx_core::run_facts::REPORT_VERSION),
+            format!("session.version = {}", aivyx_core::session::SESSION_VERSION),
+            "pack.formats = 2".to_string(),
+        ];
+        [
+            ("config.txt", config.join("\n") + "\n"),
+            ("cli.txt", cli.join("\n") + "\n"),
+            ("formats.txt", formats.join("\n") + "\n"),
+        ]
+    }
+
+    #[test]
+    fn stable_surface_matches_the_snapshot() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/stable");
+        let update = std::env::var_os("UPDATE_STABLE_SURFACE").is_some();
+        for (name, text) in stable_surface() {
+            let path = dir.join(name);
+            if update {
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(&path, &text).unwrap();
+                continue;
+            }
+            let saved = std::fs::read_to_string(&path).unwrap_or_default();
+            assert!(
+                saved == text,
+                "docs/stable/{name} differs from the code: a change to coder's stable surface \
+                 (docs/COMPATIBILITY.md). If it is intended, run \
+                 UPDATE_STABLE_SURFACE=1 cargo test -p aivyx-coder stable_surface and commit docs/stable/"
+            );
+        }
+    }
+
+    #[test]
+    fn help_is_one_plain_line_per_flag() {
+        use clap::CommandFactory;
+        let short = Cli::command().render_help().to_string();
+        let long = Cli::command().render_long_help().to_string();
+        for text in [&short, &long] {
+            for internal in [
+                "InitializeResponse",
+                "session/set_mode",
+                "aivyx-acp",
+                "[autonomous]",
+                "[verification]",
+                "ACP's own",
+            ] {
+                assert!(!text.contains(internal), "{internal} in help:\n{text}");
+            }
+        }
+        // -h: every flag is a single line, however long its --help text is.
+        let options = short.split("Options:").nth(1).unwrap();
+        for line in options.lines().filter(|l| l.trim_start().starts_with('-')) {
+            assert!(line.len() < 130, "flag line too long for -h: {line}");
+        }
+        assert!(short.contains("--auto <AUTO>") && short.contains("Work unattended toward a goal"));
+        assert!(!short.contains("budget"), "the long text belongs to --help:\n{short}");
+        assert!(long.contains("budget"), "{long}");
+    }
+
+    #[test]
+    fn every_flag_has_a_command_line_reference_heading() {
+        use clap::CommandFactory;
+        let manual = include_str!("../../../docs/manual/reference/01-command-line.md");
+        let missing: Vec<String> = Cli::command()
+            .get_arguments()
+            .filter_map(|a| a.get_long())
+            .map(|l| format!("--{l}"))
+            .filter(|f| !manual.contains(&format!("### `{f}")))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "docs/manual/reference/01-command-line.md has no heading for: {missing:?}"
+        );
+    }
+
+    #[test]
+    fn every_subcommand_has_a_command_line_reference_heading() {
+        use clap::CommandFactory;
+        let manual = include_str!("../../../docs/manual/reference/01-command-line.md");
+        let mut missing = Vec::new();
+        for cmd in Cli::command().get_subcommands() {
+            for sub in cmd.get_subcommands() {
+                let heading = format!("### `{} {}`", cmd.get_name(), sub.get_name());
+                if !manual.contains(&heading) {
+                    missing.push(heading);
+                }
+            }
+        }
+        assert!(missing.is_empty(), "docs/manual/reference/01-command-line.md lacks: {missing:?}");
+    }
+
+    #[test]
+    fn every_secret_parse_error_is_free_of_raw_arguments() {
+        for args in [
+            vec!["aivyx-coder", "secret", "hunter2hunter2"],
+            vec!["aivyx-coder", "--plan", "secret", "set", "x", "hunter2hunter2"],
+            vec!["aivyx-coder", "secret", "set", "x"],
+            vec!["aivyx-coder", "secret", "set", "x", "--tools", "t", "--bogus=hunter2hunter2"],
+        ] {
+            let err = Cli::try_parse_from(&args).unwrap_err();
+            let shown = secret_cli::sanitized_parse_error(&err).unwrap();
+            assert!(!shown.contains("hunter2"), "{args:?}: {shown}");
+            assert!(
+                secret_cli::is_secret_invocation(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+            );
+        }
+    }
+
+    #[test]
+    fn pack_subcommands_parse() {
+        let cli = Cli::try_parse_from(["aivyx-coder", "pack", "use", "bm", "--global"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Pack { action: PackAction::Use { ref name, global: true, yes: false } }) if name == "bm"
+        ));
+        let cli = Cli::try_parse_from(["aivyx-coder", "pack", "use", "bm", "--yes"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Pack { action: PackAction::Use { global: false, yes: true, .. } })
+        ));
+        assert!(Cli::try_parse_from(["aivyx-coder", "pack", "frobnicate"]).is_err());
+    }
+
+    #[test]
+    fn validate_mcp_server_session_limits_rejects_zero_ttl() {
+        let err = validate_mcp_server_session_limits(0, 8).unwrap_err();
+        assert!(err.to_string().contains("session_ttl_secs"));
+    }
+
+    #[test]
+    fn validate_mcp_server_session_limits_rejects_zero_max_concurrent() {
+        let err = validate_mcp_server_session_limits(1800, 0).unwrap_err();
+        assert!(err.to_string().contains("max_concurrent_sessions"));
+    }
+
+    #[test]
+    fn validate_mcp_server_session_limits_accepts_real_defaults() {
+        assert!(validate_mcp_server_session_limits(1800, 8).is_ok());
+    }
+
+    #[test]
+    fn headless_and_verbose_need_auto() {
+        let cli = Cli::try_parse_from(["aivyx-coder", "--auto", "go", "--headless", "-v"]).unwrap();
+        assert!(cli.headless && cli.verbose);
+        assert!(Cli::try_parse_from(["aivyx-coder", "--headless"]).is_err());
+        assert!(Cli::try_parse_from(["aivyx-coder", "--verbose"]).is_err());
+    }
+
+    #[test]
+    fn report_needs_auto() {
+        assert!(Cli::try_parse_from(["aivyx-coder", "--report", "r.json"]).is_err());
+        let cli =
+            Cli::try_parse_from(["aivyx-coder", "--auto", "go", "--report", "r.json"]).unwrap();
+        assert_eq!(cli.report, Some(std::path::PathBuf::from("r.json")));
+    }
+
+    #[test]
+    fn resume_flag_forms() {
+        assert_eq!(Cli::try_parse_from(["aivyx-coder"]).unwrap().resume, None);
+        assert_eq!(
+            Cli::try_parse_from(["aivyx-coder", "--resume"]).unwrap().resume,
+            Some(None)
+        );
+        assert_eq!(
+            Cli::try_parse_from(["aivyx-coder", "--resume=2"]).unwrap().resume,
+            Some(Some(2))
+        );
+        assert_eq!(
+            Cli::try_parse_from(["aivyx-coder", "--resume=0"]).unwrap().resume,
+            Some(Some(0))
+        );
+        assert!(Cli::try_parse_from(["aivyx-coder", "--resume=x"]).is_err());
+    }
+
+    use aivyx_tools::ToolExecutor;
+
+    fn prompt_test_executor() -> ToolExecutor {
+        use aivyx_sandbox::{
+            NoopConfiner, PermissionDecision, PermissionGate, PermissionRequest,
+        };
+        use aivyx_tools::{
+            DeleteFileTool, EditFileTool, GitCommitTool, GitReadTool, ReadFileTool, ReplSendTool,
+            ReplStartTool, ReplStopTool, RunShellTool, ToolRegistry, WriteFileTool,
+            new_shared_repl_session,
+        };
+
+        struct AllowAll;
+        #[async_trait::async_trait]
+        impl PermissionGate for AllowAll {
+            async fn check(&self, _r: &PermissionRequest) -> PermissionDecision {
+                PermissionDecision::Allow
+            }
+        }
+
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(ReadFileTool));
+        registry.register(Arc::new(WriteFileTool));
+        registry.register(Arc::new(EditFileTool));
+        registry.register(Arc::new(RunShellTool));
+        registry.register(Arc::new(GitReadTool::new(vec![])));
+        registry.register(Arc::new(GitCommitTool::new(vec![])));
+        // The tools whose descriptions name other tools: the "no hidden
+        // name anywhere" assertion is only meaningful with them present.
+        let session = new_shared_repl_session();
+        let window = std::time::Duration::from_millis(50);
+        registry.register(Arc::new(DeleteFileTool));
+        registry.register(Arc::new(ReplStartTool::new(
+            Arc::clone(&session),
+            window,
+            window,
+            window,
+        )));
+        registry.register(Arc::new(ReplSendTool::new(
+            Arc::clone(&session),
+            window,
+            window,
+            None,
+        )));
+        registry.register(Arc::new(ReplStopTool::new(session)));
+        ToolExecutor::new(registry, Arc::new(AllowAll), Arc::new(NoopConfiner))
+    }
+
+    /// The main agent's system prompt as it was built before the tool list
+    /// followed each request: the whole list rendered once, at startup.
+    fn legacy_static_prompt(
+        executor: &ToolExecutor,
+        edit_format: EditFormat,
+        hidden: &[&str],
+    ) -> String {
+        use std::fmt::Write as _;
+        let unattended = !hidden.is_empty();
+        let mut prompt = build_system_prompt(edit_format, unattended);
+        let definitions: Vec<_> = executor
+            .definitions()
+            .into_iter()
+            .filter(|d| {
+                edit_format == EditFormat::Native
+                    || (d.name != "edit_file" && d.name != "write_file")
+            })
+            .filter(|d| !hidden.contains(&d.name.as_str()))
+            .collect();
+        if definitions.is_empty() {
+            prompt.push_str("\n\nYou have no tools available in this session.");
+            return prompt;
+        }
+        prompt.push_str("\n\nAvailable tools:");
+        for def in &definitions {
+            let _ = write!(prompt, "\n- {}: {}", def.name, def.description);
+        }
+        prompt
+    }
+
+    /// An `Agent` over `prompt_test_executor()`, the way `agent_builder`
+    /// builds the main one: `system_prompt` plus, when `advertise`, the
+    /// per-request tool section.
+    fn prompt_test_agent(
+        system_prompt: String,
+        edit_format: EditFormat,
+        autonomous: bool,
+        advertise: bool,
+    ) -> aivyx_core::Agent {
+        prompt_test_agent_with_plan(
+            system_prompt,
+            edit_format,
+            autonomous,
+            advertise,
+            aivyx_sandbox::PlanMode::new(),
+        )
+    }
+
+    fn prompt_test_agent_with_plan(
+        system_prompt: String,
+        edit_format: EditFormat,
+        autonomous: bool,
+        advertise: bool,
+        plan_mode: aivyx_sandbox::PlanMode,
+    ) -> aivyx_core::Agent {
+        let llm: Arc<dyn aivyx_llm::LlmBackend> = Arc::new(
+            aivyx_llm::OpenAiCompatBackend::new("http://127.0.0.1:9/v1", "unused", None).unwrap(),
+        );
+        let autonomous_mode = aivyx_sandbox::AutonomousMode::new();
+        autonomous_mode.set_active(autonomous);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut agent = aivyx_core::Agent::new(
+            llm,
+            prompt_test_executor(),
+            system_prompt,
+            aivyx_core::AgentConfig {
+                edit_format,
+                ..Default::default()
+            },
+            Arc::default(),
+            plan_mode,
+            autonomous_mode,
+            tx,
+        );
+        agent.set_advertise_tools(advertise);
+        agent
+    }
+
+    #[test]
+    fn interactive_system_prompt_lists_every_tool_and_promises_approvals() {
+        let agent = prompt_test_agent(
+            build_system_prompt(EditFormat::Native, false),
+            EditFormat::Native,
+            false,
+            true,
+        );
+        let prompt = agent.system_prompt_text();
+        assert!(prompt.starts_with(SYSTEM_PROMPT_PREAMBLE), "{prompt}");
+        assert!(prompt.contains(TOOL_GUIDANCE_NATIVE), "{prompt}");
+        assert!(prompt.contains(SANDBOX_RULE), "{prompt}");
+        assert!(prompt.contains(aivyx_core::FIXED_INPUTS_RULE), "{prompt}");
+        for tool in ["- run_shell:", "- git_commit:", "- read_file:", "- write_file:"] {
+            assert!(prompt.contains(tool), "{tool} missing: {prompt}");
+        }
+    }
+
+    #[test]
+    fn act_mode_system_prompt_is_byte_identical_to_the_static_one() {
+        for format in [EditFormat::Native, EditFormat::Prompted] {
+            let legacy = legacy_static_prompt(&prompt_test_executor(), format, &[]);
+            let before = prompt_test_agent(legacy, format, false, false).system_prompt_text();
+            let after = prompt_test_agent(build_system_prompt(format, false), format, false, true)
+                .system_prompt_text();
+            assert_eq!(after, before, "{format:?}");
+        }
+        // The prompted list really drops the edit tools (non-vacuous: the
+        // registry has both).
+        let prompted = prompt_test_agent(
+            build_system_prompt(EditFormat::Prompted, false),
+            EditFormat::Prompted,
+            false,
+            true,
+        )
+        .system_prompt_text();
+        assert!(!prompted.contains("- write_file:"), "{prompted}");
+        assert!(!prompted.contains("- edit_file:"), "{prompted}");
+    }
+
+    const WITHHELD_IN_PLAN: &[&str] = &[
+        "run_shell",
+        "git_commit",
+        "write_file",
+        "edit_file",
+        "delete_file",
+        "move_file",
+        "patch_file",
+        "repl_",
+    ];
+
+    #[test]
+    fn plan_mode_prompt_names_no_withheld_tool_and_act_prompt_returns() {
+        for format in [EditFormat::Native, EditFormat::Prompted] {
+            let plan = aivyx_sandbox::PlanMode::new();
+            let mut agent = prompt_test_agent_with_plan(
+                build_system_prompt(format, false),
+                format,
+                false,
+                true,
+                plan.clone(),
+            );
+            agent.set_plan_mode_system_prompt(build_plan_system_prompt());
+            let act = agent.system_prompt_text();
+            plan.set_active(true);
+            let planning = agent.system_prompt_text();
+            assert!(planning.contains(TOOL_GUIDANCE_PLAN), "{format:?}: {planning}");
+            assert!(planning.contains("PLAN MODE is active"), "{planning}");
+            assert!(!planning.contains("approval prompt"), "{planning}");
+            for hidden in WITHHELD_IN_PLAN {
+                assert!(
+                    !planning.contains(hidden),
+                    "{hidden} in plan-mode prompt ({format:?}): {planning}"
+                );
+            }
+            plan.set_active(false);
+            assert_eq!(agent.system_prompt_text(), act, "{format:?}");
+            // Act prompt is still the legacy one, byte for byte.
+            let legacy = legacy_static_prompt(&prompt_test_executor(), format, &[]);
+            assert_eq!(
+                act,
+                prompt_test_agent(legacy, format, false, false).system_prompt_text()
+            );
+        }
+    }
+
+    #[test]
+    fn autonomous_system_prompt_omits_the_tools_the_agent_withholds() {
+        for format in [EditFormat::Native, EditFormat::Prompted] {
+            let agent = prompt_test_agent(build_system_prompt(format, true), format, true, true);
+            let prompt = agent.system_prompt_text();
+            for hidden in aivyx_core::AUTONOMOUS_HIDDEN_TOOLS {
+                assert!(
+                    !prompt.contains(hidden),
+                    "{hidden} advertised under --auto: {prompt}"
+                );
+            }
+            assert!(!prompt.contains("approval prompt"), "{prompt}");
+            assert!(prompt.contains(SANDBOX_RULE), "{prompt}");
+            assert!(prompt.contains(aivyx_core::FIXED_INPUTS_RULE), "{prompt}");
+            assert!(prompt.contains("- read_file:"), "{prompt}");
+            assert!(prompt.contains("- git_read:"), "{prompt}");
+            let sent: Vec<String> =
+                agent.request_tool_definitions().into_iter().map(|d| d.name).collect();
+            for name in &sent {
+                assert!(prompt.contains(&format!("\n- {name}: ")), "{name}: {prompt}");
+            }
+        }
+    }
 }
