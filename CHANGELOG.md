@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2.6.0] - 2026-12-26
+
 ### Changed
 
 - **The terminal looks and reads differently.** Every message, tool call, task and mission step is a strip. What is planned stands above a red line that marks now, what needs your signature is held on it in yellow, and what runs or is done is below. Opening a strip shows its diff or output with the model's reason in the margin. This replaces the scrolling transcript, the task and mission panels, the approval pop-up and the full-screen `/diff` view. Slash commands and approval keys are the same.
