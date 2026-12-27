@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2.7.0] - 2026-12-27
+
 ### Security
 
 - `edit_file` could show lines of a file under `deny_paths`: when the text to
