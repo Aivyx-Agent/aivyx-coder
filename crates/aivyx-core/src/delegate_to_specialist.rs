@@ -55,6 +55,10 @@ struct DelegateToSpecialistArgs {
 const CUTOFF_NOTICE: &str = "\n\n(sub-agent stopped: reached its iteration budget before \
 finishing — the above is its best-effort partial result.)";
 
+/// The same for an exchange the user cancelled.
+const CANCELLED_NOTICE: &str = "\n\n(sub-agent stopped: the turn was cancelled before it \
+finished — the above is its best-effort partial result.)";
+
 /// Mirrors `delegate.rs`'s own `INJECTION_CUTOFF_NOTICE` -- see that
 /// constant's doc comment for why this outer loop's own taint check is
 /// the only place that can stop a second delegated round-trip's tool call
@@ -408,6 +412,8 @@ impl Tool for DelegateToSpecialistTool {
                 }
                 if injection_hit {
                     text.push_str(INJECTION_CUTOFF_NOTICE);
+                } else if ctx.cancellation.is_cancelled() {
+                    text.push_str(CANCELLED_NOTICE);
                 } else if cap_hit {
                     text.push_str(CUTOFF_NOTICE);
                 }

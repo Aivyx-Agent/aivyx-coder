@@ -46,9 +46,10 @@ the session. Denials carry a reason the model can read.
 
 On Allow, any tool with `needs_checkpoint()` snapshots the worktree to
 `refs/aivyx/checkpoints/<ts>` first (`aivyx-checkpoint`, plumbing only —
-HEAD, index and files untouched; newest 50 kept). A failed call later in
+HEAD, index and files untouched; newest 50 kept). A failed change later in
 the same model response rolls back the earlier successful ones from that
-response. `/undo` brackets each user message with two snapshots.
+response, and what the loop recorded about them; a failed read or a cancel
+doesn't. `/undo` brackets each user message with two snapshots.
 
 ## The confiner (`aivyx-confine`)
 

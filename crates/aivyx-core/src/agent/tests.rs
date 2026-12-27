@@ -18,6 +18,8 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 use crate::specialist_sessions::{SpawnSpecialistTool, SpecialistSessionsConfig};
 
+mod turn_end;
+
 /// Scriptable `LlmBackend`: each `stream_chat` pops the next scripted
 /// response (a whole `Vec<StreamEvent>`) and streams it, and records the
 /// request it received so tests can assert on what history was actually

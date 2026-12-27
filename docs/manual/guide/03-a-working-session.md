@@ -170,5 +170,6 @@ Both go through the same approval, diff, deny list and checkpoints. Set
 
 If one reply makes several changes and a later one fails, the earlier
 changes from that same reply are rolled back automatically, and the model
-is told. To take back a whole turn yourself, use `/undo` — see
+is told. A read or search that fails doesn't undo anything, and neither
+does Ctrl+C: what was changed before it stays. To take back a whole turn yourself, use `/undo` — see
 [Undo, diff, commit and test](05-undo-diff-commit-test.md).

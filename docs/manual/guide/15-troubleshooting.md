@@ -238,8 +238,6 @@ Deliberately not (yet) addressed — documented rather than hidden:
   `from`/`to` resolve onto different mounted filesystems, which is rare
   for an in-project rename.
 - **Playbook runs**: a cancel (Ctrl+C) ends the run at once, even
-  during a step's retry wait; no tool starts after the cancel. A run's file
-  edits don't trigger `--auto`'s enforced verification or its batch
-  rollback (each step is checkpointed like any other call). And
+  during a step's retry wait; no tool starts after the cancel.
   `aivyx-coder playbook run --yes` from a script runs a playbook without
   `--auto`'s limits — see [Playbooks](19-playbooks.md).

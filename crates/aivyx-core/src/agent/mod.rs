@@ -62,6 +62,13 @@ const MAX_TOOL_CALLS_PER_RESPONSE: usize = 20;
 /// continuation loop (see `aivyx-tui`'s `AutonomousRun`).
 const MAX_WIKI_PAGE_CONTINUATIONS: u32 = 5;
 
+/// Tools that hand work to another agent, which may change files.
+const DELEGATION_TOOLS: &[&str] =
+    &["delegate_task", "delegate_to_specialist", "spawn_specialist", "query_specialist"];
+
+/// Ends a reply kept by `Agent::keep_cut_off_reply`.
+const CUT_OFF_NOTE: &str = "(This reply was cut off here; no tool call in it ran.)";
+
 /// Compaction fires when the estimated prompt exceeds this fraction of the
 /// context window, and reduces it back below `COMPACT_LOW_WATER` — a gap so
 /// it doesn't re-trigger every single turn once near the ceiling.
@@ -1090,6 +1097,27 @@ impl Agent {
              own work, so you may change them — unlike the task's spec and its data.)",
             shown.join(", ")
         )
+    }
+
+    /// The loop's record of edits not yet verified, as it stands.
+    fn edit_marks(&self) -> EditMarks {
+        EditMarks {
+            unverified: self.unverified_edits,
+            changed: self.changed_since_verification,
+            touched: self.verification_touched_paths.clone(),
+            written: self.written_this_session.clone(),
+            pre_experiment_ref: self.pre_experiment_ref.clone(),
+            pre_experiment_checkpoint_failed: self.pre_experiment_checkpoint_failed,
+        }
+    }
+
+    fn restore_edit_marks(&mut self, marks: EditMarks) {
+        self.unverified_edits = marks.unverified;
+        self.changed_since_verification = marks.changed;
+        self.verification_touched_paths = marks.touched;
+        self.written_this_session = marks.written;
+        self.pre_experiment_ref = marks.pre_experiment_ref;
+        self.pre_experiment_checkpoint_failed = marks.pre_experiment_checkpoint_failed;
     }
 
     /// Adds `path` to `verification_touched_paths` unless it's already
@@ -2434,6 +2462,17 @@ impl Agent {
         }
     }
 
+    /// Keeps the text of a reply that a cancel or a failed stream cut off:
+    /// the user has read it and may refer to it in the next message. Any
+    /// tool call it carried never ran and isn't recorded.
+    fn keep_cut_off_reply(&mut self, text: &str) {
+        let text = text.trim_end();
+        if !text.is_empty() {
+            self.history
+                .push(Message::text(Role::Assistant, format!("{text}\n\n{CUT_OFF_NOTE}")));
+        }
+    }
+
     /// Records a synthetic tool result for a call that was never dispatched
     /// — either cancellation fired first, or the response exceeded
     /// `MAX_TOOL_CALLS_PER_RESPONSE`. The assistant message already pushed
@@ -2454,19 +2493,6 @@ impl Agent {
         });
     }
 
-    /// Emits `AgentEvent::ToolResult` and appends the matching
-    /// `Role::Tool` history entry — the shared tail both
-    /// `run_auto_verification` and the main per-turn dispatch loop need,
-    /// since every dispatched `ToolCall` requires a matching `Role::Tool`
-    /// result or the next request's unanswered `tool_calls` entry gets
-    /// rejected by most OpenAI-compatible backends. Also where injection
-    /// scanning happens: a flagged `ToolOutput::Ok` or `ToolOutput::Error`
-    /// result taints `self.injection_taint`, consulted by
-    /// `ConfirmationGate` and the autonomous driver. See
-    /// docs/superpowers/specs/
-    /// 2026-07-22-autonomous-mode-injection-guard-design.md. `Error`
-    /// results are scanned because a timed-out command's error carries the
-    /// tail of its output; `Denied` results are the gate's own text.
     /// Tells the user that a verification run's only failures were known
     /// sandbox failures, so it counted as passed.
     fn excused_known_failures(&mut self, known: &crate::sandbox_failures::Assessment) {
@@ -2522,6 +2548,19 @@ impl Agent {
         });
     }
 
+    /// Emits `AgentEvent::ToolResult` and appends the matching
+    /// `Role::Tool` history entry — the shared tail both
+    /// `run_auto_verification` and the main per-turn dispatch loop need,
+    /// since every dispatched `ToolCall` requires a matching `Role::Tool`
+    /// result or the next request's unanswered `tool_calls` entry gets
+    /// rejected by most OpenAI-compatible backends. Also where injection
+    /// scanning happens: a flagged `ToolOutput::Ok` or `ToolOutput::Error`
+    /// result taints `self.injection_taint`, consulted by
+    /// `ConfirmationGate` and the autonomous driver. See
+    /// docs/superpowers/specs/
+    /// 2026-07-22-autonomous-mode-injection-guard-design.md. `Error`
+    /// results are scanned because a timed-out command's error carries the
+    /// tail of its output; `Denied` results are the gate's own text.
     fn record_tool_result(&mut self, result: ToolResult, source: &str) {
         // Errors too: a timed-out command's error carries the tail of its
         // output (`aivyx_tools::process::run`), which is as untrusted as
@@ -2741,9 +2780,17 @@ impl Agent {
         cwd: &Path,
         cancellation: &CancellationToken,
     ) -> bool {
-        self.changed_since_verification = false;
-        self.last_verification_unchanged = false;
+        let changed = std::mem::take(&mut self.changed_since_verification);
+        let unchanged = std::mem::take(&mut self.last_verification_unchanged);
         let passed = self.run_verification_commands(verification, cwd, cancellation).await;
+        if !passed && cancellation.is_cancelled() {
+            // Stopped, not failed: nothing was learned, so the edits still
+            // need this run and it uses up no retry.
+            self.changed_since_verification = changed;
+            self.last_verification_unchanged = unchanged;
+            self.verify_retries = self.verify_retries.saturating_sub(1);
+            return false;
+        }
         self.last_verification_passed = Some(passed);
         passed
     }
@@ -3257,6 +3304,13 @@ impl Agent {
                 page.covers.join(", "),
             );
 
+            // Size and time of the page now, to tell whether it was written.
+            let page_state = || {
+                let path = wiki_dir.join(format!("{}.md", page.name));
+                let meta = std::fs::symlink_metadata(path).ok()?;
+                Some((meta.len(), meta.modified().ok()?))
+            };
+            let page_before = page_state();
             self.last_turn_paused = false;
             let mut result = self
                 .run_turn_inner(instruction, cwd, cancellation.clone())
@@ -3293,6 +3347,16 @@ impl Agent {
                 // `run_turn_inner` already emitted an `AgentEvent::Error`
                 // describing the failure — this page just stays stale for
                 // the next `/wiki` run.
+                continue;
+            }
+
+            if page_before.is_some() && page_state() == page_before {
+                // Stamping it now would call the old text up to date.
+                self.emit(AgentEvent::Error(format!(
+                    "page `{}` was not rewritten — it stays stale and will be retried on the \
+                     next /wiki run",
+                    page.name
+                )));
                 continue;
             }
 
@@ -3370,7 +3434,11 @@ impl Agent {
                 estimated_prompt_tokens: self.estimate_prompt_tokens(),
             }),
         };
-        let mut stream = match self.llm.stream_chat(request).await {
+        let answer = tokio::select! {
+            _ = cancellation.cancelled() => return,
+            answer = self.llm.stream_chat(request) => answer,
+        };
+        let mut stream = match answer {
             Ok(stream) => stream,
             Err(err) => {
                 tracing::warn!(%err, "cap summary request failed");
@@ -3435,7 +3503,11 @@ impl Agent {
         self.refresh_repo_map().await;
         self.refresh_agents_files(cwd).await;
         self.refresh_editor_context(cwd).await;
-        self.ensure_kv_slot_checked_out().await;
+        // Safe to drop part-way: the slot is recorded before it is warmed.
+        tokio::select! {
+            _ = cancellation.cancelled() => {}
+            _ = self.ensure_kv_slot_checked_out() => {}
+        }
 
         let mut overflow_retried = false;
         for iteration in 1..=self.max_tool_iterations {
@@ -3475,7 +3547,13 @@ impl Agent {
                 }),
             };
 
-            let mut stream = match self.llm.stream_chat(request).await {
+            // Raced too, not just the stream below: a local server answers
+            // only once it has read the whole prompt, which can take minutes.
+            let answer = tokio::select! {
+                _ = cancellation.cancelled() => break,
+                answer = self.llm.stream_chat(request) => answer,
+            };
+            let mut stream = match answer {
                 Ok(stream) => {
                     self.report_route();
                     overflow_retried = false;
@@ -3574,12 +3652,14 @@ impl Agent {
                     }
                     Err(err) => {
                         self.emit(AgentEvent::Error(err.to_string()));
+                        self.keep_cut_off_reply(&assistant_text);
                         return Err(AgentError::Llm(err));
                     }
                 }
             }
 
             if cancellation.is_cancelled() {
+                self.keep_cut_off_reply(&assistant_text);
                 break;
             }
 
@@ -3857,16 +3937,26 @@ impl Agent {
                             self.unverified_edits = false;
                             self.verification_touched_paths.clear();
                             self.emit(AgentEvent::Error(kept_edits_notice(&failing, &progress)));
+                        } else if cancellation.is_cancelled() {
+                            // The check was stopped, so it says nothing
+                            // about the edits: they stay, and the next turn
+                            // decides again.
+                            self.pre_experiment_ref = Some(pre_experiment_ref);
+                            self.verify_retries = attempts;
+                            break;
                         } else {
+                            // Not the turn's token from here on: a cancel
+                            // must not stop the rewind half-way.
+                            let rewind = CancellationToken::new();
                             // Taken before the rewind, so the model can be
                             // shown what it lost (`note_discarded_round`).
                             let discarded_ref = self
                                 .executor
-                                .checkpoint_now("discarded-round", &cancellation)
+                                .checkpoint_now("discarded-round", &rewind)
                                 .await;
                             match self
                                 .executor
-                                .restore_to_checkpoint(&pre_experiment_ref, &cancellation)
+                                .restore_to_checkpoint(&pre_experiment_ref, &rewind)
                                 .await
                             {
                                 Ok(()) => {
@@ -3929,8 +4019,15 @@ impl Agent {
             // rewinds on an exhausted *verification* retry loop in
             // autonomous mode; this one fires on any mutating tool
             // returning `ToolOutput::Error` within the same response,
-            // regardless of mode.
+            // regardless of mode. A failed read or search leaves the edits
+            // alone, and so does a cancel (`/undo` is there for that).
             let mut batch_start_ref: Option<String> = None;
+            // What the loop knew about unverified edits at that ref: put
+            // back with the files, since the edits it describes are gone.
+            let mut batch_start_marks: Option<EditMarks> = None;
+            // Sub-agent calls since that ref: a rollback takes their file
+            // changes back too, so its notice names them.
+            let mut batch_delegations: Vec<String> = Vec::new();
             let mut batch_touched_paths: Vec<String> = Vec::new();
             let mut batch_rolled_back = false;
             // The checkpoint before the batch's first checkpointed call
@@ -3986,10 +4083,12 @@ impl Agent {
                     None
                 };
                 let was_already_unverified = self.unverified_edits;
+                let marks_before = self.edit_marks();
                 let call_description = describe_tool_call_target(&call);
                 let checkpointed = self.executor.needs_checkpoint(&call.name);
                 let runs_command = matches!(call.name.as_str(), "run_command" | "run_shell");
                 let runs_playbook = call.name == aivyx_tools::PLAYBOOK_RUN;
+                let delegates = DELEGATION_TOOLS.contains(&call.name.as_str());
                 let tool_name = call.name.clone();
                 let mut result = self
                     .executor
@@ -4093,6 +4192,7 @@ impl Agent {
                         if self.executor.last_checkpoint_ok() {
                             batch_start_ref =
                                 self.executor.latest_checkpoint_ref(&cancellation).await;
+                            batch_start_marks = Some(marks_before.clone());
                         } else {
                             batch_unanchored = true;
                         }
@@ -4112,6 +4212,7 @@ impl Agent {
                     if ok && batch_start_ref.is_none() && !batch_unanchored {
                         if effects.anchor_ok {
                             batch_start_ref = effects.anchor.clone();
+                            batch_start_marks = Some(marks_before.clone());
                         } else {
                             batch_unanchored = true;
                         }
@@ -4120,19 +4221,38 @@ impl Agent {
                         batch_touched_paths.push(format!("playbook {}", effects.name));
                     }
                 }
-                if let ToolOutput::Error(original_error) = &result.output
+                if delegates && (batch_start_ref.is_some() || batch_unanchored) {
+                    batch_delegations.push(tool_name.clone());
+                }
+                let breaks_batch = (is_edit_call || checkpointed || runs_playbook)
+                    && !cancellation.is_cancelled();
+                let delegated_note = if batch_delegations.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " Any file changes made through {} are included.",
+                        batch_delegations.join(", ")
+                    )
+                };
+                if breaks_batch
+                    && let ToolOutput::Error(original_error) = &result.output
                     && let Some(start_ref) = batch_start_ref.take()
                 {
+                    // A fresh token: a cancel now must not leave the files
+                    // half-way back.
                     match self
                         .executor
-                        .restore_to_checkpoint(&start_ref, &cancellation)
+                        .restore_to_checkpoint(&start_ref, &CancellationToken::new())
                         .await
                     {
                         Ok(()) => {
+                            if let Some(marks) = batch_start_marks.take() {
+                                self.restore_edit_marks(marks);
+                            }
                             result.output = ToolOutput::Error(format!(
                                 "{original_error}\n\nThis failure automatically rolled back {} \
                                  earlier edit(s) in this same response to keep the codebase \
-                                 consistent: {}. The codebase's git-tracked files are now back \
+                                 consistent: {}.{delegated_note} The codebase's git-tracked files are now back \
                                  to their state before this response's edits began — any \
                                  gitignored files touched during this response were not \
                                  restored (checkpoints only capture git-tracked content).",
@@ -4146,7 +4266,7 @@ impl Agent {
                                  earlier edit(s) in this same response was attempted (to keep the \
                                  codebase consistent) but FAILED ({restore_err}) — the codebase \
                                  may now be in a partially-edited, inconsistent state. Affected \
-                                 files: {}. Inspect manually via `git log \
+                                 files: {}.{delegated_note} Inspect manually via `git log \
                                  refs/aivyx/checkpoints/`.",
                                 batch_touched_paths.len(),
                                 batch_touched_paths.join(", "),
@@ -4155,14 +4275,15 @@ impl Agent {
                     }
                     batch_rolled_back = true;
                     batch_touched_paths.clear();
-                } else if let ToolOutput::Error(original_error) = &result.output
+                } else if breaks_batch
+                    && let ToolOutput::Error(original_error) = &result.output
                     && batch_unanchored
                     && !batch_touched_paths.is_empty()
                 {
                     result.output = ToolOutput::Error(format!(
                         "{original_error}\n\nThe {} earlier edit(s) in this same response were \
                          NOT rolled back, because the checkpoint before them failed: {}. They \
-                         are still in place.",
+                         are still in place.{delegated_note}",
                         batch_touched_paths.len(),
                         batch_touched_paths.join(", "),
                     ));
@@ -4212,29 +4333,41 @@ impl Agent {
                 return Ok(());
             }
 
-            if iteration == self.max_tool_iterations {
-                // Hitting the cap while the model was still actively
-                // dispatching tool calls (every call up to and including
-                // this iteration already has a matching result in
-                // history) is a pause, not a failure — see
-                // `AgentEvent::TurnPaused`'s doc comment and ROADMAP.md
-                // Phase 12 Part A.
-                self.last_turn_paused = true;
-                self.summarize_at_cap(&cancellation).await;
-                if self.announce_cap_pause {
-                    self.emit(AgentEvent::TurnPaused(format!(
-                        "reached the {}-round-trip cap for this turn while still working — \
-                         send another message to continue; nothing has been lost.",
-                        self.max_tool_iterations
-                    )));
-                }
-                return Ok(());
+        }
+
+        // Every way a turn finishes returns above, so without a cancel this
+        // is the cap, hit while the model still had something to act on:
+        // tool results (each call has its result in history), a failed
+        // verification, or a malformed edit block. That is a pause, not a
+        // failure and not the end — see `AgentEvent::TurnPaused`'s doc
+        // comment and ROADMAP.md Phase 12 Part A.
+        if !cancellation.is_cancelled() {
+            self.last_turn_paused = true;
+            self.summarize_at_cap(&cancellation).await;
+            if self.announce_cap_pause {
+                self.emit(AgentEvent::TurnPaused(format!(
+                    "reached the {}-round-trip cap for this turn while still working — \
+                     send another message to continue; nothing has been lost.",
+                    self.max_tool_iterations
+                )));
             }
+            return Ok(());
         }
 
         self.emit(AgentEvent::TurnComplete);
         Ok(())
     }
+}
+
+/// What [`Agent::edit_marks`] saves and a batch rollback puts back.
+#[derive(Clone)]
+struct EditMarks {
+    unverified: bool,
+    changed: bool,
+    touched: Vec<PathBuf>,
+    written: Vec<String>,
+    pre_experiment_ref: Option<String>,
+    pre_experiment_checkpoint_failed: bool,
 }
 
 impl Drop for Agent {
@@ -4335,7 +4468,8 @@ fn drop_oldest_group(history: &mut Vec<Message>) -> Option<Vec<ToolCall>> {
     )
 }
 
-/// Clears the body of the oldest `ToolOutput::Ok` result not yet cleared,
+/// Clears the body of the oldest tool result not yet cleared, a failed
+/// one included (a timed-out command's error carries its output),
 /// leaving the newest `keep_last` results alone. `false` when there's none
 /// left to clear.
 fn clear_oldest_tool_result(history: &mut [Message], keep_last: usize) -> bool {
@@ -4354,7 +4488,7 @@ fn clear_oldest_tool_result(history: &mut [Message], keep_last: usize) -> bool {
     let clearable = positions.len().saturating_sub(keep_last);
     for &(m, b) in &positions[..clearable] {
         if let ContentBlock::ToolResult(result) = &mut history[m].content[b]
-            && let ToolOutput::Ok(text) = &mut result.output
+            && let ToolOutput::Ok(text) | ToolOutput::Error(text) = &mut result.output
             && text.chars().count() > CLEARED_TOOL_RESULT.len()
         {
             *text = CLEARED_TOOL_RESULT.to_string();
@@ -4389,14 +4523,14 @@ fn overflow_token_count(message: &str) -> Option<u32> {
     message[start..at].trim().parse().ok()
 }
 
-/// Elides the body of any `ToolOutput::Ok` result longer than `cap` chars to
+/// Elides the body of any tool result, `Ok` or `Error`, longer than `cap` chars to
 /// a head+tail excerpt — a huge file read or command output is usually the
 /// single dominant consumer, and this is far less lossy than dropping turns.
 fn elide_oversized_tool_results(history: &mut [Message], cap: usize) {
     for message in history.iter_mut() {
         for block in message.content.iter_mut() {
             if let ContentBlock::ToolResult(result) = block
-                && let ToolOutput::Ok(text) = &mut result.output
+                && let ToolOutput::Ok(text) | ToolOutput::Error(text) = &mut result.output
                 && text.chars().count() > cap
             {
                 *text = elide(text, cap);
@@ -4410,13 +4544,15 @@ fn elide(text: &str, cap: usize) -> String {
     if chars.len() <= cap {
         return text.to_string();
     }
-    let half = cap / 2;
+    let marker = |elided: usize| {
+        format!("\n[... {elided} characters elided to fit the context window ...]\n")
+    };
+    // The marker counts towards `cap`: a result left longer than it would be
+    // cut again by every later compaction.
+    let half = cap.saturating_sub(marker(chars.len()).chars().count()) / 2;
     let head: String = chars[..half].iter().collect();
     let tail: String = chars[chars.len() - half..].iter().collect();
-    format!(
-        "{head}\n[... {} characters elided to fit the context window ...]\n{tail}",
-        chars.len() - 2 * half
-    )
+    format!("{head}{}{tail}", marker(chars.len() - 2 * half))
 }
 
 /// Which changed paths aivyx-coder's own change views leave out: a path
@@ -4530,6 +4666,12 @@ pub(super) fn now_unix_ms() -> i64 {
 fn describe_tool_call_target(call: &ToolCall) -> String {
     if let Some(path) = call.arguments.get("path").and_then(|v| v.as_str()) {
         return format!("{path} ({})", call.name);
+    }
+    if let (Some(from), Some(to)) = (
+        call.arguments.get("from").and_then(|v| v.as_str()),
+        call.arguments.get("to").and_then(|v| v.as_str()),
+    ) {
+        return format!("{from} → {to} ({})", call.name);
     }
     if let Some(url) = call.arguments.get("url").and_then(|v| v.as_str()) {
         return format!("{url} ({})", call.name);

@@ -44,6 +44,9 @@ use crate::delegate_to_specialist::{
 /// wording, kept consistent across both sibling modules.
 const CUTOFF_NOTICE: &str = "\n\n(sub-agent stopped: reached its iteration budget before \
 finishing — the above is its best-effort partial result.)";
+/// The same for an exchange the user cancelled.
+const CANCELLED_NOTICE: &str = "\n\n(sub-agent stopped: the turn was cancelled before it \
+finished — the above is its best-effort partial result.)";
 const INJECTION_CUTOFF_NOTICE: &str = "\n\n(sub-agent stopped: a tool result was flagged as a \
 possible prompt injection — the above is its best-effort partial result.)";
 const NO_TEXT_RESPONSE: &str = "(the specialist produced no text response)";
@@ -547,6 +550,8 @@ async fn run_bounded_exchange(
             }
             if injection_hit {
                 text.push_str(INJECTION_CUTOFF_NOTICE);
+            } else if ctx.cancellation.is_cancelled() {
+                text.push_str(CANCELLED_NOTICE);
             } else if cap_hit {
                 text.push_str(CUTOFF_NOTICE);
             }
@@ -687,7 +692,7 @@ fn build_specialist_agent(
     let mut agent = Agent::new(
         Arc::clone(&config.llm),
         sub_executor,
-        member.persona.clone(),
+        format!("{} {}", member.persona, crate::FIXED_INPUTS_RULE),
         AgentConfig {
             max_tool_iterations: 1,
             context_tokens: config.context_tokens,
@@ -955,6 +960,7 @@ impl Tool for QuerySpecialistTool {
         let args: QuerySpecialistArgs = serde_json::from_value(arguments)
             .map_err(|err| ToolError::InvalidArguments(err.to_string()))?;
 
+        let mut brought_back = false;
         let mut session = if let Some(session) = self.config.pool.take(&args.session_id) {
             if session.owner != self.config.caller {
                 self.config
@@ -985,6 +991,7 @@ impl Tool for QuerySpecialistTool {
             let (mut agent, forward_task, accumulated, barrier_tx) =
                 build_specialist_agent(member, &self.config, &ctx.cwd, &args.session_id);
             agent.restore_history(persisted.history);
+            brought_back = true;
             ParkedSpecialistSession {
                 agent,
                 member: member.name.clone(),
@@ -1013,6 +1020,11 @@ impl Tool for QuerySpecialistTool {
         .await;
 
         self.config.pool.put_back(args.session_id, session);
+        if brought_back {
+            let _ = self.config.events_tx.send(AgentEvent::SpecialistSessionsUpdated(
+                self.config.pool.open_sessions(),
+            ));
+        }
         Ok(output)
     }
 }
@@ -1928,6 +1940,49 @@ mod specialist_session_tests {
                  spawn with a cap-exceeded Error, got: {other:?}"
             ),
         }
+    }
+
+    #[tokio::test]
+    async fn a_session_specialist_is_told_that_the_tasks_inputs_are_fixed() {
+        let llm = Arc::new(MockBackend::new(vec![text_response("ok")]));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let pool = SpecialistSessionPool::new(3, Duration::from_secs(600));
+        SpawnSpecialistTool::new(config(llm.clone(), tx, simple_team(), pool))
+            .execute(
+                serde_json::json!({ "member": "implementer", "task": "t" }),
+                &exec_ctx(std::path::Path::new(".")),
+            )
+            .await
+            .unwrap();
+        let request = format!("{:?}", llm.received.lock().unwrap()[0]);
+        assert!(request.contains(crate::FIXED_INPUTS_RULE), "{request}");
+    }
+
+    #[tokio::test]
+    async fn a_session_brought_back_after_a_restart_is_announced_as_open() {
+        let llm = Arc::new(MockBackend::new(vec![text_response("hi again")]));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let pool = SpecialistSessionPool::new(3, Duration::from_secs(600));
+        pool.seed_dehydrated(vec![PersistedSpecialistSession {
+            session_id: "old-session".to_string(),
+            member: "implementer".to_string(),
+            history: vec![],
+            owner: SessionOwner::Lead,
+        }]);
+        QuerySpecialistTool::new(config(llm, tx, simple_team(), pool))
+            .execute(
+                serde_json::json!({ "session_id": "old-session", "message": "hi" }),
+                &exec_ctx(std::path::Path::new(".")),
+            )
+            .await
+            .unwrap();
+        let mut open = None;
+        while let Ok(event) = rx.try_recv() {
+            if let AgentEvent::SpecialistSessionsUpdated(sessions) = event {
+                open = Some(sessions);
+            }
+        }
+        assert_eq!(open.expect("the open sessions changed").len(), 1);
     }
 
     #[tokio::test]

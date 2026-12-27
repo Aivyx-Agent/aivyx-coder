@@ -155,9 +155,16 @@ fn render_for_digest(message: &Message) -> Option<String> {
 /// that some serving paths leak into content verbatim — the Phase 10 lesson
 /// that reasoning markup shows up where you least expect it, applied
 /// defensively here since council answers skip all tool-call parsing.
+/// A `</think>` with no opening tag before it ends reasoning that the chat
+/// template opened itself, so everything up to it goes too.
 pub(crate) fn strip_think(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
+    if let Some(end) = rest.find("</think>")
+        && rest.find("<think>").is_none_or(|start| end < start)
+    {
+        rest = &rest[end + "</think>".len()..];
+    }
     while let Some(start) = rest.find("<think>") {
         out.push_str(&rest[..start]);
         match rest[start..].find("</think>") {
@@ -408,10 +415,12 @@ pub(crate) async fn collect_text(
     request: ChatRequest,
     cancellation: &CancellationToken,
 ) -> Result<String, CollectError> {
-    let mut stream = backend
-        .stream_chat(request)
-        .await
-        .map_err(|err| CollectError::Backend(err.to_string()))?;
+    let mut stream = tokio::select! {
+        _ = cancellation.cancelled() => return Err(CollectError::Cancelled),
+        answer = backend.stream_chat(request) => {
+            answer.map_err(|err| CollectError::Backend(err.to_string()))?
+        }
+    };
 
     let mut text = String::new();
     loop {
@@ -471,6 +480,8 @@ mod tests {
         // must come out empty so it fails the MIN_ANSWER_CHARS check.
         assert_eq!(strip_think("prefix<think>never closed"), "prefix");
         assert_eq!(strip_think("no markup at all"), "no markup at all");
+        // Templates that open the block themselves leak only its end.
+        assert_eq!(strip_think("hmm, let me see</think>\n\nthe answer"), "the answer");
     }
 
     #[test]

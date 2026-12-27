@@ -89,6 +89,13 @@ impl Agent {
             ToolOutput::Ok(t) => (t, true),
             ToolOutput::Error(t) | ToolOutput::Denied(t) => (t, false),
         };
+        // The report quotes what the steps printed: scanned like any tool
+        // result (see `record_tool_result`).
+        if let Some(finding) =
+            aivyx_sandbox::scan_for_injection_markers(&text, &format!("playbook {name}"))
+        {
+            self.injection_taint.flag(finding);
+        }
         self.pending_notes.push(run_note(name, &text));
         PlaybookRunResult { text, succeeded }
     }

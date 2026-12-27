@@ -215,7 +215,9 @@ impl Agent {
 /// `DISCARD_DIFF_BYTES`. `None` when git fails or nothing changed.
 async fn discarded_diff(cwd: &Path, from: &str, to: &str) -> Option<(Vec<String>, String)> {
     let git = |args: &'static [&'static str]| async move {
-        let mut full: Vec<&str> = vec!["-c", "core.quotePath=false", "diff"];
+        let mut full: Vec<&str> = vec![
+            "-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-textconv",
+        ];
         full.extend_from_slice(args);
         full.extend_from_slice(&[from, to]);
         aivyx_tools::run_git(cwd, &full, &[]).await.ok()

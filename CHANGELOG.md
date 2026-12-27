@@ -12,6 +12,7 @@
 - `git_push` refuses a branch whose name starts with `+`, which git reads as a forced push of another branch.
 - `git_branch` switching to a name that is a file threw that file's changes away. It only switches branches now.
 - `delete_file` and `move_file` on a link act on the link, not on the file it points at, and the approval says it is a link. A denied path that is itself a link is denied under its own name too.
+- The report of a `/playbook run` is scanned for prompt injection before the model gets it, like other tool output.
 
 ### Fixed
 
@@ -27,6 +28,17 @@
 - `move_file` creates the folder it moves into.
 - `git_push` lists every commit a first push sends. `git_pr` works without a description, and says why a saved `gh` login can't be used in the sandbox.
 - `repl_send` to a program that doesn't read its input says so instead of hanging, which could also keep aivyx-coder from exiting.
+- Ctrl+C stops the wait for the model's first word. While a local server was still reading a long prompt, the turn could not be stopped. The same goes for `/council`, `/architect` and the message draft of `/commit`.
+- A sub-agent or specialist whose `[verification]` command fails sees the failure and can fix it. Its turn used to end there as finished. The same happened to any turn at its `max_tool_iterations` limit, and to an edit block that couldn't be read.
+- A file that can't be read, or a search that fails, no longer undoes the edits made in the same reply. Nor does Ctrl+C, which also reported a failed rollback.
+- After a rollback the undone edits are forgotten too, so no verification runs for them. The notice says when a sub-agent's changes were taken back, and names both paths of a move.
+- A verification stopped with Ctrl+C no longer counts as a failed one, and under `--auto` it doesn't discard the edits.
+- A reply cut off by Ctrl+C or a lost connection stays in the conversation, so the model knows what you read. A sub-agent's cancelled work is marked as cancelled.
+- `/undo` in a subfolder, or on file names with accents, no longer says that uncommitted changes are committed. Such names are shown as they are.
+- `/wiki` no longer marks a page as up to date when the model didn't rewrite it.
+- Long error output is shortened like other output when the conversation gets too long, and shortened output isn't cut again each time.
+- `/commit` and `/council` leave out reasoning when only its end tag comes through, and a commit of thousands of files no longer overfills the drafting prompt.
+- A specialist session brought back after a restart shows up as open again, and its specialist gets the rule about not changing the task's inputs that the others get.
 
 ## [2.6.0] - 2026-12-26
 

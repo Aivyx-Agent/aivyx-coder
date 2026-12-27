@@ -71,8 +71,22 @@ pub fn summary_line(changes: &[FileChange]) -> Option<String> {
     Some(format!("Changed: {}", parts.join(" · ")))
 }
 
+/// The diff for a one-shot prompt, after the names of its files. A long
+/// list of names is cut at a quarter of the budget, out of the diff's share.
 pub fn trim_diff_for_prompt(diff: &str, file_names: &[String], budget_chars: usize) -> String {
-    let header = format!("Files: {}\n\n", file_names.join(", "));
+    let mut names = String::new();
+    for (i, name) in file_names.iter().enumerate() {
+        if i > 0 && names.len() + name.len() > budget_chars / 4 {
+            names.push_str(&format!(" and {} more", file_names.len() - i));
+            break;
+        }
+        if i > 0 {
+            names.push_str(", ");
+        }
+        names.push_str(name);
+    }
+    let header = format!("Files: {names}\n\n");
+    let budget_chars = budget_chars.saturating_sub(header.len());
     if diff.len() <= budget_chars {
         return format!("{header}{diff}");
     }
@@ -160,6 +174,11 @@ mod tests {
         assert!(trimmed.ends_with("… (diff trimmed)"), "{trimmed}");
         let small = "diff --git a/x b/x\n+one\n";
         assert_eq!(trim_diff_for_prompt(small, &["x".into()], 1000), format!("Files: x\n\n{small}"));
+        // The names count too: thousands of files must not fill the window.
+        let many: Vec<String> = (0..5000).map(|i| format!("assets/image-{i}.png")).collect();
+        let trimmed = trim_diff_for_prompt(&diff, &many, 4000);
+        assert!(trimmed.len() < 4200, "{}", trimmed.len());
+        assert!(trimmed.contains("assets/image-0.png") && trimmed.contains("more"), "{trimmed}");
     }
 
     #[test]

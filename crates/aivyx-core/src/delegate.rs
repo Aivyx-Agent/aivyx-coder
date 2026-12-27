@@ -47,6 +47,10 @@ struct DelegateTaskArgs {
 const CUTOFF_NOTICE: &str = "\n\n(sub-agent stopped: reached its iteration budget before \
 finishing — the above is its best-effort partial result.)";
 
+/// The same for an exchange the user cancelled.
+const CANCELLED_NOTICE: &str = "\n\n(sub-agent stopped: the turn was cancelled before it \
+finished — the above is its best-effort partial result.)";
+
 /// Mirrors `CUTOFF_NOTICE` but for the injection-taint stop condition below —
 /// added alongside Task 3's `run_turn`-internal mid-turn taint check. That
 /// internal check has no effect on a sub-agent: its own `AgentConfig` fixes
@@ -389,6 +393,8 @@ impl Tool for DelegateTaskTool {
                 }
                 if injection_hit {
                     text.push_str(INJECTION_CUTOFF_NOTICE);
+                } else if ctx.cancellation.is_cancelled() {
+                    text.push_str(CANCELLED_NOTICE);
                 } else if cap_hit {
                     text.push_str(CUTOFF_NOTICE);
                 }
@@ -640,6 +646,115 @@ mod tests {
             })
             .count();
         assert_eq!(pauses, 0, "a sub-agent's cap pauses reached the parent");
+    }
+
+    /// Cancels the parent's turn, as Esc does.
+    struct CancelTool;
+
+    #[async_trait]
+    impl Tool for CancelTool {
+        fn name(&self) -> &str {
+            "cancel_tool"
+        }
+
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: "cancel_tool".to_string(),
+                description: "test".to_string(),
+                parameters_schema: serde_json::json!({}),
+            }
+        }
+
+        fn permission_request(
+            &self,
+            _arguments: &serde_json::Value,
+            _cwd: &Path,
+        ) -> Result<PermissionRequest, ToolError> {
+            Ok(PermissionRequest {
+                tool_name: "cancel_tool".to_string(),
+                action: ActionKind::Execute,
+                target: PermissionTarget::Other("cancel".to_string()),
+                arguments_preview: serde_json::json!({}),
+                preview: None,
+                diff: None,
+            })
+        }
+
+        async fn execute(
+            &self,
+            _arguments: serde_json::Value,
+            ctx: &ToolExecutionContext,
+        ) -> Result<ToolOutput, ToolError> {
+            ctx.cancellation.cancel();
+            Ok(ToolOutput::Ok("ok".to_string()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_sub_agent_does_not_read_as_a_finished_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mock: Arc<dyn LlmBackend> = Arc::new(MockBackend::new(vec![vec![
+            StreamEvent::TextDelta("Let me look.".to_string()),
+            StreamEvent::ToolCallComplete(ToolCall {
+                id: ToolCallId("c1".to_string()),
+                name: "cancel_tool".to_string(),
+                arguments: serde_json::json!({}),
+                source: ToolCallSource::Native,
+            }),
+        ]]));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(CancelTool));
+        let tool = DelegateTaskTool::new(base_config(mock, tx, registry, 5));
+        let output = tool
+            .execute(delegate_call("fix it"), &exec_ctx(dir.path()))
+            .await
+            .unwrap();
+        assert!(
+            matches!(&output, ToolOutput::Ok(text) if text.contains("Let me look.") && text.contains("cancelled")),
+            "{output:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sub_agent_sees_its_failed_verification_and_fixes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |id: &str, text: &str| {
+            vec![
+                StreamEvent::ToolCallComplete(ToolCall {
+                    id: ToolCallId(id.to_string()),
+                    name: "write_file".to_string(),
+                    arguments: serde_json::json!({ "path": "a.txt", "content": text }),
+                    source: ToolCallSource::Native,
+                }),
+                StreamEvent::Done { finish_reason: FinishReason::ToolCalls },
+            ]
+        };
+        let mock = Arc::new(MockBackend::new(vec![
+            write("c1", "bad\n"),
+            text_response("Done."),
+            write("c2", "good\n"),
+            text_response("Fixed."),
+        ]));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(aivyx_tools::WriteFileTool));
+        registry.register(Arc::new(aivyx_tools::RunCommandTool::new(vec![
+            aivyx_tools::CommandSpec {
+                name: "verify".to_string(),
+                program: "grep".to_string(),
+                args: vec!["good".to_string(), "a.txt".to_string()],
+                timeout: std::time::Duration::from_secs(5),
+            },
+        ])));
+        let mut config = base_config(mock.clone(), tx, registry, 10);
+        config.verification = Some(("verify".to_string(), 3));
+        let output = DelegateTaskTool::new(config)
+            .execute(delegate_call("write a.txt"), &exec_ctx(dir.path()))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "good\n");
+        assert!(matches!(&output, ToolOutput::Ok(text) if text.contains("Fixed.")), "{output:?}");
     }
 
     #[tokio::test]

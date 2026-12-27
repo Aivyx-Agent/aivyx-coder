@@ -47,6 +47,19 @@ async fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
     aivyx_tools::run_git(cwd, args, &[]).await
 }
 
+/// `git diff <format> <from> <to>` with every path as it is on disk, and
+/// none of the user's diff settings: a rename is a removal and an addition.
+async fn diff_paths(cwd: &Path, format: &str, from: &str, to: &str) -> Result<String, String> {
+    git(
+        cwd,
+        &[
+            "-c", "core.quotePath=false", "diff", "--no-renames", "--no-ext-diff",
+            "--no-textconv", format, from, to,
+        ],
+    )
+    .await
+}
+
 async fn oid_exists(cwd: &Path, oid: &str) -> bool {
     git(cwd, &["cat-file", "-e", &format!("{oid}^{{commit}}")])
         .await
@@ -61,8 +74,11 @@ async fn committed_note(cwd: &Path, after_oid: Option<&str>, paths: &[String]) -
     if paths.is_empty() {
         return None;
     }
+    // The paths count from the repository root, wherever `cwd` is in it: a
+    // pathspec that matches nothing would read as "no difference".
+    let specs: Vec<String> = paths.iter().map(|p| format!(":(top,literal){p}")).collect();
     let mut args = vec!["diff", "--quiet", "--no-ext-diff", "--no-textconv", "HEAD", after, "--"];
-    args.extend(paths.iter().map(String::as_str));
+    args.extend(specs.iter().map(String::as_str));
     git(cwd, &args).await.ok()?;
     let hash = git(cwd, &["rev-parse", "--short", "HEAD"]).await.ok()?;
     Some(format!(
@@ -127,7 +143,7 @@ impl Agent {
         current: &str,
         target: &str,
     ) -> Result<Vec<(String, ChangeKind)>, String> {
-        git(cwd, &["diff", "--name-status", current, target])
+        diff_paths(cwd, "--name-status", current, target)
             .await
             .map(|out| parse_name_status(&out))
     }
@@ -219,7 +235,7 @@ impl Agent {
             return;
         }
         let changed_after: HashSet<String> = match &mark.after_oid {
-            Some(after) => git(&cwd, &["diff", "--name-only", after, &redo_oid])
+            Some(after) => diff_paths(&cwd, "--name-only", after, &redo_oid)
                 .await
                 .map(|out| out.lines().map(str::to_string).collect())
                 .unwrap_or_default(),
@@ -303,7 +319,7 @@ impl Agent {
         // Paths edited since the undo (which left the worktree at the
         // turn's `before_oid`): the redo would overwrite those edits.
         let changed_after: HashSet<String> =
-            git(&cwd, &["diff", "--name-only", &redo.mark.before_oid, &current])
+            diff_paths(&cwd, "--name-only", &redo.mark.before_oid, &current)
                 .await
                 .map(|out| out.lines().map(str::to_string).collect())
                 .unwrap_or_default();
