@@ -18,6 +18,7 @@
 - Aivyx PA's settings and data folders are denied by default, and so is the file `[backend] api_key_file` names.
 - A secret changed while the OS keyring was unavailable is the one used afterwards. The old value used to come back with the keyring.
 - `pack check` and `pack inspect` show control characters in a pack's file names and errors as escapes.
+- Approvals in an editor show the whole command, the preview and an MCP tool's arguments as they are written. The editor read them as Markdown, which can hide text, or got only a title. They also say when something leaves this machine, when the request follows text that looked like a prompt injection, and when a change adds invisible characters.
 - The list of changed files printed when you quit shows control characters in file names as escapes. A name chosen by the model could send commands to your terminal.
 
 ### Fixed
@@ -74,6 +75,11 @@
 - What a delegated agent did is on its strip once, not twice, and a long delegated job no longer slows the screen down.
 - A file that starts with "exit status: 1" is shown as read, not as failed.
 - An `--auto` run in the terminal ends with the same summary as a session: how to resume, and the files it changed. One stopped with Ctrl+C reads "stopped", not "failed".
+- Zed: a second thread works. Zed opens every thread in the same aivyx-coder, which refused all but the first. Each has its own conversation and approvals, and closing one stops what it runs.
+- Editors: an approval always comes after the tool call it is about; Zed cancels one when they arrive the other way round. After you allow it the call shows as running, and an edit's diff stays visible when it is done.
+- Editors: a prompt stopped while it waited behind another is no longer sent to the model.
+- Editors: a mistake in `config.toml` is shown in the thread, and a new thread picks up the fix. aivyx-coder used to exit, or needed the editor restarted.
+- Editors: text you attach is passed on, with a note when it is cut. A paused reply says how to go on, a delegated agent's words are no longer mixed into the reply, and tool results are shown as they are, not as Markdown.
 
 ## [2.6.0] - 2026-12-26
 

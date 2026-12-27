@@ -5,14 +5,22 @@
 //! shape — ACP's `Diff`/`ToolCallUpdate` instead of the bespoke
 //! `ApprovalContent` enum).
 
+use std::path::{Path, PathBuf};
+
 use agent_client_protocol::schema::v1::{
     Diff, PermissionOption, PermissionOptionKind, RequestPermissionOutcome, RequestPermissionRequest,
     RequestPermissionResponse, SelectedPermissionOutcome, SessionId, ToolCallContent, ToolCallStatus,
-    ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    SessionNotification, SessionUpdate, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
 };
 use agent_client_protocol::{Client, ConnectionTo};
-use aivyx_sandbox::{ActionKind, PermissionPrompter, PermissionRequest, PermissionTarget, UserResponse};
+use aivyx_sandbox::{
+    ActionKind, DiffContent, InjectionFinding, InjectionTaint, PermissionPrompter, PermissionRequest,
+    PermissionTarget, UserResponse,
+};
 use async_trait::async_trait;
+
+use crate::session::TurnCancellation;
+use crate::translate::{Cards, escape_invisible_keeping_emoji, fenced};
 
 const ALLOW_ONCE: &str = "allow_once";
 const ALLOW_ALWAYS: &str = "allow_always";
@@ -39,6 +47,7 @@ fn options_for(request: &PermissionRequest) -> Vec<PermissionOption> {
         PermissionOptionKind::AllowOnce,
     )];
     if !aivyx_sandbox::is_one_off_command(request)
+        && !is_field_note_review(request)
         && aivyx_sandbox::runs_code_later_for_request(request).is_none()
     {
         options.push(PermissionOption::new(
@@ -101,56 +110,12 @@ fn raw_input(request: &PermissionRequest) -> serde_json::Value {
 fn pending_tool_call(
     request: &PermissionRequest,
     call_id: &str,
-    project: Option<&std::path::Path>,
+    project: Option<&Path>,
+    flagged: Option<&InjectionFinding>,
 ) -> ToolCallUpdate {
-    let title = target_string(&request.target);
-    let mut content = match (request.action, &request.diff) {
-        (ActionKind::Write | ActionKind::Delete, Some(diff)) => {
-            let path = match &request.target {
-                PermissionTarget::Path(p) => p.clone(),
-                _ => std::path::PathBuf::from(&title),
-            };
-            let old_text = if diff.old_content.is_empty() {
-                None
-            } else {
-                Some(diff.old_content.clone())
-            };
-            vec![ToolCallContent::Diff(
-                Diff::new(path, diff.new_content.clone()).old_text(old_text),
-            )]
-        }
-        _ => match &request.preview {
-            Some(preview) => {
-                // Routes through `ToolCallContent`'s blanket
-                // `From<T: Into<ContentBlock>>` impl — `Content` itself has
-                // no `From<String>`, so this must target the enum level.
-                let text = aivyx_sandbox::escape_invisible(preview);
-                // A playbook's plan is the one thing the operator approves
-                // the whole run on: as a code block, a Markdown-rendering
-                // editor shows it as written (no hidden comments, links or
-                // emphasis).
-                let text = if request.tool_name == "playbook_run" { fenced(&text) } else { text };
-                let content: ToolCallContent = text.into();
-                vec![content]
-            }
-            None => Vec::new(),
-        },
-    };
-    // Same warning aivyx-tui's permission modal shows for the same targets
-    // (audit finding M1, 2026-10-02) — appended regardless of which branch
-    // above populated `content`, since a Write/Delete with a diff never
-    // otherwise gets a chance to say anything beyond the diff itself.
-    if let Some(reason) = aivyx_sandbox::runs_code_later_for_request(request) {
-        let warning: ToolCallContent = format!(
-            "⚠ This file {reason} — approving lets it run code outside the sandbox."
-        )
-        .into();
-        content.push(warning);
-    }
-    if let Some(note) = project.and_then(|p| aivyx_sandbox::outside_project_for_request(request, p)) {
-        let note: ToolCallContent = format!("⚠ {note}").into();
-        content.push(note);
-    }
+    // One line: a line break could push the rest out of sight.
+    let title = target_string(&request.target).replace('\n', " ⏎ ");
+    let content = approval_content(request, project, flagged);
     let kind = match request.action {
         ActionKind::Write => ToolKind::Edit,
         ActionKind::Delete => ToolKind::Delete,
@@ -171,16 +136,98 @@ fn pending_tool_call(
     ToolCallUpdate::new(call_id.to_string(), fields)
 }
 
-/// `text` as a Markdown fenced code block whose fence is longer than any
-/// backtick run inside it, so nothing in `text` can close it early.
-fn fenced(text: &str) -> String {
-    let longest = text
-        .split(|c| c != '`')
-        .map(str::len)
-        .max()
-        .unwrap_or(0);
-    let fence = "`".repeat(longest.max(2) + 1);
-    format!("{fence}text\n{text}\n{fence}")
+/// What the person approves, in full: an editor may shorten the title.
+fn approval_content(request: &PermissionRequest, project: Option<&Path>, flagged: Option<&InjectionFinding>) -> Vec<ToolCallContent> {
+    let mut content: Vec<ToolCallContent> = Vec::new();
+    let mut code = |text: &str| {
+        content.push(fenced("text", &aivyx_sandbox::escape_invisible(text)).into());
+    };
+    if let PermissionTarget::Command { program, args } = &request.target {
+        match args.as_slice() {
+            // A script as it is written, not quoted into one word.
+            [flag, script] if program == "sh" && flag == "-c" => code(script),
+            _ => code(&aivyx_sandbox::display_command(program, args)),
+        }
+    }
+    let diff = shown_diff(request);
+    match &request.preview {
+        _ if diff.is_some() => {}
+        Some(preview) if !preview.is_empty() => code(preview),
+        _ if request.arguments_preview != serde_json::json!({}) => {
+            code(&format!("arguments: {}", request.arguments_preview));
+        }
+        _ => {}
+    }
+    if let Some(diff) = diff {
+        let path = match &request.target {
+            PermissionTarget::Path(p) => p.clone(),
+            target => PathBuf::from(target_string(target)),
+        };
+        let old_text = (!diff.old_content.is_empty()).then(|| diff.old_content.clone());
+        content.push(ToolCallContent::Diff(Diff::new(path, diff.new_content.clone()).old_text(old_text)));
+        if let Some(lines) = invisible_lines(diff) {
+            content.push(
+                format!(
+                    "⚠ The new text has invisible characters. The lines, with those written out:\n\n{}",
+                    fenced("text", &lines)
+                )
+                .into(),
+            );
+        }
+    }
+    content.extend(warnings(request, project, flagged).into_iter().map(|w| format!("⚠ {w}").into()));
+    content
+}
+
+/// The diff the editor is given: its own view of the change.
+fn shown_diff(request: &PermissionRequest) -> Option<&DiffContent> {
+    let edits = matches!(request.action, ActionKind::Write | ActionKind::Delete);
+    request.diff.as_ref().filter(|_| edits)
+}
+
+/// The first added lines that hold characters an editor draws as nothing,
+/// or that reorder the text around them, with those as escapes.
+fn invisible_lines(diff: &DiffContent) -> Option<String> {
+    let old: std::collections::HashSet<&str> = diff.old_content.lines().collect();
+    let lines: Vec<String> = diff
+        .new_content
+        .lines()
+        .filter(|line| !old.contains(line))
+        .filter_map(|line| {
+            let shown = escape_invisible_keeping_emoji(line);
+            (shown != line).then_some(shown)
+        })
+        .take(5)
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// Why to look twice: the same reasons the terminal gives.
+fn warnings(request: &PermissionRequest, project: Option<&Path>, flagged: Option<&InjectionFinding>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(reason) = aivyx_sandbox::runs_code_later_for_request(request) {
+        out.push(format!("This file {reason} — approving lets it run code outside the sandbox."));
+    }
+    if let Some(note) = project.and_then(|p| aivyx_sandbox::outside_project_for_request(request, p)) {
+        out.push(note.to_string());
+    }
+    if request.action == ActionKind::Network || matches!(request.tool_name.as_str(), "git_push" | "git_pr") {
+        out.push("This leaves this machine.".to_string());
+    }
+    let own = matches!(request.tool_name.as_str(), "commit" | "undo" | "redo") || is_field_note_review(request);
+    if let Some(finding) = flagged.filter(|_| !own) {
+        out.push(format!(
+            "This follows untrusted text: {} looked like a prompt injection.",
+            aivyx_sandbox::escape_invisible(&finding.source)
+        ));
+    }
+    out
+}
+
+/// The `/notes` questions: the person's own decisions, one at a time.
+fn is_field_note_review(request: &PermissionRequest) -> bool {
+    use aivyx_core::notes_command::{CONFLICT_TOOL, REVIEW_TOOL};
+    [REVIEW_TOOL, CONFLICT_TOOL].contains(&request.tool_name.as_str())
 }
 
 #[cfg(test)]
@@ -189,19 +236,20 @@ pub(crate) fn permission_request_to_acp(
     request: &PermissionRequest,
     call_id: &str,
 ) -> RequestPermissionRequest {
-    permission_request_to_acp_in(session_id, request, call_id, None)
+    permission_request_to_acp_in(session_id, request, call_id, None, None)
 }
 
-/// With the "outside the project" note when `project` is known.
+/// With the notes that need the project folder and what was flagged.
 pub(crate) fn permission_request_to_acp_in(
     session_id: SessionId,
     request: &PermissionRequest,
     call_id: &str,
-    project: Option<&std::path::Path>,
+    project: Option<&Path>,
+    flagged: Option<&InjectionFinding>,
 ) -> RequestPermissionRequest {
     RequestPermissionRequest::new(
         session_id,
-        pending_tool_call(request, call_id, project),
+        pending_tool_call(request, call_id, project, flagged),
         options_for(request),
     )
 }
@@ -236,26 +284,56 @@ pub struct AcpPrompter {
     session_id: SessionId,
     connection: ConnectionTo<Client>,
     /// The session's project folder, for the "outside the project" note.
-    project: Option<std::path::PathBuf>,
-    /// Woken by `session/cancel`: a permission request still unanswered then
-    /// is denied instead of waiting for a client that never replies.
-    cancel_signal: Option<std::sync::Arc<tokio::sync::Notify>>,
+    project: Option<PathBuf>,
+    /// The session's turns: a permission request still unanswered when its
+    /// turn is cancelled is denied instead of waiting for a client that
+    /// never replies.
+    turns: TurnCancellation,
+    cards: Cards,
+    /// For the note that something looked like a prompt injection.
+    taint: InjectionTaint,
 }
 
 impl AcpPrompter {
     pub fn new(session_id: SessionId, connection: ConnectionTo<Client>) -> Self {
-        Self { session_id, connection, project: None, cancel_signal: None }
+        Self {
+            session_id,
+            connection,
+            project: None,
+            turns: TurnCancellation::default(),
+            cards: Cards::default(),
+            taint: InjectionTaint::new(),
+        }
     }
 
     /// Makes an unanswered permission request end (as a denial) when
     /// `session/cancel` arrives.
-    pub fn with_cancel_signal(mut self, signal: std::sync::Arc<tokio::sync::Notify>) -> Self {
-        self.cancel_signal = Some(signal);
+    pub(crate) fn with_turns(mut self, turns: TurnCancellation) -> Self {
+        self.turns = turns;
         self
     }
 
+    pub(crate) fn with_cards(mut self, cards: Cards) -> Self {
+        self.cards = cards;
+        self
+    }
+
+    /// Notes approvals asked for after flagged text.
+    pub fn with_taint(mut self, taint: InjectionTaint) -> Self {
+        self.taint = taint;
+        self
+    }
+
+    fn set_status(&self, call_id: &str, status: ToolCallStatus) {
+        let update = ToolCallUpdate::new(call_id.to_string(), ToolCallUpdateFields::new().status(status));
+        let _ = self.connection.send_notification(SessionNotification::new(
+            self.session_id.clone(),
+            SessionUpdate::ToolCallUpdate(update),
+        ));
+    }
+
     /// Notes approvals for changes outside `project`.
-    pub fn with_project(mut self, project: std::path::PathBuf) -> Self {
+    pub fn with_project(mut self, project: PathBuf) -> Self {
         self.project = Some(project);
         self
     }
@@ -267,31 +345,39 @@ impl PermissionPrompter for AcpPrompter {
         // The model's own tool-call id when the executor set it (the editor
         // already has a card for that call); a fresh one for prompts that
         // belong to no tool call.
-        let call_id = aivyx_sandbox::CURRENT_TOOL_CALL_ID
-            .try_with(|id| id.clone())
-            .unwrap_or_else(|_| uuid::Uuid::new_v4().to_string());
+        let model_call = aivyx_sandbox::CURRENT_TOOL_CALL_ID.try_with(|id| id.clone()).ok();
+        let own_card = model_call.is_none();
+        let call_id = model_call.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        // Lets the turn's loop send the events so far, the `tool_call` this
+        // is about among them.
+        tokio::task::yield_now().await;
+        self.cards.asked(&call_id, shown_diff(request).is_some());
         let acp_request = permission_request_to_acp_in(
             self.session_id.clone(),
             request,
             &call_id,
             self.project.as_deref(),
+            self.taint.current().as_ref(),
         );
-        let cancelled = async {
-            match &self.cancel_signal {
-                Some(signal) => signal.notified().await,
-                None => std::future::pending().await,
-            }
-        };
         let answer = tokio::select! {
+            biased;
+            _ = self.turns.running_turn_cancelled() => return UserResponse::Deny(None),
             answer = self.connection.send_request(acp_request).block_task() => answer,
-            _ = cancelled => return UserResponse::Deny(None),
         };
-        match answer {
+        let response = match answer {
             Ok(response) => acp_response_to_user_response(response),
             // Connection gone / request failed — fail closed, matching
             // `TuiPrompter`'s "render loop is gone" fallback.
             Err(_) => UserResponse::Deny(None),
+        };
+        match (matches!(response, UserResponse::Deny(_)), own_card) {
+            (false, false) => self.set_status(&call_id, ToolCallStatus::InProgress),
+            // `/undo` and the like: no tool result will finish this card.
+            (false, true) => self.set_status(&call_id, ToolCallStatus::Completed),
+            (true, true) => self.set_status(&call_id, ToolCallStatus::Failed),
+            (true, false) => {}
         }
+        response
     }
 }
 
@@ -386,14 +472,16 @@ mod tests {
             sid(),
             &request,
             "call-1",
-            Some(std::path::Path::new("/elsewhere")),
+            Some(Path::new("/elsewhere")),
+            None,
         ));
         assert!(outside.contains("outside the project"), "{outside}");
         let inside = json_of(&permission_request_to_acp_in(
             sid(),
             &request,
             "call-1",
-            Some(std::path::Path::new("/project")),
+            Some(Path::new("/project")),
+            None,
         ));
         assert!(!inside.contains("outside the project"), "{inside}");
     }
@@ -484,7 +572,8 @@ mod tests {
             diff: None,
         };
         let acp = permission_request_to_acp(sid(), &request, "call-1");
-        assert!(acp.tool_call.fields.content.as_ref().unwrap().is_empty());
+        let content = acp.tool_call.fields.content.as_ref().unwrap();
+        assert!(!content.iter().any(|c| matches!(c, ToolCallContent::Diff(_))), "{content:?}");
         assert_eq!(acp.tool_call.fields.kind, Some(ToolKind::Execute));
         assert_eq!(acp.tool_call.tool_call_id.0.as_ref(), "call-1");
     }
@@ -618,7 +707,7 @@ mod tests {
 
     #[test]
     fn user_commands_offer_only_allow_and_deny() {
-        for name in ["commit", "undo", "redo"] {
+        for name in ["commit", "undo", "redo", aivyx_core::notes_command::REVIEW_TOOL] {
             let request = PermissionRequest {
                 tool_name: name.to_string(),
                 action: aivyx_sandbox::ActionKind::Write,
@@ -782,5 +871,60 @@ mod tests {
 
         client_task.abort();
         agent_task.abort();
+    }
+
+    // --- what an approval shows (core audit round 7) ---
+
+    fn asked(tool: &str, action: ActionKind, target: PermissionTarget, preview: Option<&str>) -> PermissionRequest {
+        PermissionRequest {
+            tool_name: tool.to_string(),
+            action,
+            target,
+            arguments_preview: serde_json::json!({}),
+            preview: preview.map(String::from),
+            diff: None,
+        }
+    }
+
+    /// An editor may shorten a title or render it as Markdown.
+    #[test]
+    fn a_command_is_in_the_content_as_it_is_written() {
+        let script = "echo <!-- a --> **b**\nrm -rf build";
+        let target = PermissionTarget::Command { program: "sh".into(), args: vec!["-c".into(), script.into()] };
+        let acp = permission_request_to_acp(sid(), &asked("run_shell", ActionKind::Execute, target, None), "c");
+        let texts = content_texts(&acp);
+        assert!(texts.contains(&format!("```text\n{script}\n```")), "{texts:?}");
+        assert!(!acp.tool_call.fields.title.as_ref().unwrap().contains('\n'));
+    }
+
+    #[test]
+    fn a_preview_is_shown_as_written_not_as_markdown() {
+        let preview = "2 commits <!-- hidden -->\n[ok](http://h)";
+        let target = PermissionTarget::Command { program: "git".into(), args: vec!["push".into()] };
+        let acp = permission_request_to_acp(sid(), &asked("git_push", ActionKind::Execute, target, Some(preview)), "c");
+        let texts = content_texts(&acp);
+        assert!(texts.contains(&format!("```text\n{preview}\n```")), "{texts:?}");
+        assert!(texts.iter().any(|t| t.contains("leaves this machine")), "{texts:?}");
+    }
+
+    #[test]
+    fn a_tool_without_a_preview_shows_its_arguments() {
+        let mut request =
+            asked("mcp__db__run", ActionKind::McpTool, PermissionTarget::Other("run (server: db)".into()), None);
+        request.arguments_preview = serde_json::json!({ "sql": "drop table users" });
+        let texts = content_texts(&permission_request_to_acp(sid(), &request, "c"));
+        assert!(texts.iter().any(|t| t.contains("drop table users")), "{texts:?}");
+    }
+
+    /// The editor draws the diff itself, and draws these as nothing.
+    #[test]
+    fn a_diff_with_invisible_characters_says_so() {
+        let diff = |new: &str| {
+            Some(DiffContent { old_content: String::new(), new_content: new.to_string() })
+        };
+        let texts = |new| content_texts(&permission_request_to_acp(sid(), &write_request(diff(new)), "c"));
+        let shown = texts("if admin {\u{202E} }\n");
+        assert!(shown.iter().any(|t| t.contains("invisible") && t.contains("\\u{202e}")), "{shown:?}");
+        assert!(!texts("plain \u{e9}\u{2764}\u{FE0F}\r\n").iter().any(|t| t.contains("invisible")));
     }
 }

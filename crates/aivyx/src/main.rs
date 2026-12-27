@@ -725,22 +725,32 @@ async fn run_main(cli: Cli, headless: bool) -> anyhow::Result<()> {
                  conversation view; resumed history would be invisible to it)"
             );
         }
-        let Some(mut settings) = aivyx_config::Settings::load_existing()? else {
+        // A config that can't be read is told to the client when it opens a
+        // session, where the person sees it.
+        if matches!(aivyx_config::Settings::load_existing(), Ok(None)) {
             return aivyx_acp::run_unconfigured()
                 .await
                 .map_err(|e| anyhow::anyhow!(e.to_string()));
-        };
-        settings.apply_overrides(cli.base_url.clone(), cli.model.clone())?;
+        }
         // The agent is built when the client opens its session, for the
         // folder it names: an editor may start this process elsewhere, and
         // everything the agent derives from its folder (sandbox, checkpoints,
         // sessions, AGENTS.md, packs, tests) must match where tools act.
-        // One session per process, so changing directory here is safe.
+        // Every session of one process has the same folder (`aivyx_acp` sees
+        // to it), so changing directory here is safe. The config is read
+        // again for each, so a new thread uses what it says now.
+        let cli = Arc::new(cli);
         let build: aivyx_acp::AcpSessionFactory = Box::new(move |dir| {
+            let cli = Arc::clone(&cli);
             Box::pin(async move {
                 std::env::set_current_dir(&dir)
                     .map_err(|e| format!("can't work in {}: {e}", dir.display()))?;
-                let mut settings = settings;
+                let mut settings = aivyx_config::Settings::load_existing()
+                    .map_err(|e| e.to_string())?
+                    .ok_or("config.toml is gone; run `aivyx-coder --setup`")?;
+                settings
+                    .apply_overrides(cli.base_url.clone(), cli.model.clone())
+                    .map_err(|e| e.to_string())?;
                 let pack = apply_pack_layer(&mut settings);
                 let (deferred, prompter_installer) = aivyx_acp::deferred_prompter();
                 let built = crate::agent_builder::build_agent(

@@ -1,7 +1,7 @@
-//! Session lifecycle: `session/new` builds the one-and-only session this
-//! process will ever host (see the design's Decision 4 — parallelism is
-//! achieved by the editor spawning multiple `aivyx --acp` processes, not
-//! by this crate hosting multiple sessions), `session/prompt` drives one
+//! Session lifecycle: `session/new` builds a session with an agent of its
+//! own (Zed keeps one agent process per project and opens every thread as a
+//! session in it; all of them work in the same folder), `session/close`
+//! drops one, `session/prompt` drives one
 //! turn to completion while streaming `AgentEvent`s out as ACP session
 //! updates, `session/set_mode` toggles `PlanMode`, and `session/cancel`
 //! cancels the running prompt (see `TurnCancellation`).
@@ -66,27 +66,27 @@
 //!
 //! One remaining wrinkle: with the turn moved off the dispatch loop, a
 //! `SetSessionModeRequest` can genuinely arrive *while* a prompt is in
-//! flight. If its handler awaited the same `Arc<Mutex<Option<Session>>>`
+//! flight. If its handler awaited the same `Arc<Mutex<Session>>`
 //! the spawned prompt task holds for the whole turn, that would block the
 //! dispatch loop on a lock that can only be released by a permission
 //! response the dispatch loop itself needs to deliver — the same deadlock
 //! shape one level down. `PlanMode` is already a cheap `Clone` handle
 //! (`Arc<AtomicBool>`, see `aivyx-sandbox`), so `set_mode` is handled
-//! against a top-level clone that never touches the session lock at all —
+//! against `Hosted`'s own clone, which never touches the session lock at all —
 //! it can only race the flag itself, which `ConfirmationGate` already
 //! tolerates per `PlanMode`'s own doc comment ("a toggle racing one
 //! in-flight permission check ... is acceptable, since the gate
 //! re-checks on every call").
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::schema::v1::{
-    AgentCapabilities, CancelNotification, ContentBlock, EmbeddedResourceResource, Implementation,
-    InitializeRequest, InitializeResponse, NewSessionRequest, NewSessionResponse, PromptRequest,
-    PromptResponse, ResourceLink, SessionId, SessionMode, SessionModeId, SessionModeState,
+    AgentCapabilities, CancelNotification, CloseSessionRequest, CloseSessionResponse, ContentBlock, EmbeddedResourceResource, Implementation,
+    InitializeRequest, InitializeResponse, NewSessionRequest, NewSessionResponse, PromptCapabilities, PromptRequest,
+    PromptResponse, ResourceLink, SessionCapabilities, SessionCloseCapabilities, SessionId, SessionMode, SessionModeId, SessionModeState,
     SessionNotification, SessionUpdate, SetSessionModeRequest, SetSessionModeResponse, StopReason,
 };
 use agent_client_protocol::{
@@ -102,6 +102,7 @@ use crate::commands::{
     LocalCommand, acp_local_command, available_commands_update, clear_update, help_update,
 };
 use crate::prompter::{AcpPrompter, PrompterInstaller};
+use crate::translate::Cards;
 
 const MODE_CODE: &str = "code";
 const MODE_PLAN: &str = "plan";
@@ -121,17 +122,17 @@ pub struct AcpBuilt {
 }
 
 /// Builds the session's agent for a project folder (already checked to be
-/// a directory, canonical). Called once, from `session/new`: everything the
+/// a directory, canonical). Called for each `session/new`: everything the
 /// agent derives from its folder — the sandbox's write grant, checkpoints
 /// and `/undo`, saved sessions, `AGENTS.md`, packs, test detection — must
 /// come from the folder the client named, not the one the editor happened
 /// to start this process in.
 pub type AcpSessionFactory = Box<
-    dyn FnOnce(PathBuf) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<AcpBuilt, String>> + Send>>
+    dyn FnMut(PathBuf) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<AcpBuilt, String>> + Send>>
         + Send,
 >;
 
-/// What `run` needs: how to build the one session's agent.
+/// What `run` needs: how to build a session's agent.
 pub struct AcpSessionConfig {
     pub build: AcpSessionFactory,
 }
@@ -163,6 +164,39 @@ struct Session {
     tasks: Vec<Task>,
     mission_plan: Option<MissionPlan>,
     open_specialist_sessions: Vec<SpecialistSessionSummary>,
+    cards: Cards,
+}
+
+/// A session, and what the dispatch loop may touch of it while a turn holds
+/// its lock (see the module doc comment).
+#[derive(Clone)]
+struct Hosted {
+    session: Arc<Mutex<Session>>,
+    plan_mode: PlanMode,
+    turns: TurnCancellation,
+}
+
+/// Every open session. The lock is held for a lookup, an insert or a
+/// removal, never across an `.await`.
+#[derive(Clone, Default)]
+struct Sessions(Arc<std::sync::Mutex<HashMap<SessionId, Hosted>>>);
+
+impl Sessions {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, Hosted>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn get(&self, id: &SessionId) -> Option<Hosted> {
+        self.lock().get(id).cloned()
+    }
+}
+
+/// Builds sessions, one at a time.
+struct Builder {
+    build: AcpSessionFactory,
+    /// The folder of the first session. The process works in it, so the
+    /// others must too.
+    folder: Option<PathBuf>,
 }
 
 impl Session {
@@ -171,13 +205,14 @@ impl Session {
     /// that function's doc comment for why the real merge logic lives
     /// there (testable with plain values) rather than here.
     fn translate_and_merge(&mut self, event: &AgentEvent) -> Option<SessionUpdate> {
-        crate::translate::translate_event_with_state(
+        let update = crate::translate::translate_event_with_state(
             &self.session_id,
             &mut self.tasks,
             &mut self.mission_plan,
             &mut self.open_specialist_sessions,
             event,
-        )
+        );
+        self.cards.adjust(event, update)
     }
 }
 
@@ -195,17 +230,14 @@ impl Session {
 /// arriving while the first still runs), and `session/cancel` must stop
 /// all of them, while a turn that finishes only ever drops its own token.
 #[derive(Clone, Default)]
-struct TurnCancellation(
-    Arc<std::sync::Mutex<TurnSlot>>,
-    /// Woken by `cancel`, so a permission request the client has not answered
-    /// (a client that does not reply `cancelled` itself) stops waiting.
-    Arc<tokio::sync::Notify>,
-);
+pub(crate) struct TurnCancellation(Arc<std::sync::Mutex<TurnSlot>>);
 
 #[derive(Default)]
 struct TurnSlot {
     generation: u64,
-    running: std::collections::HashMap<u64, CancellationToken>,
+    running: HashMap<u64, CancellationToken>,
+    /// The one that has the session; the others wait for it.
+    active: Option<(u64, CancellationToken)>,
 }
 
 impl TurnCancellation {
@@ -228,7 +260,28 @@ impl TurnCancellation {
 
     /// Forgets the token `begin` returned `generation` for.
     fn finish(&self, generation: u64) {
-        self.slot().running.remove(&generation);
+        let mut slot = self.slot();
+        slot.running.remove(&generation);
+        if slot.active.as_ref().is_some_and(|(active, _)| *active == generation) {
+            slot.active = None;
+        }
+    }
+
+    /// The prompt `begin` returned `generation` for has the session now.
+    fn activate(&self, generation: u64) {
+        let mut slot = self.slot();
+        slot.active = slot.running.get(&generation).map(|token| (generation, token.clone()));
+    }
+
+    /// Ends once the turn running now is cancelled, at once if it already
+    /// is: a permission request the client has not answered (one that does
+    /// not reply `cancelled` itself) must stop waiting. Never, without one.
+    pub(crate) async fn running_turn_cancelled(&self) {
+        let active = self.slot().active.clone();
+        match active {
+            Some((_, token)) => token.cancelled().await,
+            None => std::future::pending().await,
+        }
     }
 
     /// Cancels every running prompt; whether there was one. A cancel with
@@ -239,13 +292,7 @@ impl TurnCancellation {
         for token in slot.running.values() {
             token.cancel();
         }
-        self.1.notify_waiters();
         !slot.running.is_empty()
-    }
-
-    /// The signal `cancel` wakes, for the permission prompter.
-    fn cancel_signal(&self) -> Arc<tokio::sync::Notify> {
-        Arc::clone(&self.1)
     }
 }
 
@@ -359,8 +406,13 @@ fn extract_prompt_text(blocks: &[ContentBlock]) -> String {
             ContentBlock::Resource(resource) => match &resource.resource {
                 EmbeddedResourceResource::TextResourceContents(text) => {
                     let body: String = tidy_text(&text.text.chars().take(MAX_EMBEDDED_CHARS).collect::<String>());
+                    let cut = if text.text.chars().nth(MAX_EMBEDDED_CHARS).is_some() {
+                        format!(", cut after {MAX_EMBEDDED_CHARS} characters")
+                    } else {
+                        String::new()
+                    };
                     parts.push(format!(
-                        "[contents of {} attached by the editor]\n{body}\n[end of attached contents]",
+                        "[contents of {} attached by the editor]\n{body}\n[end of attached contents{cut}]",
                         tidy(&text.uri)
                     ));
                 }
@@ -433,14 +485,13 @@ fn terminal_auth_method() -> agent_client_protocol::schema::v1::AuthMethod {
 /// says which build this is.
 fn initialize_response(_req: &InitializeRequest) -> InitializeResponse {
     InitializeResponse::new(ProtocolVersion::V1)
-        .agent_capabilities(AgentCapabilities::new())
+        .agent_capabilities(
+            AgentCapabilities::new()
+                .prompt_capabilities(PromptCapabilities::new().embedded_context(true))
+                .session_capabilities(SessionCapabilities::new().close(SessionCloseCapabilities::new())),
+        )
         .auth_methods(vec![terminal_auth_method()])
         .agent_info(Implementation::new("aivyx-coder", env!("CARGO_PKG_VERSION")))
-}
-
-/// True when `asked` is the id of the session this process hosts.
-fn is_this_session(slot: &std::sync::Mutex<Option<SessionId>>, asked: &SessionId) -> bool {
-    slot.lock().unwrap().as_ref().is_some_and(|id| id == asked)
 }
 
 fn unknown_session(asked: &SessionId) -> agent_client_protocol::Error {
@@ -579,18 +630,24 @@ pub async fn run_unconfigured() -> Result<()> {
 /// reaches) while streaming its events out as session updates, then
 /// answers the prompt.
 async fn run_prompt(
-    prompt_state: Arc<Mutex<Option<Session>>>,
+    hosted: &Hosted,
     spawn_connection: ConnectionTo<Client>,
     req: PromptRequest,
     responder: Responder<PromptResponse>,
-    cancellation: CancellationToken,
+    (generation, cancellation): (u64, CancellationToken),
 ) -> Result<()> {
-    let mut guard = prompt_state.lock().await;
-    let Some(session) = guard.as_mut() else {
-        return responder
-            .respond_with_error(agent_client_protocol::util::internal_error("no session"));
-    };
+    let mut guard = hosted.session.lock().await;
+    let session = &mut *guard;
+    hosted.turns.activate(generation);
+    session.cards.clear();
+    // Stopped while it waited for the prompt before it.
+    if cancellation.is_cancelled() {
+        return responder.respond(PromptResponse::new(StopReason::Cancelled));
+    }
     let text = extract_prompt_text(&req.prompt);
+    if text.trim().is_empty() {
+        return responder.respond(PromptResponse::new(StopReason::EndTurn));
+    }
     if let Some(finding) = embedded_injection_finding(&req.prompt) {
         session.agent.injection_taint().flag(finding);
     }
@@ -633,7 +690,9 @@ async fn run_prompt(
         let mut stop_reason = None;
         let result = loop {
             tokio::select! {
-                result = &mut run => break result,
+                // Events first: what happened before an approval request
+                // must reach the editor before it (see `AcpPrompter`).
+                biased;
                 Some(event) = session.events_rx.recv() => {
                     if let Some(reason) = crate::translate::terminal_stop_reason(&event) {
                         stop_reason = Some(reason);
@@ -651,19 +710,21 @@ async fn run_prompt(
                     // instead. The second call site below
                     // (after `run` is dropped) has no such
                     // conflict and uses the method as usual.
-                    if let Some(update) = crate::translate::translate_event_with_state(
+                    let update = crate::translate::translate_event_with_state(
                         &session.session_id,
                         &mut session.tasks,
                         &mut session.mission_plan,
                         &mut session.open_specialist_sessions,
                         &event,
-                    ) {
+                    );
+                    if let Some(update) = session.cards.adjust(&event, update) {
                         let _ = spawn_connection.send_notification(SessionNotification::new(
                             session.session_id.clone(),
                             update,
                         ));
                     }
                 }
+                result = &mut run => break result,
             }
         };
         (result, stop_reason)
@@ -709,35 +770,64 @@ async fn run_prompt(
     responder.respond(PromptResponse::new(stop_reason))
 }
 
+/// Builds the session `session/new` asks for, or says why it can't.
+async fn new_session(
+    builder: &Mutex<Builder>,
+    sessions: &Sessions,
+    connection: &ConnectionTo<Client>,
+    req: &NewSessionRequest,
+) -> Result<(SessionId, Vec<String>), String> {
+    let mut builder = builder.lock().await;
+    let dir = session_dir(&req.cwd)?;
+    if let Some(folder) = builder.folder.as_ref().filter(|folder| **folder != dir) {
+        return Err(format!(
+            "this aivyx-coder works in {}; start another one for {}",
+            folder.display(),
+            dir.display()
+        ));
+    }
+    let built = (builder.build)(dir.clone()).await.map_err(|e| format!("couldn't start the session: {e}"))?;
+    builder.folder = Some(dir);
+    let mut events_rx = built.events_rx;
+    let mut warnings = startup_warnings(&mut events_rx);
+    warnings.extend(ignored_mcp_servers_notice(&req.mcp_servers));
+    let session_id = SessionId::new(uuid::Uuid::new_v4().to_string());
+    let turns = TurnCancellation::default();
+    let cards = Cards::default();
+    // Installs the real prompter behind the `DeferredPrompter`
+    // `ConfirmationGate` has been holding since `build_agent` ran — every
+    // gated tool call in this session will now reach the real client via
+    // `session/request_permission`.
+    built.prompter_installer.install(
+        AcpPrompter::new(session_id.clone(), connection.clone())
+            .with_project(built.cwd.clone())
+            .with_turns(turns.clone())
+            .with_cards(cards.clone())
+            .with_taint(built.agent.injection_taint()),
+    );
+    let session = Session {
+        agent: built.agent,
+        events_rx,
+        // The folder the agent was built for — the client's.
+        cwd: built.cwd,
+        session_id: session_id.clone(),
+        tasks: Vec::new(),
+        mission_plan: None,
+        open_specialist_sessions: Vec::new(),
+        cards,
+    };
+    let hosted = Hosted { session: Arc::new(Mutex::new(session)), plan_mode: built.plan_mode, turns };
+    sessions.lock().insert(session_id.clone(), hosted);
+    Ok((session_id, warnings))
+}
+
 pub async fn run(config: AcpSessionConfig) -> Result<()> {
-    // `plan_mode` is a cheap `Arc<AtomicBool>` clone, kept outside the
-    // session lock entirely — see the module doc comment on why
-    // `SetSessionModeRequest` must never contend on the same mutex a
-    // spawned `PromptRequest` task can hold for a whole turn.
-    // Filled when `session/new` builds the agent; only read once a session
-    // exists (`mode_exists`), and a std mutex held for a single clone.
-    let plan_mode_slot: Arc<std::sync::Mutex<Option<PlanMode>>> = Arc::default();
-    let new_session_plan_mode = Arc::clone(&plan_mode_slot);
-    let session_exists = Arc::new(AtomicBool::new(false));
-    // The one session's id, for rejecting requests that name another.
-    let session_id_slot: Arc<std::sync::Mutex<Option<SessionId>>> = Arc::default();
-    let new_session_id_slot = Arc::clone(&session_id_slot);
-    let mode_session_id = Arc::clone(&session_id_slot);
-    let prompt_session_id = Arc::clone(&session_id_slot);
-    let cancel_session_id = Arc::clone(&session_id_slot);
-
-    let state: Arc<Mutex<Option<Session>>> = Arc::new(Mutex::new(None));
-    let mut init_config = Some(config);
-
-    let new_session_state = Arc::clone(&state);
-    let new_session_exists = Arc::clone(&session_exists);
-    let prompt_state = Arc::clone(&state);
-    let mode_exists = Arc::clone(&session_exists);
-    // Outside the session lock for the same reason as `plan_mode` — see
-    // `TurnCancellation`'s doc comment.
-    let turn_cancellation = TurnCancellation::default();
-    let cancel_turn = turn_cancellation.clone();
-    let prompter_cancel_signal = turn_cancellation.cancel_signal();
+    let builder = Arc::new(Mutex::new(Builder { build: config.build, folder: None }));
+    let sessions = Sessions::default();
+    let new_sessions = sessions.clone();
+    let mode_sessions = sessions.clone();
+    let cancel_sessions = sessions.clone();
+    let close_sessions = sessions.clone();
 
     AcpAgentBuilder
         .builder()
@@ -750,97 +840,29 @@ pub async fn run(config: AcpSessionConfig) -> Result<()> {
         )
         .on_receive_request(
             async move |req: NewSessionRequest, responder, connection| {
-                // Checked via the atomic *before* ever touching the session
-                // mutex: once a session exists, a spawned `PromptRequest`
-                // task can hold that mutex for an entire turn (see the
-                // module doc comment), and this handler runs inline in the
-                // dispatch loop — awaiting a contended lock here would
-                // block the very loop that has to deliver the permission
-                // responses the in-flight turn is waiting on. A
-                // second-session rejection never needs the lock at all;
-                // the *first* `NewSessionRequest` (the only case that does
-                // lock) is always uncontended, since no `PromptRequest` can
-                // exist before a session does.
-                if new_session_exists.load(Ordering::Acquire) {
-                    return responder.respond_with_error(agent_client_protocol::util::internal_error(
-                        "this aivyx --acp process already hosts a session — one session per process",
-                    ));
-                }
-                let mut guard = new_session_state.lock().await;
-                if guard.is_some() {
-                    return responder.respond_with_error(agent_client_protocol::util::internal_error(
-                        "this aivyx --acp process already hosts a session — one session per process",
-                    ));
-                }
-                let Some(config) = init_config.take() else {
-                    return responder.respond_with_error(agent_client_protocol::util::internal_error(
-                        "session already consumed",
-                    ));
-                };
-                let dir = match session_dir(&req.cwd) {
-                    Ok(dir) => dir,
-                    Err(e) => {
-                        return responder
-                            .respond_with_error(agent_client_protocol::util::internal_error(&e));
+                // Building takes seconds (MCP servers, a slow model server):
+                // off the dispatch loop, so another session's approvals and
+                // cancels still get through.
+                let builder = Arc::clone(&builder);
+                let sessions = new_sessions.clone();
+                let task_connection = connection.clone();
+                let _ = connection.spawn(async move {
+                    match new_session(&builder, &sessions, &task_connection, &req).await {
+                        Ok((id, warnings)) => respond_then_advertise(responder, &task_connection, id, warnings),
+                        Err(e) => {
+                            responder.respond_with_error(agent_client_protocol::util::internal_error(e))
+                        }
                     }
-                };
-                // Built here, for the client's folder, rather than at
-                // startup for whatever folder the editor launched us in.
-                // No other request is in flight before the first session,
-                // so awaiting the build inline holds nothing up.
-                let built = match (config.build)(dir).await {
-                    Ok(built) => built,
-                    Err(e) => {
-                        return responder.respond_with_error(agent_client_protocol::util::internal_error(
-                            format!("couldn't start the session: {e}"),
-                        ));
-                    }
-                };
-                *new_session_plan_mode.lock().unwrap() = Some(built.plan_mode.clone());
-                let mut events_rx = built.events_rx;
-                let mut warnings = startup_warnings(&mut events_rx);
-                if let Some(notice) = ignored_mcp_servers_notice(&req.mcp_servers) {
-                    warnings.push(notice);
-                }
-                let session_id = SessionId::new(uuid::Uuid::new_v4().to_string());
-                // Installs the real prompter behind the `DeferredPrompter`
-                // `ConfirmationGate` has been holding since `build_agent`
-                // ran — every gated tool call in this session (any Write/
-                // Delete/Execute/McpTool action) will now reach the real
-                // client via `session/request_permission`.
-                built
-                    .prompter_installer
-                    .install(
-                        AcpPrompter::new(session_id.clone(), connection.clone())
-                            .with_project(built.cwd.clone())
-                            .with_cancel_signal(prompter_cancel_signal.clone()),
-                    );
-                *guard = Some(Session {
-                    agent: built.agent,
-                    events_rx,
-                    // The folder the agent was built for — the client's.
-                    cwd: built.cwd,
-                    session_id: session_id.clone(),
-                    tasks: Vec::new(),
-                    mission_plan: None,
-                    open_specialist_sessions: Vec::new(),
                 });
-                drop(guard);
-                *new_session_id_slot.lock().unwrap() = Some(session_id.clone());
-                new_session_exists.store(true, Ordering::Release);
-                respond_then_advertise(responder, &connection, session_id, warnings)
+                Ok(())
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
             async move |req: SetSessionModeRequest, responder, _connection| {
-                if !mode_exists.load(Ordering::Acquire) {
-                    return responder
-                        .respond_with_error(agent_client_protocol::util::internal_error("no session"));
-                }
-                if !is_this_session(&mode_session_id, &req.session_id) {
+                let Some(hosted) = mode_sessions.get(&req.session_id) else {
                     return responder.respond_with_error(unknown_session(&req.session_id));
-                }
+                };
                 let mode = req.mode_id.0.as_ref();
                 if mode != MODE_CODE && mode != MODE_PLAN {
                     return responder.respond_with_error(agent_client_protocol::Error::new(
@@ -848,25 +870,31 @@ pub async fn run(config: AcpSessionConfig) -> Result<()> {
                         format!("unknown mode: {}", aivyx_sandbox::escape_invisible(mode)),
                     ));
                 }
-                if let Some(plan_mode) = plan_mode_slot.lock().unwrap().clone() {
-                    plan_mode.set_active(mode == MODE_PLAN);
-                }
+                hosted.plan_mode.set_active(mode == MODE_PLAN);
                 responder.respond(SetSessionModeResponse::new())
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |req: CloseSessionRequest, responder, _connection| {
+                // What runs is stopped. The agent, its MCP servers and its
+                // live shells go once the turn has let go of the session.
+                let Some(hosted) = close_sessions.lock().remove(&req.session_id) else {
+                    return responder.respond_with_error(unknown_session(&req.session_id));
+                };
+                hosted.turns.cancel();
+                responder.respond(CloseSessionResponse::new())
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_notification(
             async move |notification: CancelNotification, _connection| {
-                if !is_this_session(&cancel_session_id, &notification.session_id) {
-                    return Ok(());
+                // The running turn stops at its next cancellation check, a
+                // running command is killed, an unanswered permission request
+                // counts as a no, and prompts still waiting never start.
+                if let Some(hosted) = cancel_sessions.get(&notification.session_id) {
+                    hosted.turns.cancel();
                 }
-                // This process hosts exactly one session (see the module
-                // doc comment), so there's only ever one prompt this can
-                // be about. Pending `session/request_permission` calls
-                // are the client's to answer with `Cancelled` (which
-                // `AcpPrompter` maps to Deny); the turn then stops at its
-                // next cancellation check, and a running `/test` is killed.
-                cancel_turn.cancel();
                 Ok(())
             },
             agent_client_protocol::on_receive_notification!(),
@@ -881,27 +909,19 @@ pub async fn run(config: AcpSessionConfig) -> Result<()> {
                 // (via `AcpPrompter::prompt`'s `block_task()`), and to keep
                 // accepting other requests (e.g. `session/set_mode`) while
                 // this turn runs.
-                if !is_this_session(&prompt_session_id, &req.session_id) {
+                let Some(hosted) = sessions.get(&req.session_id) else {
                     return responder.respond_with_error(unknown_session(&req.session_id));
-                }
-                let prompt_state = Arc::clone(&prompt_state);
+                };
                 let spawn_connection = connection.clone();
                 // Started here, in the dispatch loop, rather than inside the
                 // spawned task: a `session/cancel` sent right after this
                 // prompt must find its token even if the task hasn't run
                 // yet.
-                let turn_cancellation = turn_cancellation.clone();
-                let (turn_generation, cancellation) = turn_cancellation.begin();
+                let turn = hosted.turns.begin();
                 let spawn_result = connection.spawn(async move {
-                    let responded = run_prompt(
-                        prompt_state,
-                        spawn_connection,
-                        req,
-                        responder,
-                        cancellation,
-                    )
-                    .await;
-                    turn_cancellation.finish(turn_generation);
+                    let generation = turn.0;
+                    let responded = run_prompt(&hosted, spawn_connection, req, responder, turn).await;
+                    hosted.turns.finish(generation);
                     responded
                 });
                 // A `spawn` failure means the connection's task channel is
@@ -1029,18 +1049,25 @@ mod tests {
         assert!(!slot.cancel(), "nothing is running once the turn finished");
     }
 
+    /// Also when the cancel came first: the request must not wait for good.
     #[tokio::test]
-    async fn cancel_wakes_a_permission_wait_through_the_signal() {
-        let slot = TurnCancellation::default();
-        let signal = slot.cancel_signal();
-        let waiter = tokio::spawn(async move { signal.notified().await });
+    async fn a_permission_wait_ends_when_its_turn_is_cancelled() {
+        let wait = |turns: TurnCancellation| async move {
+            tokio::time::timeout(std::time::Duration::from_millis(200), turns.running_turn_cancelled()).await.is_ok()
+        };
+        let turns = TurnCancellation::default();
+        assert!(!wait(turns.clone()).await, "nothing runs");
+        let (first, _) = turns.begin();
+        turns.activate(first);
+        let waiter = tokio::spawn(wait(turns.clone()));
         tokio::task::yield_now().await;
-        let _ = slot.begin();
-        slot.cancel();
-        tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
-            .await
-            .expect("the waiting permission request was not woken")
-            .unwrap();
+        turns.cancel();
+        assert!(waiter.await.unwrap());
+        assert!(wait(turns.clone()).await, "cancelled before the request");
+        turns.finish(first);
+        let (second, _) = turns.begin();
+        turns.activate(second);
+        assert!(!wait(turns).await, "the next turn starts fresh");
     }
 
     #[test]
@@ -1173,15 +1200,6 @@ mod tests {
     }
 
     #[test]
-    fn only_the_hosted_session_id_matches() {
-        let slot = std::sync::Mutex::new(None);
-        assert!(!is_this_session(&slot, &SessionId::new("a")), "no session yet");
-        *slot.lock().unwrap() = Some(SessionId::new("a"));
-        assert!(is_this_session(&slot, &SessionId::new("a")));
-        assert!(!is_this_session(&slot, &SessionId::new("b")));
-    }
-
-    #[test]
     fn initialize_answers_version_1_and_names_the_build() {
         for asked in [0u16, 1, 7] {
             let req = InitializeRequest::new(ProtocolVersion::from(asked));
@@ -1287,5 +1305,18 @@ mod tests {
         };
         assert!(text.text.contains("grep: vendor/README.md"));
         assert!(text.text.contains("flagged as a likely prompt injection"));
+    }
+
+    #[test]
+    fn attached_text_that_is_cut_says_so() {
+        use agent_client_protocol::schema::v1::{EmbeddedResource, TextResourceContents};
+        let attached = |n: usize| {
+            let text = TextResourceContents::new("x".repeat(n), "file:///p/big.txt");
+            extract_prompt_text(&[ContentBlock::Resource(EmbeddedResource::new(
+                EmbeddedResourceResource::TextResourceContents(text),
+            ))])
+        };
+        assert!(attached(MAX_EMBEDDED_CHARS + 1).contains("cut after"));
+        assert!(!attached(MAX_EMBEDDED_CHARS).contains("cut after"));
     }
 }

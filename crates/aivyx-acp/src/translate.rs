@@ -8,6 +8,9 @@ use agent_client_protocol::schema::v1::{
     SessionUpdate, StopReason, TextContent, ToolCall as AcpToolCall, ToolCallContent,
     ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
 };
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
 use aivyx_core::{AgentEvent, SpecialistSessionSummary};
 use aivyx_types::{MissionPlan, StepStatus, Task, TaskStatus, ToolOutput};
 
@@ -173,7 +176,7 @@ fn emoji_like(c: char) -> bool {
 /// `aivyx_sandbox::escape_invisible`, except that the zero-width joiner and
 /// the emoji variation selector stay when they sit inside an emoji sequence
 /// (family, flag-with-text and heart-on-fire emoji would otherwise break up).
-fn escape_invisible_keeping_emoji(text: &str) -> String {
+pub(crate) fn escape_invisible_keeping_emoji(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     for (i, &c) in chars.iter().enumerate() {
@@ -195,9 +198,56 @@ fn display_title(text: &str) -> String {
     escape_invisible_keeping_emoji(&text.chars().filter(|c| !c.is_control()).collect::<String>())
 }
 
-/// The longest run of consecutive backticks in `text`.
-fn longest_backtick_run(text: &str) -> usize {
-    text.split(|c| c != '`').map(str::len).max().unwrap_or(0)
+/// `text` as a Markdown fenced code block whose fence is longer than any
+/// backtick run inside it, so nothing in `text` can close it early. Shown as
+/// written: no hidden comments, links or emphasis.
+pub(crate) fn fenced(language: &str, text: &str) -> String {
+    let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest.max(2) + 1);
+    format!("{fence}{language}\n{}\n{fence}", text.strip_suffix('\n').unwrap_or(text))
+}
+
+/// The calls of this turn the person was asked about, and whether the
+/// approval showed a diff. Shared by the prompter, which writes to the
+/// editor directly, and the turn's event stream, which may lag behind it.
+#[derive(Clone, Default)]
+pub(crate) struct Cards(Arc<Mutex<HashMap<String, bool>>>);
+
+impl Cards {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, bool>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn asked(&self, call_id: &str, diff: bool) {
+        self.lock().insert(call_id.to_string(), diff);
+    }
+
+    /// For a new turn: some servers use the same call ids again.
+    pub(crate) fn clear(&self) {
+        self.lock().clear();
+    }
+
+    /// `update` for `event`, unless it would undo what the approval put on
+    /// the call's card: a `tool_call` after the approval request makes Zed
+    /// cancel the request, and an update's content replaces the diff.
+    pub(crate) fn adjust(&self, event: &AgentEvent, update: Option<SessionUpdate>) -> Option<SessionUpdate> {
+        let event = match event {
+            AgentEvent::SubAgentActivity(inner) => inner,
+            event => event,
+        };
+        let mut update = update?;
+        match (event, &mut update) {
+            (AgentEvent::ToolCallDetected(call), _) if self.lock().contains_key(&call.id.0) => return None,
+            (AgentEvent::ToolResult(result), SessionUpdate::ToolCallUpdate(update)) => {
+                let diff = self.lock().remove(&result.call_id.0).unwrap_or(false);
+                if diff && matches!(result.output, ToolOutput::Ok(_)) {
+                    update.fields.content = None;
+                }
+            }
+            _ => {}
+        }
+        Some(update)
+    }
 }
 
 pub(crate) fn translate_event(session_id: &SessionId, event: &AgentEvent) -> Option<SessionUpdate> {
@@ -237,9 +287,10 @@ pub(crate) fn translate_event(session_id: &SessionId, event: &AgentEvent) -> Opt
         // backticks than any run inside it, so a diff of markdown can't
         // close the block early.
         AgentEvent::ShowDiff { title, text } => {
-            let fence = "`".repeat(longest_backtick_run(text).max(2) + 1);
             SessionUpdate::AgentMessageChunk(text_chunk(format!(
-                "{title}\n\n{fence}diff\n{text}\n{fence}"
+                "{}\n\n{}",
+                display_text(title),
+                fenced("diff", &display_text(text))
             )))
         }
         // Streaming every line would flood the editor's chat; the result
@@ -249,9 +300,9 @@ pub(crate) fn translate_event(session_id: &SessionId, event: &AgentEvent) -> Opt
             if tail.is_empty() {
                 SessionUpdate::AgentMessageChunk(text_chunk(format!("\n\n{summary}")))
             } else {
-                let fence = "`".repeat(longest_backtick_run(tail).max(2) + 1);
                 SessionUpdate::AgentMessageChunk(text_chunk(format!(
-                    "\n\n{summary}\n\n{fence}text\n{tail}\n{fence}"
+                    "\n\n{summary}\n\n{}",
+                    fenced("text", &display_text(tail))
                 )))
             }
         }
@@ -268,26 +319,33 @@ pub(crate) fn translate_event(session_id: &SessionId, event: &AgentEvent) -> Opt
                     (ToolCallStatus::Failed, text.clone())
                 }
             };
-            // `text.clone().into()` targets `ToolCallContent` directly (via its
-            // blanket `From<T: Into<ContentBlock>>` impl) — wrapping it in an
-            // explicit `ToolCallContent::Content(...)` call would instead ask
-            // `.into()` to produce the inner (non-public-constructible) `Content`
-            // struct, which has no `From<String>` impl.
-            let content: ToolCallContent = display_text(&text).into();
+            // Fenced: a file's or a command's text isn't Markdown.
+            let shown = display_text(&text);
+            let content: Vec<ToolCallContent> =
+                if shown.trim().is_empty() { Vec::new() } else { vec![fenced("text", &shown).into()] };
             SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
                 result.call_id.0.clone(),
                 ToolCallUpdateFields::new()
                     .status(status)
-                    .content(vec![content])
+                    .content(content)
                     .raw_output(serde_json::Value::String(text)),
             ))
         }
-        AgentEvent::SubAgentActivity(inner) => return translate_event(session_id, inner),
+        AgentEvent::SubAgentActivity(inner) => match &**inner {
+            // A delegated agent's words are its working, not the reply.
+            AgentEvent::TextDelta(text) => SessionUpdate::AgentThoughtChunk(text_chunk(text.clone())),
+            // Its pause is the lead's to handle.
+            AgentEvent::TurnPaused(_) => return None,
+            inner => return translate_event(session_id, inner),
+        },
+        // The stop reason alone doesn't say why, or how to go on.
+        AgentEvent::TurnPaused(text) => {
+            SessionUpdate::AgentMessageChunk(text_chunk(notice_paragraph(text)))
+        }
         // Turn-terminal (handled by `terminal_stop_reason` instead) or
         // deliberately non-notification events — not surfaced as a
         // SessionUpdate.
         AgentEvent::TurnComplete
-        | AgentEvent::TurnPaused(_)
         | AgentEvent::ContextUsage { .. }
         // `Agent::clear_conversation` emits this; over ACP that's the
         // locally-handled `/clear` (`session.rs`). Resetting the tracked
@@ -1130,9 +1188,13 @@ mod tests {
     }
 
     #[test]
-    fn turn_complete_and_turn_paused_are_not_session_updates_but_are_stop_reasons() {
+    fn turn_complete_and_turn_paused_are_stop_reasons() {
         assert!(translate_event(&sid(), &AgentEvent::TurnComplete).is_none());
-        assert!(translate_event(&sid(), &AgentEvent::TurnPaused("paused".to_string())).is_none());
+        let inner = AgentEvent::TurnPaused("paused".to_string());
+        assert!(
+            translate_event(&sid(), &AgentEvent::SubAgentActivity(Box::new(inner))).is_none(),
+            "a delegated agent's pause is the lead's to handle"
+        );
         assert_eq!(
             terminal_stop_reason(&AgentEvent::TurnComplete),
             Some(StopReason::EndTurn)
@@ -1145,8 +1207,56 @@ mod tests {
 
     #[test]
     fn sub_agent_activity_unwraps_to_its_inner_event() {
-        let inner = Box::new(AgentEvent::TextDelta("from sub-agent".to_string()));
+        let inner = Box::new(AgentEvent::Info("from sub-agent".to_string()));
         let update = translate_event(&sid(), &AgentEvent::SubAgentActivity(inner)).unwrap();
         assert!(matches!(update, SessionUpdate::AgentMessageChunk(_)));
+    }
+
+    fn message(update: Option<SessionUpdate>) -> String {
+        match update {
+            Some(SessionUpdate::AgentMessageChunk(chunk)) => match chunk.content {
+                ContentBlock::Text(t) => t.text,
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_paused_turn_says_how_to_go_on() {
+        let text = message(translate_event(&sid(), &AgentEvent::TurnPaused("send another message to continue".into())));
+        assert!(text.contains("send another message to continue"), "{text}");
+    }
+
+    #[test]
+    fn a_delegated_agents_words_are_not_the_reply() {
+        let inner = AgentEvent::TextDelta("looking around".into());
+        let update = translate_event(&sid(), &AgentEvent::SubAgentActivity(Box::new(inner)));
+        assert!(matches!(update, Some(SessionUpdate::AgentThoughtChunk(_))), "{update:?}");
+    }
+
+    #[test]
+    fn diffs_and_test_output_are_neutralised_too() {
+        let diff = AgentEvent::ShowDiff { title: "t\u{1b}[2K".into(), text: "+a\u{202E}b".into() };
+        let tests = AgentEvent::TestFinished { summary: "s".into(), tail: "\u{1b}[31mFAILED\u{202E}".into() };
+        for event in [diff, tests] {
+            let text = message(translate_event(&sid(), &event));
+            assert!(!text.contains(['\u{1b}', '\u{202E}']), "{text:?}");
+        }
+    }
+
+    /// Source code read as Markdown loses its comments and indentation.
+    #[test]
+    fn a_tool_result_is_shown_as_written() {
+        let result = ToolResult {
+            call_id: ToolCallId("c".to_string()),
+            output: ToolOutput::Ok("# a comment\n```\n<!-- x -->".into()),
+        };
+        let Some(SessionUpdate::ToolCallUpdate(update)) = translate_event(&sid(), &AgentEvent::ToolResult(result))
+        else {
+            panic!("expected an update")
+        };
+        let json = serde_json::to_value(&update.fields.content).unwrap();
+        assert_eq!(json[0]["content"]["text"], "````text\n# a comment\n```\n<!-- x -->\n````");
     }
 }

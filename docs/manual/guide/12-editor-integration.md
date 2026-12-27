@@ -40,6 +40,20 @@ server and model, then reconnects.
 - The editor's stop button stops the reply (including a `/test` run); an
   approval it cancels counts as denied.
 - Conversations are saved with the terminal's, per project.
+- Several threads at once, each with its own conversation, mode and
+  approvals. They share one folder, the one the first was opened in. A new
+  thread reads `config.toml` again, so a changed setting doesn't need the
+  editor restarted.
+- An approval shows the whole command, or the diff, as it is written, with
+  the same warnings as the terminal: the file runs code later, it lies
+  outside the project, something leaves this machine, the request follows
+  text that looked like a prompt injection, or the new text has invisible
+  characters.
+- Text the editor attaches (a selection, say) goes to the model, up to
+  100,000 characters each. Attached files go as a path the model can open.
+
+MCP servers configured in the editor are not started; add them to
+aivyx-coder's own `config.toml` (see [MCP](13-mcp.md)).
 
 Not supported over ACP yet: `--auto`, `--resume`, and images or other
 non-text content in prompts.
