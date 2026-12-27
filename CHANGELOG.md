@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Security
+
+- On Linux, another program in the same desktop session could break a call to
+  the system keyring, so that a secret couldn't be read or saved
+  (RUSTSEC-2026-0724 in `zbus`). It could read nothing this way. The fixed
+  `zbus` is in now. Secrets saved in the keyring are found as before.
+
 ## [2.7.0] - 2026-12-27
 
 ### Security

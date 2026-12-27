@@ -50,12 +50,11 @@ async-trait = "0.1.89"
 clap = { version = "4.6.1", features = ["derive"] }
 dialoguer = "0.11"
 rpassword = "7"
-# OS keyring for secret values (sync calls, run inside spawn_blocking). The
-# same features as aivyx-pa: `async-secret-service` is pure-Rust zbus (the
-# `sync-secret-service` flavour links C libdbus, which can't build for the
-# x86_64-unknown-linux-musl release), and the `async-io` executor lets the
-# sync Entry API run inside our tokio runtime without a nested-runtime panic.
-keyring = { version = "3", default-features = false, features = ["async-secret-service", "crypto-rust", "async-io", "apple-native", "windows-native"] }
+# OS keyring for secret values (sync calls, run inside spawn_blocking): the
+# common API; the store of each system is under its target below, as in
+# aivyx-pa. The `keyring` crate itself isn't used: 4.2.0 still brings in zbus 5
+# (RUSTSEC-2026-0724).
+keyring-core = "1.1.1"
 directories = "6.0.0"
 reqwest = { version = "0.13.4", default-features = false, features = ["json", "stream", "rustls"] }
 serde_json = "1.0.150"
@@ -103,6 +102,18 @@ provider-mistral-rs = ["aivyx-llm/provider-mistral-rs"]
 provider-mistral-rs-cuda = ["aivyx-llm/provider-mistral-rs-cuda"]
 provider-mistral-rs-metal = ["aivyx-llm/provider-mistral-rs-metal"]
 provider-mistral-rs-accelerate = ["aivyx-llm/provider-mistral-rs-accelerate"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1.0.3", features = ["keychain"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-native-keyring-store = { version = "1.1.0", default-features = false }
+
+# Pure Rust (the store on C libdbus can't build for the
+# x86_64-unknown-linux-musl release). `rt-default`, not `rt-tokio`: the sync
+# calls then work inside our tokio runtime without a nested-runtime panic.
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+zbus-secret-service-keyring-store = { version = "2.0.0", default-features = false, features = ["crypto-rust", "rt-default"] }
 
 [dev-dependencies]
 # Writes the configuration and tools pages of the manual (reference_pages.rs).

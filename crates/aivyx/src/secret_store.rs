@@ -13,6 +13,7 @@ use std::sync::Arc;
 use crate::locked_file::{FileLock, write_private};
 use aivyx_secrets::store::{check_new, now_ms};
 use aivyx_secrets::{Binding, SecretInfo, SecretStore, SecretValue, StoreError};
+use keyring_core::{CredentialStore, Entry};
 use serde::{Deserialize, Serialize};
 
 const SERVICE: &str = "aivyx-coder";
@@ -82,7 +83,7 @@ impl KeyringBackend for OsKeyring {
     fn get(&self, name: &str) -> Result<Option<String>, StoreError> {
         match keyring_entry(name)?.get_password() {
             Ok(v) => Ok(Some(v)),
-            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(keyring_core::Error::NoEntry) => Ok(None),
             Err(e) => Err(backend(format!("OS keyring: {e}"))),
         }
     }
@@ -95,7 +96,7 @@ impl KeyringBackend for OsKeyring {
 
     fn delete(&self, name: &str) -> Result<(), StoreError> {
         match keyring_entry(name)?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
             Err(e) => Err(backend(format!("OS keyring: {e}"))),
         }
     }
@@ -207,7 +208,7 @@ fn backend(msg: impl std::fmt::Display) -> StoreError {
 
 /// Write, read back and delete a probe entry; any failure means no keyring.
 fn probe_keyring() -> bool {
-    let Ok(entry) = keyring::Entry::new(SERVICE, PROBE_NAME) else {
+    let Ok(entry) = keyring_entry(PROBE_NAME) else {
         return false;
     };
     if entry.set_password("probe-value").is_err() {
@@ -252,8 +253,22 @@ fn write_vault(path: &Path, vault: &VaultFile) -> Result<(), StoreError> {
     write_private(path, text.as_bytes()).map_err(backend)
 }
 
-fn keyring_entry(name: &str) -> Result<keyring::Entry, StoreError> {
-    keyring::Entry::new(SERVICE, name).map_err(|e| backend(format!("OS keyring: {e}")))
+/// The keyring of this system, with its own connection. Opened for each
+/// operation: a kept connection would fail for good once the keyring program
+/// restarts or the bus drops it.
+fn system_store() -> keyring_core::Result<Arc<CredentialStore>> {
+    #[cfg(target_os = "macos")]
+    return Ok(apple_native_keyring_store::keychain::Store::new()?);
+    #[cfg(windows)]
+    return Ok(windows_native_keyring_store::Store::new()?);
+    #[cfg(all(unix, not(target_os = "macos")))]
+    return Ok(zbus_secret_service_keyring_store::Store::new()?);
+}
+
+fn keyring_entry(name: &str) -> Result<Entry, StoreError> {
+    system_store()
+        .and_then(|store| Entry::new_in_store(&store, SERVICE, name))
+        .map_err(|e| backend(format!("OS keyring: {e}")))
 }
 
 impl Inner {
@@ -693,5 +708,92 @@ mod tests {
         let files = CoderSecretStore::file_only(&cfg, &state);
         files.set("k", value("new-value"), bind_to("t")).await.unwrap();
         assert_eq!(kr.get("k").await.unwrap().unwrap().1.expose(), "new-value");
+    }
+
+    /// Set in the copy of a test that runs inside the private session.
+    #[cfg(target_os = "linux")]
+    const INSIDE: &str = "AIVYX_TEST_PRIVATE_KEYRING";
+
+    /// `true` inside a private D-Bus session with a throwaway keyring, where
+    /// the test does its work. Outside, runs the test named `name` in one and
+    /// passes its result on, so the operator's own keyring is never touched.
+    /// Says so where the programs for that aren't installed.
+    #[cfg(target_os = "linux")]
+    fn in_private_session(name: &str) -> bool {
+        const SESSION: &str = r#"printf 'test\n' | gnome-keyring-daemon --unlock --components=secrets >/dev/null 2>&1
+exec "$0" "$@""#;
+        if std::env::var_os(INSIDE).is_some() {
+            return true;
+        }
+        let path = std::env::var_os("PATH").unwrap();
+        for program in ["dbus-run-session", "gnome-keyring-daemon", "secret-tool"] {
+            if !std::env::split_paths(&path).any(|d| d.join(program).is_file()) {
+                eprintln!("{name}: NOT CHECKED, {program} is not installed");
+                return false;
+            }
+        }
+        // Short, because the keyring makes a socket under it.
+        let home = tempfile::Builder::new().prefix("kr").tempdir().unwrap();
+        let out = std::process::Command::new("dbus-run-session")
+            .args(["--", "sh", "-c", SESSION])
+            .arg(std::env::current_exe().unwrap())
+            .args([&format!("secret_store::tests::{name}"), "--exact", "--nocapture"])
+            .env_clear()
+            .env("PATH", &path)
+            .env("HOME", home.path())
+            .env("XDG_RUNTIME_DIR", home.path())
+            .env("XDG_DATA_HOME", home.path().join("data"))
+            .env(INSIDE, "1")
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+        false
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_real_keyring_keeps_replaces_and_deletes_a_value() {
+        if !in_private_session("a_real_keyring_keeps_replaces_and_deletes_a_value") {
+            return;
+        }
+        assert!(probe_keyring());
+        assert_eq!(OsKeyring.get(PROBE_NAME).unwrap(), None);
+        assert_eq!(OsKeyring.get("api-key").unwrap(), None);
+        OsKeyring.put("api-key", "first").unwrap();
+        OsKeyring.put("api-key", "second").unwrap();
+        assert_eq!(OsKeyring.get("api-key").unwrap().as_deref(), Some("second"));
+        OsKeyring.delete("api-key").unwrap();
+        OsKeyring.delete("api-key").unwrap();
+        assert_eq!(OsKeyring.get("api-key").unwrap(), None);
+    }
+
+    /// Up to 2.7.0 the entry also had a `target` and an `application`.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_value_saved_by_an_earlier_version_is_found_and_replaced() {
+        if !in_private_session("a_value_saved_by_an_earlier_version_is_found_and_replaced") {
+            return;
+        }
+        let mut old = std::process::Command::new("secret-tool")
+            .args(["store", "--label=api-key@aivyx-coder:default (keyring v3.6.3)"])
+            .args(["service", "aivyx-coder", "username", "api-key"])
+            .args(["target", "default", "application", "rust-keyring"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(&mut old.stdin.take().unwrap(), b"from-2.7.0").unwrap();
+        assert!(old.wait().unwrap().success());
+
+        assert_eq!(OsKeyring.get("api-key").unwrap().as_deref(), Some("from-2.7.0"));
+        // Replaced, not saved a second time next to the old one.
+        OsKeyring.put("api-key", "newer").unwrap();
+        assert_eq!(OsKeyring.get("api-key").unwrap().as_deref(), Some("newer"));
+        OsKeyring.delete("api-key").unwrap();
+        assert_eq!(OsKeyring.get("api-key").unwrap(), None);
     }
 }
