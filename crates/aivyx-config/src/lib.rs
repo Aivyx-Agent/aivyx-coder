@@ -731,7 +731,9 @@ pub struct RepoMapSettings {
     /// Append a token-budgeted map of the repository's top-ranked files and
     /// symbols to the system prompt each turn (Rust, Python,
     /// JavaScript/JSX, and TypeScript/TSX today; other languages degrade
-    /// gracefully to no map). Costs prompt tokens every request but gives
+    /// gracefully to no map). `.gitignore` and `deny_paths` hold, tests and
+    /// vendored code come last, and the pages of `docs/wiki` are listed too.
+    /// Costs prompt tokens every request but gives
     /// the model repository orientation it won't ask for on its own.
     pub enabled: bool,
     /// Rough token budget the rendered map may consume. Counted against

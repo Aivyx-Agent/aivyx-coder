@@ -26,3 +26,18 @@ pub(crate) fn language() -> tree_sitter::Language {
 pub(crate) fn is_pub(name: &str, _signature: &str) -> bool {
     !name.starts_with('_')
 }
+
+/// See `languages::is_common`.
+pub(crate) const COMMON: &[&str] = &[
+    "print", "len", "str", "int", "float", "bool", "list", "dict", "set", "tuple", "range",
+    "enumerate", "zip", "map", "filter", "sorted", "reversed", "sum", "min", "max", "any",
+    "all", "abs", "round", "open", "isinstance", "issubclass", "getattr", "setattr",
+    "hasattr", "super", "type", "repr", "hash", "iter", "next", "input", "format",
+    "property", "append", "extend", "insert", "remove", "pop", "clear", "copy", "get",
+    "items", "keys", "values", "update", "setdefault", "add", "discard", "union", "join",
+    "split", "strip", "lstrip", "rstrip", "replace", "startswith", "endswith", "lower",
+    "upper", "encode", "decode", "find", "index", "count", "sort", "reverse", "read",
+    "write", "close", "flush", "seek", "readline", "readlines", "match", "search", "group",
+    "sub", "findall", "compile", "Exception", "ValueError", "TypeError", "KeyError",
+    "RuntimeError", "Path",
+];

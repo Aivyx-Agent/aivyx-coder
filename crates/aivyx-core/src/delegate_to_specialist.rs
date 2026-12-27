@@ -205,7 +205,8 @@ fn build_specialist_agent(
         specialist.set_route_task(task.parse().unwrap_or_else(|never| match never {}));
     }
     if let Some((map, budget)) = &config.repo_map {
-        specialist.set_repo_map(Arc::clone(map), *budget);
+        let map = crate::specialist_enforcement::scoped_repo_map(map, member);
+        specialist.set_repo_map(map, *budget);
     }
     if let Some((command, max_retries)) = &config.verification {
         specialist.set_verification(command.clone(), *max_retries);
@@ -695,6 +696,36 @@ mod delegation_tests {
             "the write must have been blocked by the specialist's own scoped gate -- if this \
              file exists, extra_deny_paths was not actually enforced"
         );
+    }
+
+    #[tokio::test]
+    async fn a_specialists_repo_map_leaves_out_its_own_denied_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("denied")).unwrap();
+        std::fs::write(root.join("denied/plan.rs"), "pub fn hidden_fn() {}\n").unwrap();
+        std::fs::write(root.join("open.rs"), "pub fn visible_fn() {}\n").unwrap();
+        let mock = Arc::new(MockBackend::new(vec![vec![
+            StreamEvent::TextDelta("done".to_string()),
+            StreamEvent::Done { finish_reason: FinishReason::Stop },
+        ]]));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut config = base_config(mock.clone(), tx, simple_team());
+        let map = aivyx_repomap::RepoMap::new(root.clone(), vec![]);
+        config.repo_map = Some((Arc::new(map), 1000));
+        config.team.members[1].extra_deny_paths = vec![root.join("denied").display().to_string()];
+        let tool = DelegateToSpecialistTool::new(config);
+        let ctx = ToolExecutionContext {
+            scrubber: None,
+            cwd: root,
+            confiner: Arc::new(NoopConfiner),
+            cancellation: CancellationToken::new(),
+        };
+        let task = serde_json::json!({ "member": "implementer", "task": "look around" });
+        tool.execute(task, &ctx).await.unwrap();
+        let prompt = mock.received.lock().unwrap()[0].messages[0].text_content();
+        assert!(prompt.contains("visible_fn"), "{prompt}");
+        assert!(!prompt.contains("hidden_fn"), "{prompt}");
     }
 
     #[tokio::test]

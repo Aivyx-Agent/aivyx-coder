@@ -22,6 +22,8 @@
 - The list of changed files printed when you quit shows control characters in file names as escapes. A name chosen by the model could send commands to your terminal.
 - `--mcp-server`: sessions could change files under `read_only_paths`. The setting never reached them.
 - `--mcp-server`: the image and 3D tools were offered from `edit` on. They need `execute` now, like the other tools that reach a service, and a tool that isn't sorted into a level is in none.
+- The repo map in a specialist's prompt named the files and functions under its `extra_deny_paths`. They are left out.
+- A line break or control character in a file name can't add lines to the system prompt through the repo map.
 
 ### Fixed
 
@@ -89,6 +91,11 @@
 - `--mcp-server` no longer starts your own MCP servers, which its sessions can't use, and reports a missing or wrong `max_access_level` before it does any work.
 - `--mcp-server`: sessions aren't offered commands, git writes and saving memory, which were always refused, and are told what their level allows. They were told to ask you to approve a plan and that checks run by themselves.
 - `--mcp-server`: an empty task is refused, a cancelled call leaves no session behind, and the tool's schema lists the access levels.
+- The repo map puts the files the project is built on first. It matched names across languages and with the standard library, so every `.unwrap()` in Rust code counted as a use of a Python script that defined `unwrap`. Tests and vendored code come last.
+- The repo map shows whole signatures (they were cut at the first line or brace), leaves out test helpers and the values of constants, and gives no file more than a quarter of the space. A large first file could leave the map empty.
+- The repo map lists wiki pages in large projects and in projects without supported source files. There was never room for them, or no map at all.
+- The repo map no longer holds up the first reply in a very large folder; it took more than 50 seconds for 60,000 files and could not be stopped. It parses for at most 3 seconds a turn and carries on with the next. On later turns it is many times faster.
+- The repo map skips `node_modules` and minified files, honours `.gitignore` before `git init`, reads `.mjs`, `.cjs`, `.mts`, `.cts` and `.pyi` files and files that aren't UTF-8, and comes out the same on every start, so the model server can reuse its cache.
 
 ## [2.6.0] - 2026-12-26
 

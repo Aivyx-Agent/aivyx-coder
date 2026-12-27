@@ -20,3 +20,18 @@ pub(crate) const REF_QUERY: &str = r#"
 pub(crate) fn language() -> tree_sitter::Language {
     tree_sitter::Language::from(tree_sitter_javascript::LANGUAGE)
 }
+
+/// See `languages::is_common`.
+pub(crate) const COMMON: &[&str] = &[
+    "require", "push", "pop", "shift", "unshift", "slice", "splice", "concat", "join", "map",
+    "filter", "reduce", "forEach", "find", "findIndex", "some", "every", "includes",
+    "indexOf", "sort", "reverse", "keys", "values", "entries", "assign", "freeze", "get",
+    "set", "has", "delete", "add", "clear", "then", "catch", "finally", "resolve", "reject",
+    "all", "race", "toString", "valueOf", "parse", "stringify", "split", "replace", "trim",
+    "match", "test", "exec", "startsWith", "endsWith", "toLowerCase", "toUpperCase", "log",
+    "error", "warn", "info", "call", "apply", "bind", "next", "close", "open", "read",
+    "write", "send", "emit", "once", "addEventListener", "removeEventListener", "Error",
+    "TypeError", "Map", "Set", "Promise", "Date", "Array", "Object", "String", "Number",
+    "Boolean", "RegExp", "URL", "Record", "Partial", "Readonly", "Pick", "Omit",
+    "setTimeout", "clearTimeout", "fetch",
+];

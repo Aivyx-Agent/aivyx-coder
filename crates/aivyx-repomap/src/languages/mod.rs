@@ -14,6 +14,8 @@ mod typescript;
 pub(crate) struct LanguageConfig {
     /// File extensions this language claims (checked case-sensitively).
     pub(crate) extensions: &'static [&'static str],
+    /// Files of one family can refer to each other's names.
+    pub(crate) family: &'static str,
     pub(crate) grammar: fn() -> tree_sitter::Language,
     pub(crate) def_query: &'static str,
     pub(crate) ref_query: &'static str,
@@ -27,6 +29,24 @@ pub(crate) struct LanguageConfig {
     /// public surface? Rust/JS/TS: a text-prefix check ("pub "/"export ").
     /// Python: name-based (no leading underscore).
     pub(crate) is_pub: fn(&str, &str) -> bool,
+    /// Is this definition part of a test module inside a source file?
+    pub(crate) is_test: fn(tree_sitter::Node, &[u8]) -> bool,
+}
+
+fn never_test(_item: tree_sitter::Node, _source: &[u8]) -> bool {
+    false
+}
+
+/// Names the language's own library uses so widely that a reference to one
+/// is almost never a reference to a project file that happens to define it.
+pub(crate) fn is_common(family: &str, name: &str) -> bool {
+    let names: &[&str] = match family {
+        "rust" => rust::COMMON,
+        "python" => python::COMMON,
+        "js" => javascript::COMMON,
+        _ => &[],
+    };
+    names.contains(&name)
 }
 
 /// Identity `signature_node` hook — the captured item is already the
@@ -80,42 +100,52 @@ pub(crate) fn export_is_pub(_name: &str, signature: &str) -> bool {
 pub(crate) const LANGUAGES: &[LanguageConfig] = &[
     LanguageConfig {
         extensions: &["rs"],
+        family: "rust",
         grammar: rust::language,
         def_query: rust::DEF_QUERY,
         ref_query: rust::REF_QUERY,
         signature_node: identity_node,
         is_pub: rust::is_pub,
+        is_test: rust::is_test,
     },
     LanguageConfig {
-        extensions: &["py"],
+        extensions: &["py", "pyi"],
+        family: "python",
         grammar: python::language,
         def_query: python::DEF_QUERY,
         ref_query: python::REF_QUERY,
         signature_node: identity_node,
         is_pub: python::is_pub,
+        is_test: never_test,
     },
     LanguageConfig {
-        extensions: &["js", "jsx"],
+        extensions: &["js", "jsx", "mjs", "cjs"],
+        family: "js",
         grammar: javascript::language,
         def_query: javascript::DEF_QUERY,
         ref_query: javascript::REF_QUERY,
         signature_node: js_signature_node,
         is_pub: export_is_pub,
+        is_test: never_test,
     },
     LanguageConfig {
-        extensions: &["ts"],
+        extensions: &["ts", "mts", "cts"],
+        family: "js",
         grammar: typescript::language_ts,
         def_query: typescript::DEF_QUERY,
         ref_query: typescript::REF_QUERY,
         signature_node: js_signature_node,
         is_pub: export_is_pub,
+        is_test: never_test,
     },
     LanguageConfig {
         extensions: &["tsx"],
+        family: "js",
         grammar: typescript::language_tsx,
         def_query: typescript::DEF_QUERY,
         ref_query: typescript::REF_QUERY,
         signature_node: js_signature_node,
         is_pub: export_is_pub,
+        is_test: never_test,
     },
 ];

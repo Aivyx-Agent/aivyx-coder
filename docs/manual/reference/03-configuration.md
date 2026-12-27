@@ -160,7 +160,7 @@ The token-budgeted map of the repository's symbols added to every turn.
 
 | Key | Type | Example | Meaning |
 |---|---|---|---|
-| `enabled` | bool | `true` | Append a token-budgeted map of the repository's top-ranked files and symbols to the system prompt each turn (Rust, Python, JavaScript/JSX, and TypeScript/TSX today; other languages degrade gracefully to no map). Costs prompt tokens every request but gives the model repository orientation it won't ask for on its own. |
+| `enabled` | bool | `true` | Append a token-budgeted map of the repository's top-ranked files and symbols to the system prompt each turn (Rust, Python, JavaScript/JSX, and TypeScript/TSX today; other languages degrade gracefully to no map). |
 | `budget_tokens` | integer | `1024` | Rough token budget the rendered map may consume. Counted against `backend.context_tokens` by the compaction estimator. |
 
 ### `[agents_file]`

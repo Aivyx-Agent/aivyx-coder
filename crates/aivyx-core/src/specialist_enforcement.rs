@@ -84,6 +84,16 @@ pub fn scoped_gate_and_confiner(
     (gate, confiner)
 }
 
+/// The lead's repository map as `member` may see it: names and signatures
+/// from its `extra_deny_paths` stay out of its prompt as the files do.
+pub fn scoped_repo_map(
+    map: &Arc<aivyx_repomap::RepoMap>,
+    member: &aivyx_team::TeamMember,
+) -> Arc<aivyx_repomap::RepoMap> {
+    let extra = resolve_tilde_paths(&member.extra_deny_paths);
+    if extra.is_empty() { Arc::clone(map) } else { Arc::new(map.restricted(&extra)) }
+}
+
 /// Mirrors `aivyx-config`'s own private `resolve_tilde_paths` exactly
 /// (tilde expansion + symlink canonicalization) — duplicated rather than
 /// adding a new `aivyx-core` -> `aivyx-config` dependency for one small
