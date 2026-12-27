@@ -1812,7 +1812,7 @@ pub(crate) async fn build_agent(
 
     // KV-cache persistence/sharing (aivyx-kvcache): only ever attempted
     // against a real llama-server backend, whose `/props` response both
-    // `probe_served_context` above and `parse_llama_slots_info` here parse
+    // `probe_served_context` above and `SlotsInfo::from_props` here parse
     // from the same endpoint shape. Every failure mode here is fail-open --
     // logged at `warn`, `kv_cache_handles` stays `None`, the agent runs
     // exactly as if kvcache weren't configured at all. This equality check
@@ -1852,7 +1852,7 @@ pub(crate) async fn build_agent(
             Some(props_client) => match props_client.get(&props_url).send().await {
                 Ok(resp) if resp.status().is_success() => {
                     match resp.json::<serde_json::Value>().await {
-                        Ok(json) => match aivyx_llm::probe::parse_llama_slots_info(&json) {
+                        Ok(json) => match aivyx_llm::SlotsInfo::from_props(&json) {
                             Some(info) => {
                                 // Single source of truth for the effective path
                                 // (configured override, or the historical

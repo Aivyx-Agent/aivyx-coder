@@ -1,7 +1,8 @@
-use aivyx_types::{ContentBlock, Message, Role, ToolCall, ToolDefinition};
+#[cfg(feature = "provider-mistral-rs")]
+use aivyx_types::{ContentBlock, Role};
+use aivyx_types::{Message, ToolCall, ToolDefinition};
 use async_trait::async_trait;
 use futures::stream::BoxStream;
-use serde_json::Value;
 use thiserror::Error;
 
 /// Abstracts over any local inference server that speaks (a close enough
@@ -75,9 +76,9 @@ pub struct RouteHint {
 }
 
 impl ChatRequest {
-    /// The messages as sent: user messages in a row become one, a blank
-    /// line apart. The history holds such pairs after a failed turn or a
-    /// tool's image, and strict chat templates (Gemma, Mistral) refuse them.
+    /// `aivyx_modelserver::merge_user_messages` for the backend that has no
+    /// JSON messages.
+    #[cfg(feature = "provider-mistral-rs")]
     pub(crate) fn messages_to_send(&self) -> Vec<Message> {
         let mut out: Vec<Message> = Vec::with_capacity(self.messages.len());
         for message in &self.messages {
@@ -180,31 +181,18 @@ pub(crate) fn root_cause(err: &dyn std::error::Error) -> String {
     cause.to_string()
 }
 
-/// A native call's arguments, read from the text the model wrote. Nothing at
-/// all, or `null`, is no arguments; an object written as a JSON string is
-/// that object. Anything else stays the text as written, which
-/// `ToolExecutor` answers with an error the model can act on: failing here
-/// would end the whole turn over one bad call.
-pub(crate) fn read_arguments(text: &str) -> Value {
-    if text.trim().is_empty() {
-        return Value::Object(Default::default());
+impl From<aivyx_modelserver::ReplyError> for LlmError {
+    fn from(error: aivyx_modelserver::ReplyError) -> Self {
+        use aivyx_modelserver::ReplyError;
+        match error {
+            ReplyError::Server { status, message } => {
+                LlmError::BackendError { status, body: message }
+            }
+            ReplyError::Unreadable(why) => LlmError::Parse(why),
+            ReplyError::Interrupted => LlmError::Interrupted(String::new()),
+            ReplyError::TooLarge => LlmError::ResponseTooLarge,
+        }
     }
-    match serde_json::from_str(text) {
-        Ok(Value::Null) => Value::Object(Default::default()),
-        Ok(Value::String(inner)) => match serde_json::from_str(&inner) {
-            Ok(Value::Object(object)) => Value::Object(object),
-            _ => Value::String(inner),
-        },
-        Ok(value) => value,
-        Err(_) => Value::String(text.to_string()),
-    }
-}
-
-/// A past call's arguments as sent back to the model: always an object.
-/// Chat templates walk them as one, so a bad call left in the history would
-/// fail every later request; the error answering it says what was wrong.
-pub(crate) fn arguments_to_send(arguments: &Value) -> String {
-    if arguments.is_object() { arguments.to_string() } else { "{}".to_string() }
 }
 
 /// A request failure in plain words: a refused connection is the common

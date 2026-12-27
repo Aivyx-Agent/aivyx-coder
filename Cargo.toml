@@ -45,6 +45,7 @@ aivyx-kvcache = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1
 aivyx-recall = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.3.0" }
 aivyx-injection-guard = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.3.0" }
 aivyx-skills = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.3.0" }
+aivyx-modelserver = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.3.0" }
 aivyx-refdoc = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.3.0" }
 aivyx-route = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.3.0" }
 # The signed pack format shared with aivyx-pa (config packs). Not on
@@ -69,4 +70,5 @@ codegen-units = 1
 inherits = "release"
 
 [patch."https://github.com/Aivyx-Agent/aivyx-blocks"] # LOCAL-ONLY
+aivyx-modelserver = { path = "../aivyx-blocks/crates/modelserver" }
 aivyx-refdoc = { path = "../aivyx-blocks/crates/refdoc" }

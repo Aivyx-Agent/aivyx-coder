@@ -46,7 +46,7 @@ pub fn append_message_to_builder(mut builder: RequestBuilder, message: &Message)
                         tp: mistralrs::ToolCallType::Function,
                         function: mistralrs::CalledFunction {
                             name: tc.name.clone(),
-                            arguments: crate::backend::arguments_to_send(&tc.arguments),
+                            arguments: aivyx_modelserver::arguments_to_send(&tc.arguments),
                         },
                     })
                     .collect();

@@ -165,7 +165,7 @@ fn convert_response_to_stream_event(response: mistralrs::Response) -> Vec<Result
             }
             if let Some(calls) = &choice.delta.tool_calls {
                 for tc in calls {
-                    let arguments = crate::backend::read_arguments(&tc.function.arguments);
+                    let arguments = aivyx_modelserver::read_arguments(&tc.function.arguments);
                     events.push(Ok(StreamEvent::ToolCallComplete(aivyx_types::ToolCall {
                         id: aivyx_types::ToolCallId(tc.id.clone()),
                         name: tc.function.name.clone(),

@@ -1,19 +1,17 @@
 use std::io::Write;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
+use aivyx_modelserver::{Event, ReplyReader, SseLines};
 use aivyx_types::{
     ContentBlock, Message, Role, ToolCall, ToolCallId, ToolCallSource, ToolDefinition, ToolOutput,
 };
 use async_trait::async_trait;
-use eventsource_stream::{EventStreamError, Eventsource};
-use futures::stream::{self, BoxStream, StreamExt};
-use serde::{Deserialize, Serialize};
+use futures::stream::{self, BoxStream, Stream, StreamExt};
+use serde::Serialize;
 
 use crate::backend::{
-    ChatRequest, FinishReason, LlmBackend, LlmError, SlotHint, StreamEvent, ToolChoice,
-    arguments_to_send, read_arguments, root_cause,
+    ChatRequest, FinishReason, LlmBackend, LlmError, SlotHint, StreamEvent, ToolChoice, root_cause,
 };
 use crate::local::{NotLocal, Resolve, SystemResolver};
 
@@ -29,10 +27,6 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// currently interrupt a `stream_chat` call that just never produces
 /// another byte.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// Caps unbounded growth from a misbehaving or malicious backend that
-/// never stops streaming a single field.
-const MAX_ACCUMULATED_BYTES: usize = 10 * 1024 * 1024;
 
 /// How much of an error answer is kept: enough for any server's message,
 /// not a whole error page.
@@ -178,10 +172,9 @@ impl OpenAiCompatBackend {
 
 /// Opt-in raw request/response capture for diagnosing local-model quirks —
 /// e.g. malformed history assembly, or any wire field a future backend
-/// sends that `WireDelta` doesn't yet model and so silently drops via
-/// serde's default behavior during normal parsing (a reasoning-capable
-/// model's `delta.reasoning_content` used to be exactly this case, until
-/// `WireDelta` started modeling it — see `docs/superpowers/specs/
+/// sends that `aivyx_modelserver::ReplyReader` doesn't know and so silently
+/// drops (a reasoning-capable model's `delta.reasoning_content` used to be
+/// exactly this case — see `docs/superpowers/specs/
 /// 2026-07-19-reasoning-visibility-design.md`). Set `AIVYX_DEBUG_LOG=<path>`
 /// to capture raw wire traffic there; unset by default, so this has zero
 /// cost for normal use.
@@ -249,7 +242,7 @@ impl LlmBackend for OpenAiCompatBackend {
     /// `--mmproj`. Other servers don't have that endpoint, so can't tell.
     async fn sees_images(&self) -> Option<bool> {
         self.require_local().await.ok()?;
-        let url = crate::props_url(&self.base_url, &self.model)?;
+        let url = aivyx_modelserver::props_url(&self.base_url, &self.model);
         let mut request = self.http.get(url).timeout(Duration::from_secs(5));
         if let Some(key) = &self.api_key {
             request = request.bearer_auth(key);
@@ -259,7 +252,7 @@ impl LlmBackend for OpenAiCompatBackend {
             return None;
         }
         let props: serde_json::Value = response.json().await.ok()?;
-        props.get("modalities")?.get("vision")?.as_bool()
+        aivyx_modelserver::sees_images(&props)
     }
 
     fn model_id(&self) -> &str {
@@ -271,8 +264,7 @@ impl LlmBackend for OpenAiCompatBackend {
         request: ChatRequest,
     ) -> Result<BoxStream<'static, Result<StreamEvent, LlmError>>, LlmError> {
         self.require_local().await?;
-        let wire_request = WireRequest::from_chat_request(&self.model, &request)
-            .with_reasoning_effort(self.reasoning_effort.as_deref());
+        let wire_request = request_body(&self.model, &request, self.reasoning_effort.as_deref())?;
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
 
         if let Some(log) = &self.debug_log {
@@ -308,57 +300,78 @@ impl LlmBackend for OpenAiCompatBackend {
         // `reqwest::Client::timeout`) means a slow-but-alive local model
         // can stream for as long as it needs to, while a truly hung
         // connection still gets caught.
-        let sse_stream = tokio_stream::StreamExt::timeout(
-            response.bytes_stream().eventsource(),
-            self.idle_timeout,
-        )
-        .boxed();
+        let bytes =
+            tokio_stream::StreamExt::timeout(response.bytes_stream(), self.idle_timeout).boxed();
 
         // The stream ends at the first error and at `[DONE]`, whatever the
         // connection does next: a caller that drains it must never wait on a
         // server that hung.
-        let state = (sse_stream, ReplyReader::default(), false, self.debug_log.clone());
-        let stream = stream::unfold(state, |(mut sse, mut reader, ended, log)| async move {
-            if ended {
-                return None;
-            }
-            let item = sse.next().await;
-            // Logged before typed parsing so fields `WireChunk` doesn't
-            // model still show up in the capture.
-            if let (Some(log), Some(Ok(Ok(event)))) = (&log, &item) {
-                log_line(log, &format!("=== event ===\n{}", event.data.trim()));
-            }
-            let (events, ended) = match item {
-                Some(Ok(Ok(event))) => match event.data.trim() {
-                    "[DONE]" => (reader.end_marker(), true),
-                    data => match serde_json::from_str::<WireChunk>(data) {
-                        Ok(chunk) => (reader.consume(chunk), false),
-                        Err(err) => {
-                            let why = format!("invalid stream chunk: {err} (data: {data})");
-                            (vec![Err(LlmError::Parse(why))], true)
-                        }
-                    },
-                },
-                // The reply is complete; only the goodbye went missing.
-                _ if reader.finished => (Vec::new(), true),
-                None => (vec![Err(LlmError::Interrupted(String::new()))], true),
-                Some(Err(_elapsed)) => (vec![Err(LlmError::Timeout)], true),
-                Some(Ok(Err(EventStreamError::Transport(err)))) => {
-                    let err = if err.is_timeout() {
-                        LlmError::Timeout
-                    } else {
-                        LlmError::Interrupted(format!(": {}", root_cause(&err)))
-                    };
-                    (vec![Err(err)], true)
-                }
-                Some(Ok(Err(err))) => (vec![Err(LlmError::Parse(err.to_string()))], true),
-            };
-            let ended = ended || events.iter().any(Result::is_err);
-            Some((stream::iter(events), (sse, reader, ended, log)))
+        let state = Reading {
+            bytes,
+            lines: SseLines::default(),
+            reader: ReplyReader::default(),
+            log: self.debug_log.clone(),
+        };
+        let stream = stream::unfold(Some(state), |state| async move {
+            let mut state = state?;
+            let mut events = Vec::new();
+            let result = state.next(&mut events).await;
+            let ended = result.is_err() || state.reader.ended();
+            let events = events.into_iter().map(Ok).chain(result.err().map(Err));
+            Some((stream::iter(events.collect::<Vec<_>>()), (!ended).then_some(state)))
         })
         .flatten();
 
         Ok(stream.boxed())
+    }
+}
+
+/// A reply being received.
+struct Reading<S> {
+    bytes: S,
+    lines: SseLines,
+    reader: ReplyReader,
+    log: Option<Arc<Mutex<std::fs::File>>>,
+}
+
+impl<S, B> Reading<S>
+where
+    S: Stream<Item = Result<Result<B, reqwest::Error>, tokio_stream::Elapsed>> + Unpin,
+    B: AsRef<[u8]>,
+{
+    /// Waits for more of the reply and adds what is in it to `events`; those
+    /// before an error count.
+    async fn next(&mut self, events: &mut Vec<StreamEvent>) -> Result<(), LlmError> {
+        let lines = match self.bytes.next().await {
+            Some(Ok(Ok(bytes))) => self.lines.feed(bytes.as_ref())?,
+            // The reply is complete; only the goodbye went missing.
+            _ if self.reader.finished() => return Ok(self.reader.connection_ended()?),
+            None => {
+                if let Some(line) = self.lines.end() {
+                    self.read(&line, events)?;
+                }
+                return Ok(self.reader.connection_ended()?);
+            }
+            Some(Err(_elapsed)) => return Err(LlmError::Timeout),
+            Some(Ok(Err(err))) if err.is_timeout() => return Err(LlmError::Timeout),
+            Some(Ok(Err(err))) => {
+                return Err(LlmError::Interrupted(format!(": {}", root_cause(&err))));
+            }
+        };
+        for line in lines {
+            self.read(&line, events)?;
+        }
+        Ok(())
+    }
+
+    fn read(&mut self, line: &str, events: &mut Vec<StreamEvent>) -> Result<(), LlmError> {
+        // Logged before it is read, so fields the reader doesn't know still
+        // show up in the capture.
+        if let Some(log) = &self.log {
+            log_line(log, &format!("=== event ===\n{line}"));
+        }
+        events.extend(self.reader.read(line)?.into_iter().map(stream_event));
+        Ok(())
     }
 }
 
@@ -374,154 +387,29 @@ async fn error_body(mut response: reqwest::Response) -> String {
     String::from_utf8_lossy(&body).into_owned()
 }
 
-/// An id for a call the server sent without one: a result is matched to its
-/// call by id. Timed as well as counted, so a resumed session's calls can't
-/// share one.
-fn made_up_call_id() -> String {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    format!("call-{nanos:x}-{}", NEXT.fetch_add(1, Ordering::Relaxed))
-}
-
-/// Reads a reply chunk by chunk, reassembling the argument-fragment stream
-/// OpenAI-style servers send for native tool calls
-/// (`delta.tool_calls[i].function.arguments` arrives as partial JSON, keyed
-/// by index, across multiple chunks).
-#[derive(Default)]
-struct ReplyReader {
-    /// In the order the calls started.
-    pending: Vec<PendingToolCall>,
-    argument_bytes: usize,
-    /// A finish reason arrived.
-    finished: bool,
-}
-
-#[derive(Default)]
-struct PendingToolCall {
-    index: Option<u32>,
-    id: Option<String>,
-    name: Option<String>,
-    arguments: String,
-}
-
-impl ReplyReader {
-    fn consume(&mut self, chunk: WireChunk) -> Vec<Result<StreamEvent, LlmError>> {
-        if let Some(error) = chunk.stream_error() {
-            return vec![Err(error)];
-        }
-        let mut events = Vec::new();
-
-        if let Some(usage) = chunk.usage {
-            events.push(Ok(StreamEvent::Usage {
-                prompt_tokens: usage.prompt_tokens,
-                completion_tokens: usage.completion_tokens,
-            }));
-        }
-
-        let Some(choice) = chunk.choices.into_iter().next() else {
-            return events;
-        };
-
-        if let Some(content) = choice.delta.content
-            && !content.is_empty()
-        {
-            events.push(Ok(StreamEvent::TextDelta(content)));
-        }
-
-        // Two names for one text; a server sending both repeats it.
-        let reasoning = choice
-            .delta
-            .reasoning_content
-            .filter(|text| !text.is_empty())
-            .or(choice.delta.reasoning)
-            .filter(|text| !text.is_empty());
-        if let Some(reasoning) = reasoning {
-            events.push(Ok(StreamEvent::ReasoningDelta(reasoning)));
-        }
-
-        for delta in choice.delta.tool_calls.unwrap_or_default() {
-            let arguments = delta.function.as_ref().and_then(|f| f.arguments.as_deref());
-            self.argument_bytes += arguments.map_or(0, str::len);
-            if self.argument_bytes > MAX_ACCUMULATED_BYTES {
-                return vec![Err(LlmError::ResponseTooLarge)];
-            }
-            self.add_fragment(delta);
-        }
-
-        if let Some(reason) = choice.finish_reason.filter(|r| !r.is_empty() && !self.finished) {
-            events.extend(self.finish(match reason.as_str() {
-                "stop" => FinishReason::Stop,
-                "tool_calls" | "function_call" => FinishReason::ToolCalls,
-                "length" => FinishReason::Length,
-                _ => FinishReason::Error,
-            }));
-        }
-
-        events
-    }
-
-    /// Adds a fragment to the call it belongs to, or starts a new one. Some
-    /// servers give every call index 0 (older Ollama) or no index at all, so
-    /// a different id starts a new call too; some repeat the id and name on
-    /// each fragment, or send them blank.
-    fn add_fragment(&mut self, delta: WireToolCallDelta) {
-        let (name, arguments) = delta.function.map_or((None, None), |f| (f.name, f.arguments));
-        let id = delta.id.filter(|id| !id.is_empty());
-        let name = name.filter(|name| !name.is_empty());
-        let same_place = match delta.index {
-            Some(_) => self.pending.iter().rposition(|call| call.index == delta.index),
-            None => self.pending.len().checked_sub(1),
-        };
-        let at = same_place.filter(|&at| {
-            let call = &self.pending[at];
-            match (&id, &call.id) {
-                (Some(new), Some(old)) => new == old,
-                _ => delta.index.is_some() || name.is_none() || call.name.is_none(),
-            }
-        });
-        let at = at.unwrap_or_else(|| {
-            self.pending.push(PendingToolCall { index: delta.index, ..Default::default() });
-            self.pending.len() - 1
-        });
-        let call = &mut self.pending[at];
-        call.id = id.or(call.id.take());
-        call.name = name.or(call.name.take());
-        call.arguments.push_str(arguments.as_deref().unwrap_or_default());
-    }
-
-    /// `[DONE]`: ends a reply whose server sent no finish reason.
-    fn end_marker(&mut self) -> Vec<Result<StreamEvent, LlmError>> {
-        if self.finished { Vec::new() } else { self.finish(FinishReason::Stop) }
-    }
-
-    /// The collected calls, then `Done`. Some servers finish a reply that
-    /// calls tools with `stop`; one cut off (`length`) or failed may hold
-    /// half a call, so its calls are dropped.
-    fn finish(&mut self, reason: FinishReason) -> Vec<Result<StreamEvent, LlmError>> {
-        self.finished = true;
-        let pending = std::mem::take(&mut self.pending);
-        let mut events = Vec::new();
-        let mut finish_reason = reason;
-        if matches!(reason, FinishReason::Stop | FinishReason::ToolCalls) && !pending.is_empty() {
-            finish_reason = FinishReason::ToolCalls;
-            events.extend(
-                pending.into_iter().map(|p| Self::finalize(p).map(StreamEvent::ToolCallComplete)),
-            );
-        }
-        events.push(Ok(StreamEvent::Done { finish_reason }));
-        events
-    }
-
-    fn finalize(pending: PendingToolCall) -> Result<ToolCall, LlmError> {
-        let name = pending
-            .name
-            .ok_or_else(|| LlmError::Parse("tool call missing name".to_string()))?;
-        Ok(ToolCall {
-            id: ToolCallId(pending.id.unwrap_or_else(made_up_call_id)),
-            name,
-            arguments: read_arguments(&pending.arguments),
+/// The reader's events as the agent's. The call a cut-off reply was writing
+/// isn't among them; the agent learns of the cut from the finish reason.
+fn stream_event(event: Event) -> StreamEvent {
+    match event {
+        Event::Text(text) => StreamEvent::TextDelta(text),
+        Event::Reasoning(text) => StreamEvent::ReasoningDelta(text),
+        Event::Call(call) => StreamEvent::ToolCallComplete(ToolCall {
+            id: ToolCallId(call.id),
+            name: call.name,
+            arguments: call.arguments,
             source: ToolCallSource::Native,
-        })
+        }),
+        Event::Usage { prompt_tokens, completion_tokens } => {
+            StreamEvent::Usage { prompt_tokens, completion_tokens }
+        }
+        Event::Done { reason, .. } => StreamEvent::Done {
+            finish_reason: match reason {
+                aivyx_modelserver::FinishReason::Stop => FinishReason::Stop,
+                aivyx_modelserver::FinishReason::ToolCalls => FinishReason::ToolCalls,
+                aivyx_modelserver::FinishReason::Length => FinishReason::Length,
+                aivyx_modelserver::FinishReason::Other(_) => FinishReason::Error,
+            },
+        },
     }
 }
 
@@ -545,18 +433,23 @@ struct WireRequest {
     id_slot: Option<u32>,
     #[serde(rename = "aivyx_slot_hint", skip_serializing_if = "Option::is_none")]
     slot_hint: Option<WireSlotHint>,
-    /// Read by Ollama and vLLM; llama-server ignores it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reasoning_effort: Option<String>,
-    /// Passed to the model's chat template by llama-server and vLLM;
-    /// Ollama ignores it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    chat_template_kwargs: Option<WireTemplateKwargs>,
 }
 
-#[derive(Serialize)]
-struct WireTemplateKwargs {
-    reasoning_effort: String,
+/// The request as sent.
+fn request_body(
+    model: &str,
+    request: &ChatRequest,
+    reasoning_effort: Option<&str>,
+) -> Result<serde_json::Value, LlmError> {
+    let mut body = serde_json::to_value(WireRequest::from_chat_request(model, request))
+        .map_err(|err| LlmError::Parse(format!("the request can't be written: {err}")))?;
+    if let Some(messages) = body["messages"].as_array_mut() {
+        aivyx_modelserver::merge_user_messages(messages);
+    }
+    if let Some(effort) = reasoning_effort {
+        aivyx_modelserver::apply_reasoning_effort(&mut body, effort);
+    }
+    Ok(body)
 }
 
 #[derive(Serialize)]
@@ -591,7 +484,7 @@ impl WireRequest {
 
         Self {
             model: model.to_string(),
-            messages: request.messages_to_send().iter().map(WireMessage::from).collect(),
+            messages: request.messages.iter().map(WireMessage::from).collect(),
             stream: true,
             stream_options: WireStreamOptions {
                 include_usage: true,
@@ -602,18 +495,7 @@ impl WireRequest {
             max_tokens: request.max_tokens,
             id_slot: request.id_slot,
             slot_hint: request.slot_hint.as_ref().map(WireSlotHint::from),
-            reasoning_effort: None,
-            chat_template_kwargs: None,
         }
-    }
-
-    fn with_reasoning_effort(mut self, effort: Option<&str>) -> Self {
-        if let Some(effort) = effort {
-            self.reasoning_effort = Some(effort.to_string());
-            self.chat_template_kwargs =
-                Some(WireTemplateKwargs { reasoning_effort: effort.to_string() });
-        }
-        self
     }
 }
 
@@ -718,7 +600,7 @@ impl From<&ToolCall> for WireToolCall {
             call_type: "function",
             function: WireFunctionCall {
                 name: call.name.clone(),
-                arguments: arguments_to_send(&call.arguments),
+                arguments: aivyx_modelserver::arguments_to_send(&call.arguments),
             },
         }
     }
@@ -749,90 +631,6 @@ impl From<&ToolDefinition> for WireToolDefinition {
             },
         }
     }
-}
-
-// ---- wire format (streamed response) ----
-
-#[derive(Deserialize)]
-struct WireChunk {
-    #[serde(default)]
-    choices: Vec<WireChoice>,
-    #[serde(default)]
-    usage: Option<WireUsage>,
-    /// A failure after the reply began: the status is already sent, so it
-    /// comes as a chunk. An object with a `message`, or plain text.
-    #[serde(default)]
-    error: Option<serde_json::Value>,
-    /// Older vLLM: `{"object": "error", "message": ...}`.
-    #[serde(default)]
-    object: Option<String>,
-    #[serde(default)]
-    message: Option<String>,
-}
-
-impl WireChunk {
-    fn stream_error(&self) -> Option<LlmError> {
-        let (status, body) = match self.error.as_ref().filter(|error| !error.is_null()) {
-            Some(error) => {
-                let text = error.get("message").unwrap_or(error);
-                let text = text.as_str().map_or_else(|| text.to_string(), str::to_string);
-                (error.get("code").and_then(serde_json::Value::as_u64), text)
-            }
-            None if self.object.as_deref() == Some("error") => {
-                (None, self.message.clone().unwrap_or_default())
-            }
-            None => return None,
-        };
-        let status = status.and_then(|code| u16::try_from(code).ok()).unwrap_or(500);
-        Some(LlmError::BackendError { status, body })
-    }
-}
-
-#[derive(Deserialize)]
-struct WireChoice {
-    #[serde(default)]
-    delta: WireDelta,
-    #[serde(default)]
-    finish_reason: Option<String>,
-}
-
-#[derive(Deserialize, Default)]
-struct WireDelta {
-    #[serde(default)]
-    content: Option<String>,
-    #[serde(default)]
-    reasoning_content: Option<String>,
-    /// Ollama's name for it, and newer vLLM's.
-    #[serde(default)]
-    reasoning: Option<String>,
-    #[serde(default)]
-    tool_calls: Option<Vec<WireToolCallDelta>>,
-}
-
-#[derive(Deserialize)]
-struct WireToolCallDelta {
-    #[serde(default)]
-    index: Option<u32>,
-    #[serde(default)]
-    id: Option<String>,
-    #[serde(default)]
-    function: Option<WireFunctionCallDelta>,
-}
-
-#[derive(Deserialize)]
-struct WireFunctionCallDelta {
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    arguments: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct WireUsage {
-    #[serde(default)]
-    prompt_tokens: u32,
-    #[serde(default)]
-    completion_tokens: u32,
 }
 
 #[cfg(test)]
@@ -904,116 +702,8 @@ mod tests {
     }
 
     #[test]
-    fn accumulator_reassembles_streamed_tool_call_arguments() {
-        let mut accumulator = ReplyReader::default();
-
-        let chunk1: WireChunk = serde_json::from_value(serde_json::json!({
-            "choices": [{
-                "delta": {"tool_calls": [{"index": 0, "id": "call_1", "function": {"name": "read_file", "arguments": "{\"path\":"}}]},
-                "finish_reason": null
-            }]
-        }))
-        .unwrap();
-        assert!(accumulator.consume(chunk1).is_empty());
-
-        let chunk2: WireChunk = serde_json::from_value(serde_json::json!({
-            "choices": [{
-                "delta": {"tool_calls": [{"index": 0, "function": {"arguments": "\"src/main.rs\"}"}}]},
-                "finish_reason": "tool_calls"
-            }]
-        }))
-        .unwrap();
-        let events = accumulator.consume(chunk2);
-
-        let mut saw_tool_call = false;
-        for event in events {
-            if let Ok(StreamEvent::ToolCallComplete(call)) = event {
-                saw_tool_call = true;
-                assert_eq!(call.name, "read_file");
-                assert_eq!(call.arguments, serde_json::json!({"path": "src/main.rs"}));
-            }
-        }
-        assert!(saw_tool_call, "expected a completed tool call event");
-    }
-
-    #[test]
-    fn oversized_tool_call_arguments_abort_instead_of_growing_unbounded() {
-        let mut accumulator = ReplyReader::default();
-
-        let huge_fragment = "a".repeat(MAX_ACCUMULATED_BYTES + 1);
-        let chunk: WireChunk = serde_json::from_value(serde_json::json!({
-            "choices": [{
-                "delta": {"tool_calls": [{"index": 0, "id": "call_1", "function": {"name": "write_file", "arguments": huge_fragment}}]},
-                "finish_reason": null
-            }]
-        }))
-        .unwrap();
-
-        let events = accumulator.consume(chunk);
-        assert_eq!(events.len(), 1);
-        assert!(matches!(events[0], Err(LlmError::ResponseTooLarge)));
-    }
-
-    #[test]
-    fn reasoning_content_delta_produces_a_reasoning_delta_event() {
-        let mut accumulator = ReplyReader::default();
-
-        let chunk: WireChunk = serde_json::from_value(serde_json::json!({
-            "choices": [{
-                "delta": {"reasoning_content": "Thinking about the problem"},
-                "finish_reason": null
-            }]
-        }))
-        .unwrap();
-
-        let events = accumulator.consume(chunk);
-        assert_eq!(events.len(), 1);
-        assert!(matches!(
-            &events[0],
-            Ok(StreamEvent::ReasoningDelta(text)) if text == "Thinking about the problem"
-        ));
-    }
-
-    #[test]
-    fn content_only_delta_produces_no_reasoning_delta_event() {
-        let mut accumulator = ReplyReader::default();
-
-        let chunk: WireChunk = serde_json::from_value(serde_json::json!({
-            "choices": [{
-                "delta": {"content": "4"},
-                "finish_reason": null
-            }]
-        }))
-        .unwrap();
-
-        let events = accumulator.consume(chunk);
-        assert_eq!(events.len(), 1);
-        assert!(matches!(&events[0], Ok(StreamEvent::TextDelta(text)) if text == "4"));
-    }
-
-    #[test]
-    fn a_delta_carrying_both_fields_produces_both_events_content_first() {
-        let mut accumulator = ReplyReader::default();
-
-        let chunk: WireChunk = serde_json::from_value(serde_json::json!({
-            "choices": [{
-                "delta": {"content": "answer", "reasoning_content": "thought"},
-                "finish_reason": null
-            }]
-        }))
-        .unwrap();
-
-        let events = accumulator.consume(chunk);
-        assert_eq!(events.len(), 2);
-        assert!(matches!(&events[0], Ok(StreamEvent::TextDelta(text)) if text == "answer"));
-        assert!(matches!(&events[1], Ok(StreamEvent::ReasoningDelta(text)) if text == "thought"));
-    }
-
-    #[test]
     fn wire_request_omits_reasoning_effort_when_unset() {
-        let wire = WireRequest::from_chat_request("test-model", &ChatRequest::new(vec![]))
-            .with_reasoning_effort(None);
-        let json = serde_json::to_value(&wire).unwrap();
+        let json = request_body("test-model", &ChatRequest::new(vec![]), None).unwrap();
         assert!(json.get("reasoning_effort").is_none());
         assert!(json.get("chat_template_kwargs").is_none());
     }
@@ -1025,9 +715,7 @@ mod tests {
         // tests); at `medium` it passed 13/13 in 26 minutes. llama-server
         // only honours the value inside chat_template_kwargs, Ollama only
         // as the top-level field.
-        let wire = WireRequest::from_chat_request("test-model", &ChatRequest::new(vec![]))
-            .with_reasoning_effort(Some("medium"));
-        let json = serde_json::to_value(&wire).unwrap();
+        let json = request_body("test-model", &ChatRequest::new(vec![]), Some("medium")).unwrap();
         assert_eq!(json["reasoning_effort"], "medium");
         assert_eq!(json["chat_template_kwargs"], serde_json::json!({"reasoning_effort": "medium"}));
     }

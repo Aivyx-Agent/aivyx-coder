@@ -7,11 +7,12 @@
 //! service says otherwise, the `/v1` API cannot change it per-call, and a
 //! reasoning model's thinking phase burns through the remainder invisibly.
 //!
-//! Three provider-specific endpoints are tried (llama-server, Ollama,
-//! Lemonade Server); a server exposing none is simply `Unknown` — this is
-//! advisory, never a gate.
+//! `aivyx_modelserver::ContextProbe` knows what to ask each kind of server; one
+//! that doesn't say is simply `Unknown` — this is advisory, never a gate.
 
 use std::time::Duration;
+
+use aivyx_modelserver::{Answer, ContextProbe, Question, Served};
 
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -52,64 +53,38 @@ pub async fn probe_served_context(
     if let Err(e) = crate::local::require_local(base_url).await {
         return ServedContext::NotLocal(e.to_string());
     }
-    let origin = base_url.trim_end_matches('/').trim_end_matches("/v1");
-    let client = crate::model_client_builder_with_key(api_key).timeout(PROBE_TIMEOUT).build();
-    let client = match client {
-        Ok(client) => client,
-        Err(_) => return ServedContext::Unknown,
-    };
-
-    // Whether any request got an HTTP response at all.
-    let mut reached = false;
-
-    // llama-server: GET /props carries default_generation_settings.n_ctx.
-    let Some(props_url) = crate::props_url(base_url, model) else {
+    let client = |key| crate::model_client_builder_with_key(key).timeout(PROBE_TIMEOUT).build();
+    let (Ok(own), Ok(elsewhere)) = (client(api_key), client(None)) else {
         return ServedContext::Unknown;
     };
-    let props = client.get(props_url).send().await;
-    reached |= props.is_ok();
-    if let Ok(response) = props
-        && response.status().is_success()
-        && let Ok(json) = response.json::<serde_json::Value>().await
-        && let Some(n_ctx) = parse_llama_props(&json)
-    {
-        return ServedContext::Known(n_ctx);
+    let mut probe = ContextProbe::new(base_url, model);
+    while let Some(question) = probe.next_question() {
+        probe.answer(ask(if question.elsewhere { &elsewhere } else { &own }, question).await);
     }
-
-    // Ollama: POST /api/show returns the model's parameters (num_ctx only
-    // if the Modelfile sets one).
-    let show = client
-        .post(format!("{origin}/api/show"))
-        .json(&serde_json::json!({ "model": model }))
-        .send()
-        .await;
-    reached |= show.is_ok();
-    if let Ok(response) = show
-        && response.status().is_success()
-        && let Ok(json) = response.json::<serde_json::Value>().await
-    {
-        return match parse_ollama_show(&json) {
-            Some(num_ctx) => ServedContext::Known(num_ctx),
-            None => ServedContext::OllamaDefaultUnknown,
-        };
+    match probe.result() {
+        Served::Tokens(n) => ServedContext::Known(n),
+        Served::OllamaDefault => ServedContext::OllamaDefaultUnknown,
+        Served::Unknown => ServedContext::Unknown,
+        Served::Unreachable => ServedContext::Unreachable,
     }
+}
 
-    // Lemonade Server: GET <base>/health lists each loaded model with the
-    // context size it was launched with. Only a loaded model is listed.
-    let health = client
-        .get(format!("{}/health", base_url.trim_end_matches('/')))
-        .send()
-        .await;
-    reached |= health.is_ok();
-    if let Ok(response) = health
-        && response.status().is_success()
-        && let Ok(json) = response.json::<serde_json::Value>().await
-        && let Some(n_ctx) = parse_lemonade_health(&json, model)
-    {
-        return ServedContext::Known(n_ctx);
+async fn ask(client: &reqwest::Client, question: Question) -> Answer {
+    // The address may be one a server named.
+    if crate::local::require_local(&question.url).await.is_err() {
+        return Answer::Nothing;
     }
-
-    if reached { ServedContext::Unknown } else { ServedContext::Unreachable }
+    let request = match &question.body {
+        Some(body) => client.post(&question.url).json(body),
+        None => client.get(&question.url),
+    };
+    match request.send().await {
+        Ok(response) if response.status().is_success() => {
+            response.json().await.map_or(Answer::Refused, Answer::Json)
+        }
+        Ok(_) => Answer::Refused,
+        Err(_) => Answer::Nothing,
+    }
 }
 
 /// How long `verify_model_responds` waits: long enough for a server that
@@ -276,66 +251,6 @@ pub fn small_context_warning(served: &ServedContext) -> Option<String> {
         )),
         _ => None,
     }
-}
-
-/// The context size Lemonade Server launched `model` with, from its
-/// `/health` body: `recipe_options.ctx_size`, else the `--ctx-size` in its
-/// launch command. `None` when `model` isn't loaded.
-fn parse_lemonade_health(json: &serde_json::Value, model: &str) -> Option<u32> {
-    let entry = json
-        .get("all_models_loaded")?
-        .as_array()?
-        .iter()
-        .find(|m| m.get("model_name").and_then(|n| n.as_str()) == Some(model))?;
-    let from_options = entry
-        .get("recipe_options")
-        .and_then(|o| o.get("ctx_size"))
-        .and_then(|n| n.as_u64());
-    let from_command = || {
-        let args = entry.get("launch_command")?.as_array()?;
-        let flag = args.iter().position(|a| a.as_str() == Some("--ctx-size"))?;
-        args.get(flag + 1)?.as_str()?.parse::<u64>().ok()
-    };
-    from_options.or_else(from_command).map(|n| n as u32)
-}
-
-/// `None` for a window of 0, which a router reports for no model.
-fn parse_llama_props(json: &serde_json::Value) -> Option<u32> {
-    json.get("default_generation_settings")?
-        .get("n_ctx")?
-        .as_u64()
-        .map(|n| n as u32)
-        .filter(|n| *n > 0)
-}
-
-/// `total_slots` + `build_info` from a real llama-server `/props`
-/// response -- the same JSON body `probe_served_context` already fetches
-/// for context-window detection, so a caller wanting both should parse
-/// the one response with both this function and `parse_llama_props`
-/// rather than fetching `/props` twice.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LlamaSlotsInfo {
-    pub total_slots: u32,
-    pub build_info: String,
-}
-
-pub fn parse_llama_slots_info(json: &serde_json::Value) -> Option<LlamaSlotsInfo> {
-    let total_slots = json.get("total_slots")?.as_u64()? as u32;
-    let build_info = json.get("build_info")?.as_str()?.to_string();
-    Some(LlamaSlotsInfo { total_slots, build_info })
-}
-
-/// The `parameters` field is the Modelfile parameter block as plain text,
-/// one `key value` pair per line.
-fn parse_ollama_show(json: &serde_json::Value) -> Option<u32> {
-    let parameters = json.get("parameters")?.as_str()?;
-    for line in parameters.lines() {
-        let mut parts = line.split_whitespace();
-        if parts.next() == Some("num_ctx") {
-            return parts.next()?.parse().ok();
-        }
-    }
-    None
 }
 
 /// The advisory to surface when the served window is smaller than what the
@@ -531,74 +446,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_llama_server_props() {
-        let json = serde_json::json!({
-            "default_generation_settings": { "n_ctx": 16384, "seed": -1 },
-            "model_path": "/x/y.gguf"
-        });
-        assert_eq!(parse_llama_props(&json), Some(16384));
-        assert_eq!(parse_llama_props(&serde_json::json!({})), None);
-    }
-
-    /// Trimmed from a real Lemonade Server 11.9 `/api/v1/health` with one
-    /// model loaded.
-    fn lemonade_health() -> serde_json::Value {
-        serde_json::json!({
-            "all_models_loaded": [{
-                "backend_url": "http://127.0.0.1:8001/v1",
-                "launch_command": ["llama-server", "-m", "m.gguf", "--ctx-size", "217162", "--port", "8001"],
-                "loaded": true,
-                "max_context_window": 262144,
-                "model_name": "Qwen3-4B-Instruct-2507-GGUF",
-                "recipe": "llamacpp",
-                "recipe_options": { "ctx_size": 217162, "llamacpp_args": "--temp 0.6" },
-                "type": "llm"
-            }],
-            "model_loaded": null,
-            "status": "ok",
-            "version": "11.9.0"
-        })
-    }
-
-    #[test]
-    fn parses_the_served_window_from_lemonade_health() {
-        let json = lemonade_health();
-        assert_eq!(
-            parse_lemonade_health(&json, "Qwen3-4B-Instruct-2507-GGUF"),
-            Some(217162)
-        );
-        // Another model, or none loaded: no claim.
-        assert_eq!(parse_lemonade_health(&json, "Qwen3.5-9B-GGUF"), None);
-        let empty = serde_json::json!({ "all_models_loaded": [], "status": "ok" });
-        assert_eq!(parse_lemonade_health(&empty, "Qwen3-4B-Instruct-2507-GGUF"), None);
-    }
-
-    #[test]
-    fn lemonade_health_falls_back_to_the_launch_command() {
-        let mut json = lemonade_health();
-        json["all_models_loaded"][0]
-            .as_object_mut()
-            .unwrap()
-            .remove("recipe_options");
-        assert_eq!(
-            parse_lemonade_health(&json, "Qwen3-4B-Instruct-2507-GGUF"),
-            Some(217162)
-        );
-    }
-
-    #[test]
-    fn parses_ollama_show_with_and_without_num_ctx() {
-        let with = serde_json::json!({
-            "parameters": "temperature 1\nnum_ctx 8192\ntop_k 20"
-        });
-        assert_eq!(parse_ollama_show(&with), Some(8192));
-
-        let without = serde_json::json!({ "parameters": "temperature 1\ntop_k 20" });
-        assert_eq!(parse_ollama_show(&without), None);
-        assert_eq!(parse_ollama_show(&serde_json::json!({})), None);
-    }
-
-    #[test]
     fn warning_fires_only_when_it_should() {
         assert!(context_warning(8192, &ServedContext::Known(4096)).is_some());
         assert!(context_warning(8192, &ServedContext::Known(16384)).is_none());
@@ -606,27 +453,5 @@ mod tests {
         let ollama = context_warning(8192, &ServedContext::OllamaDefaultUnknown);
         assert!(ollama.is_some_and(|w| w.contains("num_ctx")));
         assert!(context_warning(8192, &ServedContext::Unknown).is_none());
-    }
-
-    #[test]
-    fn parses_llama_slots_info_from_real_props_shape() {
-        // Real /props response shape, confirmed against a live llama-server
-        // on the GPU test rig (2026-08-21) -- trimmed to the fields this
-        // parser reads plus enough surrounding structure to be realistic.
-        let json = serde_json::json!({
-            "default_generation_settings": {"params": {}},
-            "total_slots": 4,
-            "model_path": "/home/julian/models/Qwen3.5-9B-Q4_K_M.gguf",
-            "build_info": "b10107-3121043"
-        });
-        let info = parse_llama_slots_info(&json).expect("must parse a real llama-server /props body");
-        assert_eq!(info.total_slots, 4);
-        assert_eq!(info.build_info, "b10107-3121043");
-    }
-
-    #[test]
-    fn parse_llama_slots_info_returns_none_when_fields_are_absent() {
-        let json = serde_json::json!({"some_other_server": true});
-        assert!(parse_llama_slots_info(&json).is_none());
     }
 }

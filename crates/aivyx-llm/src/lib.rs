@@ -1,5 +1,4 @@
 pub mod backend;
-mod kv_slot_pool;
 pub mod list_models;
 pub mod local;
 #[cfg(feature = "provider-mistral-rs")]
@@ -12,7 +11,7 @@ mod slot_pool_lock;
 pub use backend::{
     ChatRequest, FinishReason, LlmBackend, LlmError, RouteHint, SlotHint, StreamEvent, ToolChoice,
 };
-pub use kv_slot_pool::KvSlotPool;
+pub use aivyx_modelserver::{KvSlotPool, SlotsInfo};
 pub use openai_compat::OpenAiCompatBackend;
 pub use probe::{
     ServedContext, context_warning, effective_context_tokens, probe_served_context,
@@ -61,14 +60,6 @@ pub fn model_client_builder_with_key(api_key: Option<&str>) -> reqwest::ClientBu
         headers.insert(AUTHORIZATION, value);
     }
     model_client_builder().default_headers(headers)
-}
-
-/// llama-server's `/props` for `model`: a router answers a plain `/props`
-/// with a stand-in, and any other server ignores the query.
-fn props_url(base_url: &str, model: &str) -> Option<reqwest::Url> {
-    let root = base_url.trim_end_matches('/');
-    let root = root.strip_suffix("/v1").unwrap_or(root);
-    reqwest::Url::parse_with_params(&format!("{root}/props"), [("model", model)]).ok()
 }
 
 #[cfg(test)]

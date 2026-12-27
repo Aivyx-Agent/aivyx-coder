@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Replies from model servers are read by `aivyx-modelserver`, the crate
+  aivyx-pa uses too, so what is learned about a server helps both.
+
+### Added
+
+- The context size is also found on vLLM and SGLang, and on the llama-server
+  behind `aivyx-broker`.
+
 ## [2.6.1] - 2026-12-27
 
 ### Security
