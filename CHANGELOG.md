@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Security
+
+- `read_file`, which asks nobody, could read `~/.git-credentials`, OS keyrings, password stores, browser, mail and messenger profiles, and several token files. They are denied by default now, as they already were to commands; so are more kinds of key file (`id_ecdsa`, `*.p12`, `*.kdbx` and others).
+- A shell startup file, service or global git config that is a link into a dotfiles folder is recognised under its real path. Before, such a file lost its "runs later" warning and could be allowed for the whole session, and the git config wasn't blocked. More startup files count: X session files, login environment files, `~/.bash_aliases`, fish functions, macOS launch agents.
+- Once a session has read text that looked like a prompt injection, input to a live process (`repl_send`) asks each time. It used to go through unasked, though a live shell can do anything a command can.
+- Control characters and blank filler characters in what you are asked to approve are shown as escapes instead of disappearing.
+
+### Fixed
+
+- aivyx-coder starts when it can't write its log file (a sandbox, a read-only config folder). It used to crash.
+- An approval cancelled with its turn no longer stays on offer in the editor, and two sessions in one project don't take away each other's request. The editor's request carries the same warnings as the terminal, and what a push or commit would send.
+
 ## [2.6.0] - 2026-12-26
 
 ### Changed

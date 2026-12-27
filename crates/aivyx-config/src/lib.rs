@@ -1260,6 +1260,30 @@ fn default_deny_paths() -> Vec<String> {
         "~/.azure".to_string(),
         "~/.cargo/credentials.toml".to_string(),
         "~/.config/gh".to_string(),
+        // The rest of what `aivyx-confine` keeps from commands: other
+        // tokens, OS keyrings, password stores, browser, mail and messenger
+        // profiles. `read_file` has no other guard.
+        "~/.git-credentials".to_string(),
+        "~/.config/git/credentials".to_string(),
+        "~/.cargo/credentials".to_string(),
+        "~/.config/hub".to_string(),
+        "~/.config/rclone".to_string(),
+        "~/.config/containers/auth.json".to_string(),
+        "~/.local/share/keyrings".to_string(),
+        "~/.local/share/kwalletd".to_string(),
+        "~/.password-store".to_string(),
+        "~/.mozilla".to_string(),
+        "~/.thunderbird".to_string(),
+        "~/.config/google-chrome".to_string(),
+        "~/.config/chromium".to_string(),
+        "~/.config/BraveSoftware".to_string(),
+        "~/.config/Signal".to_string(),
+        "~/.local/share/signal-cli".to_string(),
+        "~/.pgpass".to_string(),
+        "~/.my.cnf".to_string(),
+        "~/.gem/credentials".to_string(),
+        "~/.vault-token".to_string(),
+        "~/.terraform.d/credentials.tfrc.json".to_string(),
         // Container secrets (compose `secrets:`), e.g. a stack's Strata
         // API key; `[backend] api_key_file` is read at load, not by a tool.
         "/run/secrets".to_string(),
@@ -1267,8 +1291,15 @@ fn default_deny_paths() -> Vec<String> {
         ".env.*".to_string(),
         "id_rsa".to_string(),
         "id_ed25519".to_string(),
+        "id_ecdsa".to_string(),
+        "id_dsa".to_string(),
+        "id_ed25519_sk".to_string(),
+        "id_ecdsa_sk".to_string(),
         "*.pem".to_string(),
         "*.key".to_string(),
+        "*.p12".to_string(),
+        "*.pfx".to_string(),
+        "*.kdbx".to_string(),
     ]
 }
 
@@ -3714,5 +3745,45 @@ program = "cargo"
         s.read_api_key_file().unwrap();
         let text = toml::to_string(&s).unwrap();
         assert!(!text.contains("from-file"), "{text}");
+    }
+
+    /// `read_file` asks nobody, so this list is all that stands between the
+    /// model and these. A confined command can't read them either
+    /// (`aivyx-confine`'s own list).
+    #[test]
+    fn default_deny_paths_cover_what_commands_cannot_read_either() {
+        let denied = PermissionSettings::default().deny_paths;
+        for expected in [
+            "~/.git-credentials",
+            "~/.config/git/credentials",
+            "~/.cargo/credentials",
+            "~/.config/hub",
+            "~/.config/rclone",
+            "~/.config/containers/auth.json",
+            "~/.local/share/keyrings",
+            "~/.local/share/kwalletd",
+            "~/.password-store",
+            "~/.mozilla",
+            "~/.thunderbird",
+            "~/.config/google-chrome",
+            "~/.config/chromium",
+            "~/.config/BraveSoftware",
+            "~/.config/Signal",
+            "~/.local/share/signal-cli",
+            "~/.pgpass",
+            "~/.my.cnf",
+            "~/.gem/credentials",
+            "~/.vault-token",
+            "~/.terraform.d/credentials.tfrc.json",
+            "id_ecdsa",
+            "id_dsa",
+            "id_ed25519_sk",
+            "id_ecdsa_sk",
+            "*.p12",
+            "*.pfx",
+            "*.kdbx",
+        ] {
+            assert!(denied.contains(&expected.to_string()), "{expected}");
+        }
     }
 }

@@ -913,15 +913,29 @@ async fn run_main(cli: Cli, headless: bool) -> anyhow::Result<()> {
     .await
 }
 
-fn init_tracing() -> anyhow::Result<tracing_appender::non_blocking::WorkerGuard> {
+/// Starts the log, `aivyx.log` beside the settings. A folder that can't be
+/// written (a sandbox, a read-only mount) costs the log, not the start:
+/// `None`, with a line on stderr saying so.
+fn init_tracing() -> anyhow::Result<Option<tracing_appender::non_blocking::WorkerGuard>> {
     let config_path = Settings::config_path()?;
     let log_dir = config_path
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| std::path::PathBuf::from("."));
-    std::fs::create_dir_all(&log_dir)?;
-
-    let file_appender = tracing_appender::rolling::never(&log_dir, "aivyx.log");
+    let file_appender = match tracing_appender::rolling::Builder::new()
+        .filename_prefix("aivyx.log")
+        .build(&log_dir)
+    {
+        Ok(appender) => appender,
+        Err(err) => {
+            let why = std::error::Error::source(&err).map_or_else(|| err.to_string(), |e| e.to_string());
+            eprintln!(
+                "aivyx-coder: can't write {} ({why}); going on without a log.",
+                log_dir.join("aivyx.log").display()
+            );
+            return Ok(None);
+        }
+    };
     let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
 
     tracing_subscriber::fmt()
@@ -932,7 +946,7 @@ fn init_tracing() -> anyhow::Result<tracing_appender::non_blocking::WorkerGuard>
         .with_ansi(false)
         .init();
 
-    Ok(guard)
+    Ok(Some(guard))
 }
 
 #[cfg(test)]

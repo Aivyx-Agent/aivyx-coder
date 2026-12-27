@@ -44,6 +44,10 @@ pub(crate) enum ApprovalContent {
     Execute {
         command: String,
         args: Vec<String>,
+        /// What the command would do, when its tool can say: the commits a
+        /// push sends, the files a commit takes.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        preview: Option<String>,
     },
     McpTool {
         description: String,
@@ -62,6 +66,32 @@ pub(crate) struct PendingApprovalRequest {
     pub(crate) target: String,
     #[serde(flatten)]
     pub(crate) content: ApprovalContent,
+    /// Why to look twice, one line each, as the terminal shows them: the
+    /// file runs code later, or lies outside the project.
+    pub(crate) warnings: Vec<String>,
+}
+
+/// A request waiting on disk, taken away when this is dropped. Two sessions
+/// in one project share the paths, so only files with this request's id go.
+pub(crate) struct Offer {
+    pub(crate) request: PathBuf,
+    pub(crate) response: PathBuf,
+    pub(crate) request_id: String,
+}
+
+impl Drop for Offer {
+    fn drop(&mut self) {
+        #[derive(Deserialize)]
+        struct Id {
+            request_id: String,
+        }
+        for path in [&self.request, &self.response] {
+            let id = std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<Id>(&b).ok());
+            if id.is_some_and(|id| id.request_id == self.request_id) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -144,6 +174,7 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 pub(crate) fn build_pending_request(
     request: &PermissionRequest,
     request_id: String,
+    project: &Path,
 ) -> Option<PendingApprovalRequest> {
     // Invisible format characters (bidi overrides, zero-width) are shown as
     // escapes in everything the approver reads; file contents (the diffs)
@@ -178,6 +209,7 @@ pub(crate) fn build_pending_request(
             ApprovalContent::Execute {
                 command: shown(program),
                 args: args.iter().map(|arg| shown(arg)).collect(),
+                preview: request.preview.as_deref().map(shown),
             }
         }
         ActionKind::McpTool => ApprovalContent::McpTool {
@@ -207,11 +239,17 @@ pub(crate) fn build_pending_request(
         | ActionKind::Network => return None,
     };
 
+    let warnings = crate::runs_code_later_for_request(request)
+        .map(|reason| format!("This file {reason}, outside the sandbox."))
+        .into_iter()
+        .chain(crate::outside_project_for_request(request, project).map(str::to_string))
+        .collect();
     Some(PendingApprovalRequest {
         schema_version: SCHEMA_VERSION,
         request_id,
         target,
         content,
+        warnings,
     })
 }
 
@@ -336,7 +374,7 @@ mod tests {
             }),
         );
 
-        let pending = build_pending_request(&request, "req-1".to_string())
+        let pending = build_pending_request(&request, "req-1".to_string(), Path::new("/project"))
             .expect("expected pending content for a write with diff");
         assert_eq!(pending.target, "/project/a.rs");
         let ApprovalContent::Write { old_content, new_content } = pending.content else {
@@ -350,7 +388,7 @@ mod tests {
     fn write_with_no_diff_produces_no_pending_content() {
         let request = write_request("/project/a.bin", None);
         assert!(
-            build_pending_request(&request, "req-1".to_string()).is_none(),
+            build_pending_request(&request, "req-1".to_string(), Path::new("/project")).is_none(),
             "no structured diff means no editor-approval participation for this request"
         );
     }
@@ -369,7 +407,7 @@ mod tests {
             }),
         };
 
-        let pending = build_pending_request(&request, "req-1".to_string()).unwrap();
+        let pending = build_pending_request(&request, "req-1".to_string(), Path::new("/project")).unwrap();
         let ApprovalContent::Delete { old_content, will_delete } = pending.content else {
             panic!("expected Delete content");
         };
@@ -391,9 +429,9 @@ mod tests {
             diff: None,
         };
 
-        let pending = build_pending_request(&request, "req-1".to_string()).unwrap();
+        let pending = build_pending_request(&request, "req-1".to_string(), Path::new("/project")).unwrap();
         assert_eq!(pending.target, "cargo test");
-        let ApprovalContent::Execute { command, args } = pending.content else {
+        let ApprovalContent::Execute { command, args, .. } = pending.content else {
             panic!("expected Execute content");
         };
         assert_eq!(command, "cargo");
@@ -411,7 +449,7 @@ mod tests {
             diff: None,
         };
 
-        let pending = build_pending_request(&request, "req-1".to_string()).unwrap();
+        let pending = build_pending_request(&request, "req-1".to_string(), Path::new("/project")).unwrap();
         let ApprovalContent::McpTool { description } = pending.content else {
             panic!("expected McpTool content");
         };
@@ -432,7 +470,7 @@ mod tests {
             diff: None,
         };
 
-        let pending = build_pending_request(&request, "req-1".to_string()).unwrap();
+        let pending = build_pending_request(&request, "req-1".to_string(), Path::new("/project")).unwrap();
         assert_eq!(pending.target, "/project/old.rs -> /project/new.rs");
         let ApprovalContent::Move { from, to, preview } = pending.content else {
             panic!("expected Move content");
@@ -452,7 +490,7 @@ mod tests {
             preview: None,
             diff: None,
         };
-        assert!(build_pending_request(&read_request, "req-1".to_string()).is_none());
+        assert!(build_pending_request(&read_request, "req-1".to_string(), Path::new("/project")).is_none());
     }
 
     #[tokio::test]
@@ -549,6 +587,7 @@ mod tests {
                 old_content: "old\n".to_string(),
                 new_content: "new\n".to_string(),
             },
+            warnings: Vec::new(),
         };
 
         write_pending_request(&path, &pending).await.unwrap();
@@ -582,6 +621,7 @@ mod tests {
                 old_content: "old\n".repeat(20_000),
                 new_content: "new\n".repeat(20_000),
             },
+            warnings: Vec::new(),
         };
         write_pending_request(&path, &pending).await.unwrap();
 
@@ -607,5 +647,38 @@ mod tests {
         done.store(true, Ordering::SeqCst);
         let partial = reader.join().unwrap();
         assert_eq!(partial, 0, "a reader saw {partial} partial request files");
+    }
+
+    /// The editor's person sees what the terminal's does: why to look twice,
+    /// and a command's preview (what a push or a commit would send).
+    #[test]
+    fn a_request_carries_its_warnings_and_a_commands_preview() {
+        let home = directories::UserDirs::new().unwrap().home_dir().to_path_buf();
+        let request = PermissionRequest {
+            tool_name: "write_file".to_string(),
+            action: ActionKind::Write,
+            target: PermissionTarget::Path(home.join(".bashrc")),
+            arguments_preview: serde_json::json!({}),
+            preview: None,
+            diff: Some(DiffContent { old_content: String::new(), new_content: "x".to_string() }),
+        };
+        let pending = build_pending_request(&request, "1".to_string(), Path::new("/some/project")).unwrap();
+        let json = serde_json::to_value(&pending).unwrap();
+        let warnings = json["warnings"].to_string();
+        assert!(warnings.contains("outside the sandbox"), "{warnings}");
+        assert!(warnings.contains("outside the project"), "{warnings}");
+
+        let request = PermissionRequest {
+            tool_name: "git_push".to_string(),
+            action: ActionKind::Execute,
+            target: PermissionTarget::Command { program: "git".to_string(), args: vec!["push".to_string()] },
+            arguments_preview: serde_json::json!({}),
+            preview: Some("3 commits to origin/main".to_string()),
+            diff: None,
+        };
+        let pending = build_pending_request(&request, "2".to_string(), Path::new("/some/project")).unwrap();
+        let json = serde_json::to_value(&pending).unwrap();
+        assert_eq!(json["preview"], "3 commits to origin/main");
+        assert_eq!(json["warnings"], serde_json::json!([]));
     }
 }

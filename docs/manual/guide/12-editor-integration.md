@@ -84,7 +84,7 @@ aivyx-coder writes a request file to
 `~/.local/state/aivyx-coder/editor-approval/<hash>-request.json` (mode
 `0600`) and waits for either your answer in the terminal or a matching
 `<hash>-response.json` from the plugin — whichever comes first wins. Both
-files are deleted as soon as it's decided. `[editor_approval] enabled`
+files are deleted as soon as it's decided, or the turn is cancelled. `[editor_approval] enabled`
 (default on, inert without a plugin) turns it off.
 
 Request file schema:
@@ -108,8 +108,12 @@ neither of those is a path. `action_kind`
 is one of `write`, `delete`, `execute`, `mcp_tool`, each with different content
 fields: `write` carries `old_content`/`new_content` (old empty for a brand-new
 file); `delete` carries `old_content` plus `will_delete: true` (no
-`new_content` key at all); `execute` carries `command`/`args`; `mcp_tool`
-carries a `description` string. A `write` or `delete` request whose underlying
+`new_content` key at all); `execute` carries `command`/`args`, and a
+`preview` string when the tool can say what the command would do (the
+commits a push sends); `mcp_tool` carries a `description` string. Every
+request also carries `warnings`, a list of lines to show the person (empty
+when there are none): the file runs code later, outside the sandbox, or it
+lies outside the project, where `/undo` can't reach it. A `write` or `delete` request whose underlying
 file can't be read as text (a binary file) never generates a request file at
 all — the terminal remains the sole surface for that one decision, same as when
 no editor integration is running.

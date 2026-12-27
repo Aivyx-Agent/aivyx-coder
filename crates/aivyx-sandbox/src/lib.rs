@@ -268,6 +268,10 @@ pub enum ActionKind {
     /// "no filesystem, process, or network effect" — dishonest for a tool
     /// that writes to a live process's stdin) and from `Execute` (which
     /// would mean re-prompting on every send, defeating the point).
+    ///
+    /// Once the session is injection-flagged, input (the request's
+    /// `preview`) asks every time: a live shell can do whatever a command
+    /// can. Without a `preview` nothing is sent, and it stays allowed.
     Interact,
     /// Relocating or renaming a file or directory (`move_file`). Neither a
     /// pure `Write` (the old path stops existing) nor a pure `Delete` (the
@@ -505,11 +509,10 @@ pub fn path_is_denied(path: &Path, deny_paths: &[PathBuf]) -> bool {
 /// This relies on the caller having already resolved `path` the way
 /// `aivyx-tools`' own tools do (`path_resolve::resolve`, which
 /// symlink-canonicalizes) — which also yields the real on-disk casing, so
-/// a component comparison against the lowercase literal `.git` still
-/// catches a path spelled `.GIT`/`.Git` on a case-insensitive filesystem.
+/// a path spelled `.GIT` on a case-insensitive filesystem is caught; one that
+/// doesn't exist yet keeps its spelling, so case is ignored here as well.
 pub fn touches_git_metadata(path: &Path) -> bool {
-    path.components()
-        .any(|component| component == std::path::Component::Normal(std::ffi::OsStr::new(".git")))
+    path.components().any(|component| component.as_os_str().eq_ignore_ascii_case(".git"))
 }
 
 /// True if `path` is the user's global git config file (`~/.gitconfig`) or
@@ -530,12 +533,13 @@ pub fn touches_global_git_config(path: &Path) -> bool {
     let Some(home) = directories::UserDirs::new().map(|dirs| dirs.home_dir().to_path_buf()) else {
         return false;
     };
-    // Non-empty and absolute, matching how a shell/git itself would treat
-    // it — an empty or relative `XDG_CONFIG_HOME` is not a usable override.
-    let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| !p.as_os_str().is_empty() && p.is_absolute());
-    touches_global_git_config_inner(path, &home, xdg_config_home.as_deref())
+    touches_global_git_config_inner(path, &home, xdg_config_home().as_deref())
+}
+
+/// `XDG_CONFIG_HOME` if it is absolute, matching how a shell or git itself
+/// would treat it: an empty or relative one is not a usable override.
+fn xdg_config_home() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute())
 }
 
 /// `touches_global_git_config`'s real logic, taking `home`/`xdg_config_home`
@@ -549,15 +553,10 @@ pub fn touches_global_git_config(path: &Path) -> bool {
 /// unconditionally: failing toward blocking an extra, unreachable-by-git
 /// path is safe, silently missing the one git would actually read is not.
 fn touches_global_git_config_inner(path: &Path, home: &Path, xdg_config_home: Option<&Path>) -> bool {
-    if path == home.join(".gitconfig") || path.starts_with(home.join(".config/git")) {
-        return true;
-    }
-    if let Some(xdg) = xdg_config_home
-        && path.starts_with(xdg.join("git"))
-    {
-        return true;
-    }
-    false
+    [home.join(".gitconfig"), home.join(".config/git")]
+        .into_iter()
+        .chain(xdg_config_home.map(|xdg| xdg.join("git")))
+        .any(|place| is_at(path, &place))
 }
 
 /// If `path` resolves (relative to the real home directory, same lookup as
@@ -576,40 +575,93 @@ fn touches_global_git_config_inner(path: &Path, home: &Path, xdg_config_home: Op
 /// (2026-10-02).
 pub fn runs_code_later(path: &Path) -> Option<&'static str> {
     let home = directories::UserDirs::new()?.home_dir().to_path_buf();
-    let rel = path.strip_prefix(&home).ok()?;
+    runs_code_later_in(path, &home, xdg_config_home().as_deref())
+}
 
-    const SHELL_INTERACTIVE: &[&str] = &[".bashrc", ".zshrc", ".zshenv"];
-    const SHELL_LOGIN: &[&str] = &[".bash_profile", ".bash_login", ".profile", ".zprofile", ".zlogin"];
-    const FISH_CONFIG: &str = ".config/fish/config.fish";
-    const FISH_CONF_D: &str = ".config/fish/conf.d";
-    const AUTOSTART: &str = ".config/autostart";
-    const SYSTEMD_USER: &str = ".config/systemd/user";
+/// `runs_code_later`'s real logic, with the home and `$XDG_CONFIG_HOME`
+/// passed in. Tools report resolved paths, so each place is also compared as
+/// it resolves on disk: dotfiles are often links into a dotfiles folder, and
+/// `/home` itself is a link on some systems.
+fn runs_code_later_in(path: &Path, home: &Path, config: Option<&Path>) -> Option<&'static str> {
+    const SHELL: &str = "runs every time you open a shell";
+    const LOGIN: &str = "runs when you log in";
+    const SERVICE: &str = "runs as a background service";
+    /// Files under the home folder.
+    const HOME_FILES: &[(&str, &str)] = &[
+        (".bashrc", SHELL),
+        (".bash_aliases", SHELL),
+        (".zshrc", SHELL),
+        (".zshenv", SHELL),
+        (".bash_profile", LOGIN),
+        (".bash_login", LOGIN),
+        (".profile", LOGIN),
+        (".zprofile", LOGIN),
+        (".zlogin", LOGIN),
+        (".xprofile", LOGIN),
+        (".xinitrc", LOGIN),
+        (".xsession", LOGIN),
+        (".xsessionrc", LOGIN),
+        (".bash_logout", "runs when you log out"),
+        (".zlogout", "runs when you log out"),
+    ];
+    /// Files and folders under the config folder; everything in a folder counts.
+    const CONFIG: &[(&str, &str)] = &[
+        ("fish/config.fish", SHELL),
+        ("fish/conf.d", SHELL),
+        ("fish/functions", SHELL),
+        ("autostart", LOGIN),
+        ("environment.d", LOGIN),
+        ("plasma-workspace/env", LOGIN),
+        ("systemd/user", SERVICE),
+    ];
+    /// Other folders under the home folder.
+    const HOME_FOLDERS: &[(&str, &str)] =
+        &[(".local/share/systemd/user", SERVICE), ("Library/LaunchAgents", SERVICE)];
 
-    if SHELL_INTERACTIVE.iter().any(|f| rel == Path::new(f)) || rel == Path::new(FISH_CONFIG) {
-        return Some("runs every time you open a shell");
+    let in_home = HOME_FILES.iter().chain(HOME_FOLDERS).map(|(name, why)| (home.join(name), *why));
+    let in_config = std::iter::once(home.join(".config"))
+        .chain(config.map(Path::to_path_buf))
+        .flat_map(|dir| CONFIG.iter().map(move |(name, why)| (dir.join(name), *why)));
+    in_home.chain(in_config).find(|(place, _)| is_at(path, place)).map(|(_, why)| why)
+}
+
+/// Whether `path` is `place` or inside it, as written, as `place` resolves on
+/// disk, or as the target of a link that stands directly in it (a unit file
+/// linked in from elsewhere).
+fn is_at(path: &Path, place: &Path) -> bool {
+    if path.starts_with(place) || path.starts_with(resolve_existing(place)) {
+        return true;
     }
-    if rel.starts_with(FISH_CONF_D) {
-        return Some("runs every time you open a shell");
+    std::fs::read_dir(place).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_symlink()))
+            .any(|entry| entry.path().canonicalize().is_ok_and(|target| path.starts_with(target)))
+    })
+}
+
+/// `path` with its longest existing part resolved.
+fn resolve_existing(path: &Path) -> PathBuf {
+    for ancestor in path.ancestors() {
+        if let Ok(real) = ancestor.canonicalize() {
+            return match path.strip_prefix(ancestor) {
+                Ok(rest) if !rest.as_os_str().is_empty() => real.join(rest),
+                _ => real,
+            };
+        }
     }
-    if SHELL_LOGIN.iter().any(|f| rel == Path::new(f)) {
-        return Some("runs when you log in");
-    }
-    if rel.starts_with(AUTOSTART) {
-        return Some("runs when you log in");
-    }
-    if rel.starts_with(SYSTEMD_USER) {
-        return Some("runs as a background service");
-    }
-    None
+    path.to_path_buf()
 }
 
 /// A confirmation whose answer is for that one decision only, so frontends
 /// never offer "always" allow/deny for it: a user-typed command (`/undo`,
-/// `/redo`, `/commit`; nothing would be remembered anyway) or a playbook
+/// `/redo`, `/commit`; nothing would be remembered anyway), a playbook
 /// run (`playbook_run`: the approval is for the plan text shown, once, and
-/// the executor forgets any "always" answer it gets).
+/// the executor forgets any "always" answer it gets) or input to a live
+/// session (the gate asks about each one).
 pub fn is_one_off_command(request: &PermissionRequest) -> bool {
-    matches!(request.tool_name.as_str(), "commit" | "undo" | "redo" | "playbook_run")
+    request.action == ActionKind::Interact
+        || matches!(request.tool_name.as_str(), "commit" | "undo" | "redo" | "playbook_run")
 }
 
 /// `runs_code_later` scoped to a `PermissionRequest`: only meaningful for
@@ -679,25 +731,30 @@ pub fn display_command(program: &str, args: &[String]) -> String {
 }
 
 /// True for the invisible format characters (Unicode category Cf, plus the
-/// variation selectors): bidi overrides and isolates, zero-width characters,
-/// the tag block. They render as nothing, or reorder the text around them,
-/// so text a person approves must not carry them raw. The same ranges as
-/// `aivyx-pack`'s `describe::shown`.
+/// variation selectors and the fillers that draw as blank): bidi overrides
+/// and isolates, zero-width characters, the tag block. They render as
+/// nothing, or reorder the text around them, so text a person approves must
+/// not carry them raw. Everything `aivyx-pack`'s `describe::shown` covers,
+/// and more.
 pub fn is_invisible_format(c: char) -> bool {
     matches!(c as u32,
-        0x00AD | 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F | 0x08E2 | 0x180E
+        0x00AD | 0x034F | 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F | 0x08E2
+        | 0x115F | 0x1160 | 0x17B4 | 0x17B5 | 0x180B..=0x180F | 0x3164 | 0xFFA0
         | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x206F | 0xFE00..=0xFE0F
         | 0xFEFF | 0xFFF9..=0xFFFB | 0x110BD | 0x1D173..=0x1D17A
-        | 0xE0001 | 0xE0020..=0xE007F | 0xE0100..=0xE01EF)
+        | 0xE0000..=0xE0FFF)
 }
 
-/// `text` with every invisible format character shown as an escape
-/// (`\u{202e}`). Newlines and tabs are left alone: the approval prompts
-/// split a command on them.
+/// `text` with every invisible format character and control character shown
+/// as an escape (`\u{202e}`, `\r`): a terminal obeys or drops those, so the
+/// text signed wouldn't be the text run. Newlines, tabs and Windows line ends
+/// are left alone: the approval prompts split a command on them.
 pub fn escape_invisible(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            if is_invisible_format(c) {
+    let mut chars = text.chars().peekable();
+    std::iter::from_fn(|| chars.next().map(|c| (c, chars.peek() == Some(&'\n'))))
+        .map(|(c, ends_line)| {
+            let control = c.is_control() && !matches!(c, '\n' | '\t') && !(c == '\r' && ends_line);
+            if control || is_invisible_format(c) {
                 c.escape_default().to_string()
             } else {
                 c.to_string()
@@ -1338,5 +1395,102 @@ mod audit_probes {
                 || prompter.0.load(std::sync::atomic::Ordering::SeqCst) > 0,
             "a flagged session fetched an attacker URL with no prompt: {decision:?}"
         );
+    }
+
+    // --- dotfiles kept elsewhere and linked into place (core audit, 2026-12-27) ---
+
+    /// A home whose dotfiles are links into `dotfiles/`, as stow, chezmoi
+    /// and yadm set them up. Tools report the resolved path.
+    #[cfg(unix)]
+    fn linked_home() -> (tempfile::TempDir, PathBuf) {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap().join("home");
+        let dots = home.join("dotfiles");
+        std::fs::create_dir_all(dots.join("git")).unwrap();
+        std::fs::create_dir_all(dots.join("fish")).unwrap();
+        std::fs::create_dir_all(home.join(".config/systemd/user")).unwrap();
+        for f in ["bashrc", "gitconfig", "git/config", "fish/config.fish", "backup.service"] {
+            std::fs::write(dots.join(f), "").unwrap();
+        }
+        symlink(dots.join("bashrc"), home.join(".bashrc")).unwrap();
+        symlink(dots.join("gitconfig"), home.join(".gitconfig")).unwrap();
+        symlink(dots.join("git"), home.join(".config/git")).unwrap();
+        symlink(dots.join("fish"), home.join(".config/fish")).unwrap();
+        symlink(dots.join("backup.service"), home.join(".config/systemd/user/backup.service")).unwrap();
+        (dir, home)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_startup_file_still_warns_under_its_real_path() {
+        let (_dir, home) = linked_home();
+        let dots = home.join("dotfiles");
+        for f in ["bashrc", "fish/config.fish", "fish/conf.d/new.fish", "backup.service"] {
+            assert!(runs_code_later_in(&dots.join(f), &home, None).is_some(), "{f}");
+        }
+        assert!(runs_code_later_in(&dots.join("README.md"), &home, None).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_global_git_config_is_still_blocked_under_its_real_path() {
+        let (_dir, home) = linked_home();
+        let dots = home.join("dotfiles");
+        for f in ["gitconfig", "git/config", "git/hooks/pre-commit"] {
+            assert!(touches_global_git_config_inner(&dots.join(f), &home, None), "{f}");
+        }
+        assert!(!touches_global_git_config_inner(&dots.join("bashrc"), &home, None));
+    }
+
+    /// `/home` is itself a link on some systems (Fedora Atomic:
+    /// `/home` -> `/var/home`), so every resolved path starts elsewhere.
+    #[cfg(unix)]
+    #[test]
+    fn a_home_reached_through_a_link_is_still_recognised() {
+        let (dir, home) = linked_home();
+        let alias = dir.path().canonicalize().unwrap().join("alias");
+        std::os::unix::fs::symlink(&home, &alias).unwrap();
+        assert!(runs_code_later_in(&home.join(".zshrc"), &alias, None).is_some());
+        assert!(touches_global_git_config_inner(&home.join("dotfiles/git/config"), &alias, None));
+    }
+
+    #[test]
+    fn startup_files_beyond_the_first_list_warn_too() {
+        let home = Path::new("/home/someone");
+        for f in [
+            ".bash_aliases",
+            ".bash_logout",
+            ".zlogout",
+            ".xprofile",
+            ".xinitrc",
+            ".xsession",
+            ".config/fish/functions/ls.fish",
+            ".config/environment.d/10-path.conf",
+            ".config/plasma-workspace/env/x.sh",
+            ".local/share/systemd/user/x.service",
+            "Library/LaunchAgents/x.plist",
+        ] {
+            assert!(runs_code_later_in(&home.join(f), home, None).is_some(), "{f}");
+        }
+        let config = Path::new("/elsewhere/config");
+        assert!(runs_code_later_in(&config.join("autostart/x.desktop"), home, Some(config)).is_some());
+    }
+
+    #[test]
+    fn git_metadata_is_recognised_in_any_case() {
+        assert!(touches_git_metadata(Path::new("/repo/.GIT/config")));
+        assert!(!touches_git_metadata(Path::new("/repo/.github/config")));
+    }
+
+    #[test]
+    fn control_characters_and_blank_fillers_are_shown_in_what_is_signed() {
+        let shown = display_command("echo", &["a\rb\u{1b}[2Kc\u{8}".to_string()]);
+        assert!(shown.contains("\\r") && shown.contains("\\u{1b}") && shown.contains("\\u{8}"), "{shown}");
+        for c in ['\u{3164}', '\u{115f}', '\u{ffa0}', '\u{034f}', '\u{e0002}'] {
+            assert!(!escape_invisible(&c.to_string()).contains(c), "{:?}", c);
+        }
+        // The line ends of a Windows file aren't noise worth showing.
+        assert_eq!(escape_invisible("a\r\n\tb\n"), "a\r\n\tb\n");
     }
 }

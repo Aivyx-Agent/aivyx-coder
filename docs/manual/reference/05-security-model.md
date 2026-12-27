@@ -27,9 +27,18 @@ Built in, and always merged with any `deny_paths` you add:
 `~/.ssh`, `~/.aws`, `~/.config/aivyx-coder`, `~/.local/state/aivyx-coder`,
 `~/.gnupg`, `~/.netrc`, `~/.docker/config.json`, `~/.kube/config`,
 `~/.npmrc`, `~/.pypirc`, `~/.config/gcloud`, `~/.azure`,
-`~/.cargo/credentials.toml`, `~/.config/gh`, `/run/secrets` (container
-secrets), and anywhere in a project:
-`.env`, `.env.*`, `id_rsa`, `id_ed25519`, `*.pem`, `*.key`.
+`~/.cargo/credentials.toml`, `~/.cargo/credentials`, `~/.config/gh`,
+`~/.config/hub`, `~/.git-credentials`, `~/.config/git/credentials`,
+`~/.config/rclone`, `~/.config/containers/auth.json`, `~/.pgpass`,
+`~/.my.cnf`, `~/.gem/credentials`, `~/.vault-token`,
+`~/.terraform.d/credentials.tfrc.json`; keyrings and password stores
+(`~/.local/share/keyrings`, `~/.local/share/kwalletd`, `~/.password-store`);
+browser, mail and messenger profiles (`~/.mozilla`, `~/.thunderbird`,
+`~/.config/google-chrome`, `~/.config/chromium`, `~/.config/BraveSoftware`,
+`~/.config/Signal`, `~/.local/share/signal-cli`); `/run/secrets` (container
+secrets); and anywhere in a project:
+`.env`, `.env.*`, `id_rsa`, `id_ed25519`, `id_ecdsa`, `id_dsa`,
+`id_ed25519_sk`, `id_ecdsa_sk`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.kdbx`.
 
 ## 1. `deny_paths` — a hard block
 
@@ -173,7 +182,9 @@ Every tool call passes through the gate before it runs:
    target/command and (for edits) a diff. Choosing **Always Allow** caches that
    *exact* target `(program, args)` or path for the rest of the session —
    except for a target flagged by `runs_code_later` (below), where Always
-   Allow isn't offered at all. A command or diff longer than the
+   Allow isn't offered at all. Input to a live session (`repl_send`) asks
+   nothing at first, since starting the session was approved. Once the session
+   is flagged for prompt injection, each input asks. A command or diff longer than the
    strip's page is wrapped and scrolls (Down/Up, PgDn/PgUp, Home/End); a row
    says which lines are on screen and how many there are, `y` does nothing in
    a window too small to show any of it, and Always Allow (`A`) is offered only once the end of the
@@ -189,11 +200,19 @@ Every tool call passes through the gate before it runs:
    every batch of edits.
 
 **Files that run code later** (`runs_code_later`, audit finding M1,
-2026-10-02): a shell startup file (`~/.bashrc`, `~/.zshrc`, `~/.profile`,
-`~/.zshenv`, `~/.bash_profile`/`.bash_login`/`.zprofile`/`.zlogin`,
-`~/.config/fish/config.fish` or anything under `~/.config/fish/conf.d/`),
-an XDG autostart entry (`~/.config/autostart/`), or a systemd user unit
-(`~/.config/systemd/user/`) runs outside Landlock's confinement scope
+2026-10-02): a shell startup or logout file (`~/.bashrc`, `~/.bash_aliases`,
+`~/.zshrc`, `~/.profile`, `~/.zshenv`,
+`~/.bash_profile`/`.bash_login`/`.zprofile`/`.zlogin`,
+`~/.bash_logout`/`.zlogout`, `~/.config/fish/config.fish` or anything under
+`~/.config/fish/conf.d/` or `functions/`), an X session file (`~/.xprofile`,
+`~/.xinitrc`, `~/.xsession`, `~/.xsessionrc`), an XDG autostart entry
+(`~/.config/autostart/`), a login environment file
+(`~/.config/environment.d/`, `~/.config/plasma-workspace/env/`), a systemd
+user unit (`~/.config/systemd/user/`, `~/.local/share/systemd/user/`) or a
+macOS launch agent (`~/Library/LaunchAgents/`) counts under its real path
+too, when it is a link into a dotfiles folder, and under `$XDG_CONFIG_HOME`
+when that is set. The same goes for the global git config in tier 2. Such a
+file runs outside Landlock's confinement scope
 every time it's triggered — a new shell, a login, a service start — not
 just within this session, and Landlock only ever scopes *this* process's
 spawned children. These aren't blocked (editing your own dotfiles is a

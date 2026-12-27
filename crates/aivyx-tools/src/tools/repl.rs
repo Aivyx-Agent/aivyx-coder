@@ -617,7 +617,7 @@ impl Tool for ReplSendTool {
 
     fn permission_request(
         &self,
-        _arguments: &serde_json::Value,
+        arguments: &serde_json::Value,
         _cwd: &Path,
     ) -> Result<PermissionRequest, ToolError> {
         Ok(PermissionRequest {
@@ -625,7 +625,12 @@ impl Tool for ReplSendTool {
             action: ActionKind::Interact,
             target: PermissionTarget::Other("repl_send session".to_string()),
             arguments_preview: serde_json::json!({}),
-            preview: None,
+            // What a flagged session asks about; nothing when only polling.
+            preview: arguments
+                .get("input")
+                .and_then(serde_json::Value::as_str)
+                .filter(|input| !input.is_empty())
+                .map(str::to_string),
             diff: None,
         })
     }
@@ -1603,5 +1608,23 @@ mod tests {
     fn repl_stop_does_not_mutate_outside_session() {
         let tool = ReplStopTool::new(new_shared_repl_session());
         assert!(!tool.mutates_outside_session());
+    }
+
+    /// What the person is asked about once the session is flagged; a poll
+    /// (no input) sends nothing and has nothing to show.
+    #[test]
+    fn repl_send_says_what_it_would_send() {
+        let tool = ReplSendTool::new(
+            new_shared_repl_session(),
+            Duration::from_millis(1),
+            Duration::from_millis(1),
+            None,
+        );
+        let preview = |args: serde_json::Value| {
+            tool.permission_request(&args, std::path::Path::new(".")).unwrap().preview
+        };
+        assert_eq!(preview(serde_json::json!({ "input": "rm x" })).as_deref(), Some("rm x"));
+        assert_eq!(preview(serde_json::json!({ "input": "" })), None);
+        assert_eq!(preview(serde_json::json!({})), None);
     }
 }
