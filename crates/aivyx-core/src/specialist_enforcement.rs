@@ -196,26 +196,37 @@ mod tests {
         }
     }
 
-    /// Whether a command confined by `member`'s scoped confiner can
-    /// create an `AF_UNIX` socket. `None` when python3 isn't installed.
+    /// Not a test by itself: `specialist_can_open_a_unix_socket` runs it, in
+    /// a process of its own and confined, for its exit code.
     #[cfg(all(feature = "sandbox-backend", target_os = "linux"))]
-    async fn specialist_can_open_a_unix_socket(options: aivyx_sandbox::ConfineOptions) -> Option<bool> {
-        if std::process::Command::new("python3").arg("-c").arg("").status().is_err() {
-            eprintln!("python3 not found; skipping");
-            return None;
-        }
+    #[test]
+    #[ignore = "run by another test"]
+    fn opens_a_unix_socket() {
+        std::os::unix::net::UnixDatagram::unbound().unwrap();
+    }
+
+    /// Whether a command confined by `member`'s scoped confiner can
+    /// create an `AF_UNIX` socket.
+    #[cfg(all(feature = "sandbox-backend", target_os = "linux"))]
+    async fn specialist_can_open_a_unix_socket(options: aivyx_sandbox::ConfineOptions) -> bool {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().canonicalize().unwrap();
         let mut ing = ingredients(vec![]);
         ing.confine_options = options;
+        let program = std::env::current_exe().unwrap().canonicalize().unwrap();
+        ing.extra_read_paths = vec![program.clone()];
         let (_gate, confiner) = scoped_gate_and_confiner(&ing, &member("implementer", &[]), &cwd);
-        let mut command = tokio::process::Command::new("python3");
+        let mut command = tokio::process::Command::new(program);
         command
-            .args(["-c", "import socket; socket.socket(socket.AF_UNIX)"])
+            .args(["--ignored", "--exact", "specialist_enforcement::tests::opens_a_unix_socket"])
             .current_dir(&cwd)
             .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null());
-        Some(confiner.confine(command).status().await.unwrap().success())
+        let output = confiner.confine(command).output().await.unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(text.contains("running 1 test"), "the probe didn't run: {text}");
+        output.status.success()
     }
 
     /// Specialists get the lead's `[sandbox]` policy: no per-member
@@ -224,10 +235,12 @@ mod tests {
     #[tokio::test]
     async fn a_specialist_confiner_inherits_the_leads_confine_options() {
         let strict = aivyx_sandbox::ConfineOptions::new().require_enforcement(true);
-        let Some(strict_ok) = specialist_can_open_a_unix_socket(strict.clone()).await else { return };
-        assert!(!strict_ok, "AF_UNIX must stay blocked for a specialist under the strict policy");
+        assert!(
+            !specialist_can_open_a_unix_socket(strict.clone()).await,
+            "AF_UNIX must stay blocked for a specialist under the strict policy"
+        );
         let opted_out = strict.allow_unix_sockets(true);
-        assert_eq!(specialist_can_open_a_unix_socket(opted_out).await, Some(true));
+        assert!(specialist_can_open_a_unix_socket(opted_out).await);
     }
 
     #[tokio::test]

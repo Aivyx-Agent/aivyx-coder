@@ -359,40 +359,44 @@ mod tests {
         client
     }
 
+    /// Not a test by itself: a stdio MCP server, run in a process of its own
+    /// by the two tests below. It records in `unix.txt` whether it could
+    /// create an `AF_UNIX` socket, starts a helper that would write
+    /// `late.txt` a second later, and answers `initialize`.
     #[cfg(all(feature = "sandbox-backend", target_os = "linux"))]
-    fn have_python3() -> bool {
-        let found = std::process::Command::new("python3").arg("-c").arg("").status().is_ok();
-        if !found {
-            eprintln!("python3 not found; skipping");
+    #[test]
+    #[ignore = "run by other tests"]
+    fn a_stdio_mcp_server() {
+        use std::io::{BufRead, Write};
+        let socket = std::os::unix::net::UnixDatagram::unbound();
+        std::fs::write("unix.txt", if socket.is_ok() { "allowed" } else { "blocked" }).unwrap();
+        let mut helper = std::process::Command::new("sh");
+        helper.args(["-c", "(sleep 1; echo late > late.txt) &"]).status().unwrap();
+        for line in std::io::stdin().lock().lines() {
+            let message: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
+            if let Some(id) = message.get("id") {
+                let answer = serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {
+                    "protocolVersion": "2025-06-18", "capabilities": {},
+                    "serverInfo": { "name": "t", "version": "0" },
+                } });
+                // Not `println!`, which the test harness captures.
+                writeln!(std::io::stdout(), "{answer}").unwrap();
+            }
         }
-        found
     }
 
-    /// A real stdio MCP server (python3): answers `initialize`, records in
-    /// `unix.txt` whether it could create an `AF_UNIX` socket, and starts
-    /// a helper that would write `late.txt` a second later.
+    /// This test binary, which confined commands must be allowed to run.
     #[cfg(all(feature = "sandbox-backend", target_os = "linux"))]
-    fn python_mcp_server(name: &str) -> McpClient {
-        let script = r#"
-import json, socket, subprocess, sys
-try:
-    socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    result = "allowed"
-except OSError:
-    result = "blocked"
-open("unix.txt", "w").write(result)
-subprocess.Popen(["sh", "-c", "sleep 1; echo late > late.txt"])
-for line in sys.stdin:
-    msg = json.loads(line)
-    if "id" in msg:
-        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {
-            "protocolVersion": "2025-06-18", "capabilities": {},
-            "serverInfo": {"name": "t", "version": "0"}}}), flush=True)
-"#;
+    fn own_program() -> std::path::PathBuf {
+        std::env::current_exe().unwrap().canonicalize().unwrap()
+    }
+
+    #[cfg(all(feature = "sandbox-backend", target_os = "linux"))]
+    fn stdio_mcp_server() -> McpClient {
         McpClient::new(
-            name.to_string(),
-            "python3".to_string(),
-            vec!["-c".to_string(), script.to_string()],
+            "self".to_string(),
+            own_program().to_string_lossy().into_owned(),
+            ["--ignored", "--exact", "mcp::tests::a_stdio_mcp_server"].map(String::from).to_vec(),
             vec![],
         )
     }
@@ -404,14 +408,11 @@ for line in sys.stdin:
     #[cfg(all(feature = "sandbox-backend", target_os = "linux"))]
     #[tokio::test]
     async fn a_confined_stdio_mcp_server_works_without_unix_sockets() {
-        if !have_python3() {
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().canonicalize().unwrap();
         let confiner: Arc<dyn ExecutionConfiner> =
-            Arc::new(aivyx_sandbox::LandlockConfiner::new(&cwd, &[], &[], true));
-        let client = python_mcp_server("py");
+            Arc::new(aivyx_sandbox::LandlockConfiner::new(&cwd, &[own_program()], &[], true));
+        let client = stdio_mcp_server();
 
         client.ensure_started(&cwd, &confiner).await.unwrap();
         assert_eq!(std::fs::read_to_string(cwd.join("unix.txt")).unwrap(), "blocked");
@@ -427,19 +428,16 @@ for line in sys.stdin:
     #[cfg(all(feature = "sandbox-backend", target_os = "linux"))]
     #[tokio::test]
     async fn allow_unix_sockets_reaches_confined_mcp_servers() {
-        if !have_python3() {
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().canonicalize().unwrap();
         let confiner: Arc<dyn ExecutionConfiner> =
             Arc::new(aivyx_sandbox::LandlockConfiner::with_options(
                 &cwd,
-                &[],
+                &[own_program()],
                 &[],
                 aivyx_sandbox::ConfineOptions::new().allow_unix_sockets(true),
             ));
-        let client = python_mcp_server("py");
+        let client = stdio_mcp_server();
 
         client.ensure_started(&cwd, &confiner).await.unwrap();
         assert_eq!(std::fs::read_to_string(cwd.join("unix.txt")).unwrap(), "allowed");
