@@ -1,4 +1,5 @@
 use std::io::{self, Stdout};
+use std::sync::{Mutex, PoisonError};
 
 use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
 use crossterm::execute;
@@ -60,7 +61,9 @@ impl TerminalGuard {
             crossterm::cursor::MoveTo(0, 0)
         )?;
         let terminal = Terminal::new(CrosstermBackend::new(stdout))?;
-        install_panic_hook();
+        guard_panics(|| {
+            let _ = restore_terminal();
+        });
         Ok(Self { terminal })
     }
 
@@ -91,10 +94,29 @@ fn restore_terminal() -> io::Result<()> {
     Ok(())
 }
 
-fn install_panic_hook() {
+static BACKGROUND_PANICS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// What background threads said when they panicked, oldest first: for
+/// after the interface has closed.
+pub fn take_background_panics() -> Vec<String> {
+    std::mem::take(&mut *BACKGROUND_PANICS.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// Installs the panic hook, with `restore` to give the terminal back. Only
+/// a panic on the calling thread, which draws the interface, does that:
+/// tokio catches one in a task, and the interface goes on. Restoring the
+/// terminal under it would leave it drawing over the shell, with every key
+/// echoed.
+pub fn guard_panics(restore: impl Fn() + Send + Sync + 'static) {
+    let interface = std::thread::current().id();
     let original_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
-        let _ = restore_terminal();
-        original_hook(panic_info);
+        if std::thread::current().id() == interface {
+            restore();
+            original_hook(panic_info);
+        } else {
+            let mut panics = BACKGROUND_PANICS.lock().unwrap_or_else(PoisonError::into_inner);
+            panics.push(panic_info.to_string());
+        }
     }));
 }

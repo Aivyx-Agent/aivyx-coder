@@ -18,6 +18,7 @@
 - Aivyx PA's settings and data folders are denied by default, and so is the file `[backend] api_key_file` names.
 - A secret changed while the OS keyring was unavailable is the one used afterwards. The old value used to come back with the keyring.
 - `pack check` and `pack inspect` show control characters in a pack's file names and errors as escapes.
+- The list of changed files printed when you quit shows control characters in file names as escapes. A name chosen by the model could send commands to your terminal.
 
 ### Fixed
 
@@ -63,6 +64,16 @@
 - A reply ends when the server says so, not when it closes the connection, and warming up the KV cache no longer waits on a server that hung.
 - Embedded mistral.rs: engine errors are shown, and a call with unreadable arguments isn't run with empty ones.
 - An `AIVYX_DEBUG_LOG` file that can't be opened is noted in the log, and error answers are captured too.
+- If the agent crashes, the terminal says so and why, puts queued messages back in the box, and Ctrl+C quits. It used to say "working" forever, and Ctrl+C did nothing.
+- A crash in a background task no longer breaks the screen while the session goes on. What it said is printed after you quit.
+- Text typed during an `--auto` run stays in the box, with a note that the run takes no messages. It was shown as sent and lost.
+- A remark in the middle of a reply, such as "earlier conversation was truncated", no longer marks the reply as failed and the agent as idle while it goes on working.
+- A queued message no longer gets the ending or the change summary of the reply before it. Ctrl+P approves a plan only once the agent is done, and not one from before `/clear` or `/resume`; messages still queued then stay on screen.
+- Ctrl+C at an approval puts queued messages back in the box too. A second Ctrl+C says that `/quit` leaves at once.
+- A key pressed just after you answered in the editor no longer marks the strip as signed.
+- What a delegated agent did is on its strip once, not twice, and a long delegated job no longer slows the screen down.
+- A file that starts with "exit status: 1" is shown as read, not as failed.
+- An `--auto` run in the terminal ends with the same summary as a session: how to resume, and the files it changed. One stopped with Ctrl+C reads "stopped", not "failed".
 
 ## [2.6.0] - 2026-12-26
 

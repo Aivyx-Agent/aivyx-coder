@@ -7,7 +7,8 @@ aivyx-coder --auto "make the CSV parser handle quoted newlines"
 ```
 
 aivyx-coder works toward the goal without asking you. The terminal UI stays
-open so you can watch, and **Ctrl+C** stops it at any point. The run ends
+open so you can watch, but takes no messages, and **Ctrl+C** stops it at any
+point. The run ends
 when every task in its list is done, when its budget runs out, when three
 turns in a row fail (the model server is down, say, or rejects every
 request), or when you stop it. If the model works without a task list, it's asked to write one —

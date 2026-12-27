@@ -331,9 +331,12 @@ pub(crate) fn ending(call: Option<&ToolCall>, output: &ToolOutput) -> Ending {
         Err(_) => text.clone(),
     };
     // Commands report their exit status as the first line of a normal
-    // result; the model reads it there too.
+    // result; the model reads it there too. A file may start like that as
+    // well, so only what runs something is asked.
+    let runs = call.is_none_or(|c| matches!(kind_of(&c.name), Some(Kind::Run) | None));
     let code = text
         .strip_prefix("exit status: ")
+        .filter(|_| runs)
         .and_then(|t| t.split_whitespace().next())
         .and_then(|c| c.parse::<i32>().ok());
     let status = code.filter(|c| *c != 0).map(|c| format!("exit {c}"));

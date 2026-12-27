@@ -198,7 +198,7 @@ pub async fn run(
     }
 
     let background_cancellation = Arc::clone(&active_cancellation);
-    tokio::spawn(async move {
+    let mut agent_task = tokio::spawn(async move {
         if let Some(autonomous) = autonomous {
             // Autonomous mode drives itself; it never waits on input_rx.
             // Ctrl+C cancels the running turn through `background_cancellation`.
@@ -212,7 +212,9 @@ pub async fn run(
                 &mut |_| {},
             )
             .await;
-            agent.notify(end.notice);
+            for line in run_end_lines(end.outcome, end.notice) {
+                agent.notify(line);
+            }
         } else {
             while let Some(input) = input_rx.recv().await {
                 if aivyx_core::commands::parse_slash_command(&input, "/clear").is_some() {
@@ -270,6 +272,7 @@ pub async fn run(
     // polling them, or the loop redraws at 100% CPU until the user quits.
     let mut agent_events_open = true;
     let mut permissions_open = true;
+    let mut agent_task_open = true;
 
     'session: loop {
         guard.terminal().draw(|frame| app.render(frame))?;
@@ -298,11 +301,7 @@ pub async fn run(
                             let ctrl_c =
                                 key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL;
                             if ctrl_c {
-                                app.resolve_permission(UserResponse::Deny(None));
-                                if let Some(cancellation) = active_cancellation.lock().unwrap().as_ref() {
-                                    cancellation.cancel();
-                                    app.cancel_requested = true;
-                                }
+                                app.ctrl_c(&active_cancellation);
                             } else {
                                 app.approval_key(key.code, key.modifiers, now);
                             }
@@ -311,16 +310,8 @@ pub async fn run(
 
                         match (key.code, key.modifiers) {
                             (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
-                                let cancellation = active_cancellation.lock().unwrap().clone();
-                                match cancellation {
-                                    Some(cancellation) => {
-                                        cancellation.cancel();
-                                        app.cancel_requested = true;
-                                        // Stopping usually means rethinking: what
-                                        // was queued goes back to the box.
-                                        app.unqueue_all();
-                                    }
-                                    None => break 'session,
+                                if app.ctrl_c(&active_cancellation) {
+                                    break 'session;
                                 }
                                 continue;
                             }
@@ -363,8 +354,8 @@ pub async fn run(
                                             "Wait for the reply to finish (or press Ctrl+C) first."
                                                 .to_string(),
                                         );
-                                    } else if app.reject_input_after_autonomous_end() {
-                                        // Nothing reads `input_tx` any more.
+                                    } else if app.refuse_input(&text) {
+                                        // Nothing reads `input_tx`.
                                     } else if app.inputs_in_flight > 0 {
                                         // Sent when the reply in progress ends.
                                         app.queued.push_back(text);
@@ -448,14 +439,22 @@ pub async fn run(
                     }
                 }
             }
+            // It returns when an `--auto` run ends, which the closed event
+            // channel says; otherwise only by crashing.
+            ended = &mut agent_task, if agent_task_open => {
+                agent_task_open = false;
+                if let Err(err) = ended {
+                    if agent_events_open {
+                        agent_events_open = drain_agent_events(&mut app, &mut agent_events_rx);
+                    }
+                    *active_cancellation.lock().unwrap() = None;
+                    app.agent_crashed(&crash_text(err));
+                }
+            }
             Some(()) = input_done_rx.recv() => {
-                app.inputs_in_flight = app.inputs_in_flight.saturating_sub(1);
-                if app.inputs_in_flight == 0
-                    && let Some(next) = app.queued.pop_front()
-                {
-                    app.board.queue(&app.queued);
-                    app.push_user_message(next.clone());
-                    app.inputs_in_flight += 1;
+                let (open, next) = finish_input(&mut app, &mut agent_events_rx, agent_events_open);
+                agent_events_open = open;
+                if let Some(next) = next {
                     let _ = input_tx.send(next);
                 }
             }
@@ -493,6 +492,9 @@ pub async fn run(
     // Back on the normal screen, which the alternate one hid: what the
     // session left behind.
     drop(guard);
+    for panic in crate::terminal::take_background_panics() {
+        eprintln!("{panic}");
+    }
     if let Some(summary) = app.exit_summary() {
         println!("{summary}");
     }
@@ -519,6 +521,23 @@ async fn pressed<S: Stream + Unpin>(keys: &mut S) -> Option<Vec<S::Item>> {
     .await
 }
 
+/// What the screen is told when an autonomous run ends.
+fn run_end_lines(outcome: aivyx_core::autonomous::Outcome, notice: String) -> Vec<String> {
+    match outcome {
+        // Without the marker the notice would read as a failure.
+        aivyx_core::autonomous::Outcome::Cancelled => vec![CANCELLED_TURN_MARKER.into(), notice],
+        _ => vec![notice],
+    }
+}
+
+/// What the agent's task said when it panicked.
+fn crash_text(err: tokio::task::JoinError) -> String {
+    let text = err.to_string();
+    let Ok(payload) = err.try_into_panic() else { return text };
+    let said = payload.downcast_ref::<String>().cloned();
+    said.or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or(text)
+}
+
 /// Handles every agent event already queued, so the next frame shows them
 /// all. Drawing once per event (one per streamed token) let a long `--auto`
 /// run fall minutes behind a fast model, since a frame's cost grows with
@@ -535,6 +554,31 @@ fn drain_agent_events(app: &mut App, rx: &mut mpsc::UnboundedReceiver<AgentEvent
             }
         }
     }
+}
+
+/// The agent is done with an input: the next queued message, now on the
+/// line, to send. Also whether the event channel is still open. What the
+/// agent said about that input came on the event channel, and goes on its
+/// strip first: the next message's must not get the last one's ending.
+fn finish_input(
+    app: &mut App,
+    rx: &mut mpsc::UnboundedReceiver<AgentEvent>,
+    open: bool,
+) -> (bool, Option<String>) {
+    let open = open && drain_agent_events(app, rx);
+    app.inputs_in_flight = app.inputs_in_flight.saturating_sub(1);
+    if app.inputs_in_flight > 0 {
+        return (open, None);
+    }
+    // A turn that failed ends without `TurnComplete`.
+    app.end_of_reply();
+    let next = app.queued.pop_front();
+    if let Some(next) = &next {
+        app.board.queue(&app.queued);
+        app.push_user_message(next.clone());
+        app.inputs_in_flight += 1;
+    }
+    (open, next)
 }
 
 pub(crate) struct App {
@@ -640,6 +684,8 @@ pub(crate) struct App {
     /// status line must stop claiming it is running and typed text has
     /// nowhere to go. Set by `mark_autonomous_finished`.
     autonomous_finished: bool,
+    /// The agent's task is gone: nothing will answer any more.
+    crashed: bool,
     /// The project folder, for the "outside the project" note on approvals.
     project: Option<std::path::PathBuf>,
 }
@@ -689,6 +735,7 @@ impl App {
             setup: HelpSetup::default(),
             autonomous: false,
             autonomous_finished: false,
+            crashed: false,
             project: None,
         }
     }
@@ -708,18 +755,60 @@ impl App {
         self.board.finish();
     }
 
-    /// Called for Enter on non-empty text that no local command handled.
-    /// After an autonomous run has ended nothing reads the input channel,
-    /// so the text would be silently lost: say so instead and return `true`
-    /// (do not send). `false` means send as usual.
-    fn reject_input_after_autonomous_end(&mut self) -> bool {
-        if !self.autonomous_finished {
-            return false;
+    /// The agent is working on something, whatever the last event said:
+    /// an error is often a remark on a turn that goes on.
+    fn agent_busy(&self) -> bool {
+        self.inputs_in_flight > 0 || (self.autonomous && !self.autonomous_finished)
+    }
+
+    /// Ctrl+C: stops what runs. `true` when nothing does, so it quits.
+    fn ctrl_c(&mut self, active: &Mutex<Option<CancellationToken>>) -> bool {
+        let asked = self.approval.is_some();
+        self.resolve_permission(UserResponse::Deny(None));
+        let Some(cancellation) = active.lock().unwrap().clone() else {
+            return !asked;
+        };
+        let again = cancellation.is_cancelled();
+        cancellation.cancel();
+        self.cancel_requested = true;
+        // Stopping usually means rethinking: what was queued goes back to
+        // the box.
+        self.unqueue_all();
+        if again {
+            self.board.notice = Some("Still stopping. /quit leaves at once.".to_string());
         }
-        self.board.notice = Some(
+        false
+    }
+
+    /// The agent's task panicked: nothing that waits for it will ever end.
+    fn agent_crashed(&mut self, why: &str) {
+        self.crashed = true;
+        self.inputs_in_flight = 0;
+        self.resolve_permission(UserResponse::Deny(None));
+        self.unqueue_all();
+        if self.board.is_running() {
+            self.board.verdict(State::Failed, "crashed");
+        }
+        self.board.warn(&format!("aivyx-coder crashed: {why}"));
+        self.end_of_reply();
+    }
+
+    /// Called for Enter on non-empty text that no local command handled.
+    /// In an autonomous run, and after a crash, nothing reads the input
+    /// channel, so the text would be silently lost: it goes back in the box,
+    /// a notice says why, and this returns `true` (do not send).
+    fn refuse_input(&mut self, text: &str) -> bool {
+        let why = if self.crashed {
+            "the agent has stopped; quit (Ctrl+C) and start aivyx-coder again to keep working"
+        } else if self.autonomous_finished {
             "the autonomous run has ended; quit (Ctrl+C) and start aivyx-coder again to keep working"
-                .to_string(),
-        );
+        } else if self.autonomous {
+            "an autonomous run takes no messages; Ctrl+C stops it"
+        } else {
+            return false;
+        };
+        self.set_input(text);
+        self.board.notice = Some(why.to_string());
         true
     }
 
@@ -810,13 +899,17 @@ impl App {
             self.plan_presented || self.tasks.iter().any(|t| t.status == TaskStatus::Pending);
         self.plan_presented = false;
         self.toggle_plan_mode();
-        let turn_idle = !self.streaming_active;
+        // An autonomous run reads no messages, before or after its end.
+        let turn_idle =
+            !self.streaming_active && !self.agent_busy() && !self.autonomous && !self.crashed;
         let message = plan_approval_message(was_on, has_plan, turn_idle)?;
         self.push_user_message(message.to_string());
         Some(message.to_string())
     }
 
     fn resolve_permission(&mut self, response: UserResponse) {
+        // Answered in the editor since the last frame: too late to decide.
+        self.drop_stale_approval();
         let Some(approval) = self.approval.take() else {
             return;
         };
@@ -971,7 +1064,9 @@ impl App {
         }
         if !self.changed_files.is_empty() {
             const SHOWN: usize = 10;
-            let names: Vec<&str> = self.changed_files.iter().take(SHOWN).map(String::as_str).collect();
+            // Printed on the plain terminal, which obeys what a name holds.
+            let names: Vec<_> =
+                self.changed_files.iter().take(SHOWN).map(|f| aivyx_line::visible(f)).collect();
             let more = self.changed_files.len().saturating_sub(SHOWN);
             let more = if more > 0 { format!(" and {more} more") } else { String::new() };
             lines.push(format!("Files it changed: {}{more}", names.join(", ")));
@@ -1045,6 +1140,7 @@ impl App {
     /// needs to say before anything happens follow it: nothing waits for
     /// approval, and how to stop it.
     fn seed_autonomous_goal(&mut self, goal: String) {
+        self.sent_any = true;
         self.board.ask(&goal);
         self.board.add(Part::Note(
             "Autonomous run — edits and pre-approved commands are approved automatically."
@@ -1090,15 +1186,21 @@ impl App {
         self.context_usage = None;
         self.streaming_active = false;
         self.routed_model = None;
+        self.plan_presented = false;
+        self.file_calls.clear();
+        // Still waiting, and still to be sent.
+        self.board.queue(&self.queued);
     }
 
     /// The model did something: a real turn, and a busy one. The autonomous
     /// driver never calls `push_user_message`, the only other place that
-    /// sets `streaming_active`.
+    /// sets `streaming_active`. An error before this was a remark, not the
+    /// end.
     fn model_is_active(&mut self) {
         self.turn_had_model_activity = true;
-        if self.autonomous {
+        if self.agent_busy() {
             self.streaming_active = true;
+            self.board.goes_on();
         }
     }
 
@@ -1121,7 +1223,7 @@ impl App {
                 }
             }
             AgentEvent::ToolResult(result) => {
-                self.turn_had_model_activity = true;
+                self.model_is_active();
                 if let Some(files) = self.file_calls.remove(&result.call_id)
                     && matches!(result.output, ToolOutput::Ok(_))
                 {
@@ -1157,7 +1259,11 @@ impl App {
                     self.board.verdict(State::Failed, "");
                 }
                 self.board.warn(&message);
-                self.end_of_reply();
+                // While the agent is on it, `TurnComplete` or
+                // `finish_input` says when it ends.
+                if !self.agent_busy() {
+                    self.end_of_reply();
+                }
             }
             // Nothing failed: sending another message goes on from here.
             AgentEvent::TurnPaused(message) => {
@@ -1183,15 +1289,15 @@ impl App {
                 self.reset_conversation_display();
             }
             AgentEvent::CouncilNote(text) => {
-                self.turn_had_model_activity = true;
+                self.model_is_active();
                 self.board.add(Part::Voice("Council", text));
             }
             AgentEvent::ArchitectNote(text) => {
-                self.turn_had_model_activity = true;
+                self.model_is_active();
                 self.board.add(Part::Voice("Architect", text));
             }
             AgentEvent::SubAgentActivity(inner) => {
-                self.turn_had_model_activity = true;
+                self.model_is_active();
                 self.board.sub(&inner);
             }
             AgentEvent::ModelRouted { model, reason } => {
@@ -1234,7 +1340,9 @@ impl App {
     /// What the now line says when nothing waits.
     fn status(&self) -> String {
         let busy = self.streaming_active;
-        if self.autonomous_finished {
+        if self.crashed {
+            "the agent has stopped, Ctrl+C quits".into()
+        } else if self.autonomous_finished {
             "the autonomous run has finished, Ctrl+C quits".into()
         } else if self.plan_mode.active() {
             let stop = if busy { ", Ctrl+C stops" } else { ", Ctrl+P approves the plan" };

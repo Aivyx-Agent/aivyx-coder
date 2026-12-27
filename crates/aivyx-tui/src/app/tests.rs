@@ -1274,9 +1274,8 @@ fn an_autonomous_run_says_what_it_is_and_when_it_is_over() {
     say(&mut app, "round two");
     assert_eq!(strip(&mut app, "find the bug").state, State::Running);
 
-    assert!(!app.reject_input_after_autonomous_end(), "still running");
     app.mark_autonomous_finished();
-    assert!(app.reject_input_after_autonomous_end());
+    assert!(app.refuse_input("more"));
     let shown = screen(&mut app);
     assert!(shown.contains("the autonomous run has finished, Ctrl+C quits"), "{shown}");
     assert!(shown.contains("the autonomous run has ended; quit (Ctrl+C)"), "{shown}");
@@ -1286,7 +1285,7 @@ fn an_autonomous_run_says_what_it_is_and_when_it_is_over() {
 fn an_interactive_session_ignores_a_closed_event_channel() {
     let mut app = app();
     app.mark_autonomous_finished();
-    assert!(!app.autonomous_finished && !app.reject_input_after_autonomous_end());
+    assert!(!app.autonomous_finished && !app.refuse_input("more"));
 }
 
 #[test]
@@ -1354,4 +1353,223 @@ async fn keys_pressed_together_arrive_together_and_later_ones_wake_it() {
     let next = tokio::time::timeout(Duration::from_secs(5), pressed(&mut keys)).await;
     assert_eq!(next.expect("a later key wakes it"), Some(vec![3]));
     assert_eq!(pressed(&mut keys).await, None);
+}
+
+// ---- what the agent does, and what the screen says about it ----------------
+
+/// Interactive, with one message sent the way the loop sends it.
+fn asked(text: &str) -> App {
+    let mut app = app();
+    app.push_user_message(text.into());
+    app.inputs_in_flight = 1;
+    app
+}
+
+/// Several errors are remarks on a turn that goes on (the conversation was
+/// shortened, a verification failed).
+#[test]
+fn an_error_in_the_middle_of_a_reply_does_not_end_it() {
+    let mut app = asked("go");
+    app.handle_agent_event(AgentEvent::Error("earlier conversation was truncated".into()));
+    let shown = screen(&mut app);
+    assert!(shown.contains("working, Ctrl+C stops") && shown.contains("was truncated"), "{shown}");
+    assert_eq!(strip(&mut app, "go").state, State::Running);
+    say(&mut app, "still here");
+    app.handle_agent_event(AgentEvent::TurnComplete);
+    assert_eq!(strip(&mut app, "go").state, State::Done);
+}
+
+/// A turn that failed ends without `TurnComplete`.
+#[test]
+fn an_error_that_ends_the_turn_fails_the_strip() {
+    let mut app = asked("go");
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    tx.send(AgentEvent::Error("no model server".into())).unwrap();
+    assert_eq!(finish_input(&mut app, &mut rx, true), (true, None));
+    assert_eq!(strip(&mut app, "go").state, State::Failed);
+    assert!(screen(&mut app).contains("nothing needs you"));
+}
+
+/// The next queued message must not get the last reply's ending.
+#[test]
+fn a_queued_message_starts_after_everything_about_the_last_one() {
+    let mut app = asked("first");
+    say(&mut app, "partial");
+    app.queued.push_back("second".into());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    tx.send(AgentEvent::TurnComplete).unwrap();
+    tx.send(AgentEvent::Info("changed src/a.rs".into())).unwrap();
+    tx.send(AgentEvent::Error(CANCELLED_TURN_MARKER.into())).unwrap();
+    let (_, next) = finish_input(&mut app, &mut rx, true);
+    assert_eq!(next.as_deref(), Some("second"));
+    let first = strip(&mut app, "first");
+    assert!(first.status == "stopped" && text(&first).contains("changed src/a.rs"), "{first:?}");
+    assert_eq!(strip(&mut app, "second").state, State::Running);
+}
+
+#[test]
+fn approving_a_plan_waits_until_the_agent_is_done() {
+    let mut app = asked("plan it");
+    app.plan_mode.set_active(true);
+    say(&mut app, "Plan: 1. add subtract");
+    app.handle_agent_event(AgentEvent::TurnComplete);
+    assert_eq!(app.toggle_plan_mode_and_maybe_approve(), None, "the change summary is still to come");
+}
+
+#[test]
+fn ctrl_c_on_a_held_strip_gives_queued_messages_back_too() {
+    let mut app = asked("go");
+    app.queued.push_back("and then push".into());
+    let mut rx = hold(&mut app, shell("make"), None);
+    let active = Mutex::new(Some(CancellationToken::new()));
+    assert!(!app.ctrl_c(&active));
+    assert_eq!(rx.try_recv().unwrap(), UserResponse::Deny(None));
+    assert!(active.lock().unwrap().as_ref().unwrap().is_cancelled());
+    assert!(app.queued.is_empty());
+    assert_eq!(app.take_input(), "and then push");
+}
+
+#[test]
+fn a_second_ctrl_c_says_how_to_leave_at_once() {
+    let mut app = asked("go");
+    let active = Mutex::new(Some(CancellationToken::new()));
+    assert!(!app.ctrl_c(&active));
+    assert!(!screen(&mut app).contains("/quit"));
+    assert!(!app.ctrl_c(&active));
+    assert!(screen(&mut app).contains("/quit leaves at once"));
+    *active.lock().unwrap() = None;
+    assert!(app.ctrl_c(&active));
+}
+
+/// Nothing would ever answer: not a reply, not a queued message, not Ctrl+C.
+#[test]
+fn a_crashed_agent_is_said_and_can_be_left() {
+    let mut app = asked("go");
+    app.queued.push_back("next".into());
+    let _rx = hold(&mut app, shell("make"), None);
+    app.agent_crashed("index out of bounds");
+    let shown = screen(&mut app);
+    assert!(shown.contains("aivyx-coder crashed: index out of bounds"), "{shown}");
+    assert!(shown.contains("the agent has stopped, Ctrl+C quits"), "{shown}");
+    assert!(app.approval.is_none() && app.queued.is_empty());
+    assert_eq!(strip(&mut app, "go").state, State::Failed);
+    assert_eq!(app.take_input(), "next");
+    assert!(app.refuse_input("more"));
+    assert_eq!(app.take_input(), "more", "not lost");
+}
+
+#[test]
+fn an_autonomous_run_takes_no_messages_and_says_so() {
+    let mut app = app();
+    app.autonomous = true;
+    app.seed_autonomous_goal("goal".into());
+    say(&mut app, "round one");
+    assert!(app.refuse_input("also do this"));
+    assert_eq!(app.take_input(), "also do this", "not lost");
+    assert!(screen(&mut app).contains("takes no messages"));
+    // Nor a plan's approval, which would never arrive.
+    app.handle_agent_event(AgentEvent::TurnComplete);
+    app.plan_mode.set_active(true);
+    app.tasks = vec![task(1, "step one", TaskStatus::Pending)];
+    assert_eq!(app.toggle_plan_mode_and_maybe_approve(), None);
+}
+
+#[test]
+fn an_autonomous_run_ends_with_a_summary_too() {
+    let mut app = app();
+    app.autonomous = true;
+    app.sessions_saved = true;
+    app.seed_autonomous_goal("goal".into());
+    assert!(app.exit_summary().is_some_and(|s| s.contains("--resume")));
+}
+
+/// It is printed on the plain terminal, which obeys what it is sent.
+#[test]
+fn the_exit_summary_shows_control_characters_in_file_names() {
+    let mut app = app();
+    app.push_user_message("go".into());
+    call(&mut app, "1", "write_file", json!({ "path": "a\u{1b}]0;pwned\u{7}.rs" }));
+    result(&mut app, "1", ToolOutput::Ok("written".into()));
+    let summary = app.exit_summary().unwrap();
+    assert!(!summary.contains(['\u{1b}', '\u{7}']) && summary.contains("pwned"), "{summary:?}");
+}
+
+#[test]
+fn a_new_conversation_forgets_the_plan_and_keeps_the_queue_in_sight() {
+    let mut app = asked("plan it");
+    app.plan_mode.set_active(true);
+    say(&mut app, "Plan: 1. add subtract");
+    app.handle_agent_event(AgentEvent::TurnComplete);
+    app.queued.push_back("next".into());
+    app.board.queue(&app.queued);
+    app.handle_agent_event(AgentEvent::ConversationCleared);
+    assert_eq!(strip(&mut app, "next").state, State::Planned);
+    app.queued.clear();
+    app.inputs_in_flight = 0;
+    assert_eq!(app.toggle_plan_mode_and_maybe_approve(), None, "that plan is gone");
+}
+
+/// Answered in the editor a moment earlier: this key decided nothing.
+#[test]
+fn a_key_after_the_editor_answered_signs_nothing() {
+    let mut app = asked("go");
+    call(&mut app, "1", "run_shell", json!({ "command": "make" }));
+    let rx = hold(&mut app, shell("make"), Some("1"));
+    screen(&mut app);
+    drop(rx);
+    key(&mut app, 'y');
+    assert!(!strip(&mut app, "make").signed);
+}
+
+#[test]
+fn what_a_delegated_agent_did_is_on_its_strip_once() {
+    let mut app = asked("go");
+    call(&mut app, "1", "delegate_task", json!({ "task": "look at auth" }));
+    let said = AgentEvent::TextDelta("exploring the auth module".into());
+    app.handle_agent_event(AgentEvent::SubAgentActivity(Box::new(said)));
+    result(&mut app, "1", ToolOutput::Ok("auth is fine".into()));
+    let page = text(&strip(&mut app, "look at auth"));
+    assert_eq!(page.matches("exploring the auth module").count(), 1, "{page}");
+    assert!(page.contains("auth is fine"), "{page}");
+}
+
+/// A long delegated job streams thousands of pieces.
+#[test]
+fn a_delegated_agents_words_do_not_rebuild_the_page_each_time() {
+    let mut app = asked("go");
+    call(&mut app, "1", "delegate_task", json!({ "task": "look at auth" }));
+    let started = Instant::now();
+    for i in 0..20_000 {
+        let said = AgentEvent::TextDelta(format!("line {i}\n"));
+        app.handle_agent_event(AgentEvent::SubAgentActivity(Box::new(said)));
+    }
+    assert!(text(&strip(&mut app, "look at auth")).contains("line 19999"));
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+}
+
+#[test]
+fn a_file_that_starts_like_a_failed_command_was_still_read() {
+    let mut app = asked("go");
+    call(&mut app, "1", "read_file", json!({ "path": "build.log" }));
+    result(&mut app, "1", ToolOutput::Ok("exit status: 1\nboom".into()));
+    assert_eq!(strip(&mut app, "build.log").state, State::Done);
+}
+
+#[test]
+fn a_run_stopped_with_ctrl_c_is_stopped_not_failed() {
+    use aivyx_core::autonomous::Outcome;
+    for (outcome, state, status) in
+        [(Outcome::Cancelled, State::Done, "stopped"), (Outcome::Failed, State::Failed, "")]
+    {
+        let mut app = app();
+        app.autonomous = true;
+        app.seed_autonomous_goal("goal".into());
+        for line in run_end_lines(outcome, "autonomous run stopped: why".into()) {
+            app.handle_agent_event(AgentEvent::Error(line));
+        }
+        app.mark_autonomous_finished();
+        let s = strip(&mut app, "goal");
+        assert_eq!((s.state, s.status.as_str()), (state, status));
+        assert!(text(&s).contains("why"));
+    }
 }

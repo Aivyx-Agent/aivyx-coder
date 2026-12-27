@@ -72,6 +72,8 @@ struct Call {
     next: bool,
     /// What a delegated agent did.
     log: Vec<Part>,
+    /// Its page is behind the log. Laid out once a frame, not once a word.
+    log_dirty: bool,
 }
 
 /// A planned strip that stands for something the agent keeps a list of.
@@ -376,6 +378,13 @@ impl Board {
         }
     }
 
+    /// The reply in progress didn't end with the last error after all.
+    pub fn goes_on(&mut self) {
+        if let Some(turn) = self.turns.last_mut().filter(|t| t.running) {
+            turn.verdict = None;
+        }
+    }
+
     /// A warning also shows above the input box, where it can't be missed.
     pub fn warn(&mut self, text: &str) {
         if self.asked {
@@ -488,6 +497,7 @@ impl Board {
             started: Instant::now(),
             next,
             log: Vec::new(),
+            log_dirty: false,
         });
     }
 
@@ -533,12 +543,13 @@ impl Board {
                     (State::SentBack, _) => String::new(),
                     (_, status) => status.unwrap_or_default(),
                 };
-                for more in [log, end.page] {
-                    if !s.page.is_empty() && !more.is_empty() {
-                        s.page.push(PageLine::Text(String::new()));
-                    }
-                    s.page.extend(more);
+                if !log.is_empty() {
+                    s.page = log;
                 }
+                if !s.page.is_empty() && !end.page.is_empty() {
+                    s.page.push(PageLine::Text(String::new()));
+                }
+                s.page.extend(end.page);
             });
         }
         // The next call in the batch starts now.
@@ -587,8 +598,7 @@ impl Board {
         match running {
             Some(call) => {
                 append(&mut call.log, part);
-                let (id, lines) = (call.strip, page(&call.log, self.show_reasoning));
-                self.line.update(id, |s| s.page = lines);
+                call.log_dirty = true;
             }
             None => self.add(part),
         }
@@ -617,6 +627,7 @@ impl Board {
                         started: Instant::now(),
                         next: false,
                         log: Vec::new(),
+                        log_dirty: false,
                     });
                 }
                 id
@@ -827,6 +838,11 @@ impl Board {
             };
             self.line.update(turn.id, |s| (s.page, s.amount) = (lines, steps));
         }
+        for call in self.calls.iter_mut().filter(|c| c.log_dirty) {
+            call.log_dirty = false;
+            let lines = page(&call.log, show);
+            self.line.update(call.strip, |s| s.page = lines);
+        }
         if let Some(turn) = self.turns.last() {
             let empty = self.line.get(turn.id).is_none_or(|s| s.page.is_empty());
             self.line.rest_on((!empty).then_some(turn.id));
@@ -856,6 +872,7 @@ impl Board {
     pub fn toggle_reasoning(&mut self) {
         self.show_reasoning = !self.show_reasoning;
         self.turns.iter_mut().for_each(|t| t.dirty = true);
+        self.calls.iter_mut().filter(|c| !c.log.is_empty()).for_each(|c| c.log_dirty = true);
     }
 
     fn open_id(&self) -> Option<Id> {

@@ -55,7 +55,7 @@ on its strip, so nothing is lost.
 | Ctrl+Up / Ctrl+Down | Open the strip above or below at once |
 | PgUp / PgDn | Scroll the open strip a page |
 | Esc | Back to the newest strip. When already there, with nothing typed: take back the last queued message |
-| Ctrl+C | Stop the reply in progress; when idle, quit |
+| Ctrl+C | Stop the reply in progress; when idle, quit. If stopping takes long, `/quit` leaves at once |
 | Ctrl+P | Plan mode on or off ([Plan mode](04-plan-mode.md)) |
 | Ctrl+T | Show the model's reasoning in full, or fold it again (by default each block of reasoning is one line: how it starts and how many lines follow) |
 | `y` / `n` | On a yellow strip: sign it / send it back (Enter and Esc send it back too) |
