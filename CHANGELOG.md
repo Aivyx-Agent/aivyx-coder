@@ -12,6 +12,19 @@
 - The context size is also found on vLLM and SGLang, and on the llama-server
   behind `aivyx-broker`.
 
+### Fixed
+
+- A verification command that can't run (refused, not in `allowed_commands`, or
+  not installed) no longer counts as failing tests. `--auto` threw the edits
+  away for it after its retries. The edits stay now, marked as unverified, and
+  the message says why the command couldn't run.
+- `--auto` reports such a run as unverified in its stop notice and in the report
+  (`verification_error`), and `--headless` ends with code 1. It ended with 0
+  when no verification had failed.
+- `go_to_definition` and `find_references` say when rust-analyzer is still
+  indexing the project. They said that there was no definition or reference. An
+  answer they can't read is an error now, too.
+
 ## [2.6.1] - 2026-12-27
 
 ### Security

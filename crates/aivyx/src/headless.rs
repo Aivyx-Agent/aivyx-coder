@@ -34,7 +34,9 @@ impl PermissionPrompter for NoHumanPrompter {
 pub fn exit_code(end: &RunEnd) -> i32 {
     match end.outcome {
         Outcome::GoalAchieved
-            if end.last_verification_passed != Some(false) && end.final_checks_passed =>
+            if end.last_verification_passed != Some(false)
+                && !end.verification_could_not_run
+                && end.final_checks_passed =>
         {
             0
         }
@@ -223,6 +225,7 @@ mod tests {
             notice: String::new(),
             iterations: 1,
             last_verification_passed: verified,
+            verification_could_not_run: false,
             final_checks_passed: checks,
         }
     }
@@ -232,6 +235,9 @@ mod tests {
         assert_eq!(exit_code(&end(Outcome::GoalAchieved, Some(true), true)), 0);
         assert_eq!(exit_code(&end(Outcome::GoalAchieved, None, true)), 0, "verification never ran");
         assert_eq!(exit_code(&end(Outcome::GoalAchieved, Some(false), true)), 1);
+        let unverified =
+            RunEnd { verification_could_not_run: true, ..end(Outcome::GoalAchieved, None, true) };
+        assert_eq!(exit_code(&unverified), 1, "nobody checked the edits");
         assert_eq!(exit_code(&end(Outcome::GoalAchieved, Some(true), false)), 1, "a final check failed");
         assert_eq!(exit_code(&end(Outcome::BudgetExhausted, None, true)), 2);
         assert_eq!(exit_code(&end(Outcome::Failed, None, true)), 3);

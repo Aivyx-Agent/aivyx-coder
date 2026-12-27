@@ -56,7 +56,7 @@ pub use path_resolve::{missing_leading_slash, resolve};
 pub use process::{
     CommandSpec, ParentDeathGuard, ProcessGroup, SANDBOX_DENIAL_NOTE, SANDBOX_FAILURE_NOTE,
     die_with_parent, kill_all_process_groups, kill_process_group, mentions_permission_error,
-    OutputScrub, output_in_group, run, run_noting_sandbox, sandbox_note,
+    OutputScrub, output_in_group, run, run_noting_sandbox, sandbox_note, timed_out,
 };
 pub use tools::{
     CoderTextCompleter, DeleteFileTool, EditFileTool, FieldNotesProposeTool, FieldNotesReadTool,

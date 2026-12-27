@@ -3175,6 +3175,24 @@ fn error_events(rx: &mut tokio::sync::mpsc::UnboundedReceiver<AgentEvent>) -> Ve
         .collect()
 }
 
+/// A verification that can't start says nothing about the edits: they stay,
+/// nothing is retried, and nobody is told that it failed.
+#[tokio::test]
+async fn a_verification_that_cannot_run_is_not_a_failed_one() {
+    let dir = tempfile::tempdir().unwrap();
+    init_git_repo(dir.path()).await;
+    let (mut agent, mut rx) = progress_check_agent(dir.path(), "kept.txt").await;
+    agent.set_verification("no-such-command".to_string(), 3);
+    agent.run_turn("go".into(), dir.path(), CancellationToken::new()).await.unwrap();
+    assert!(dir.path().join("kept.txt").exists(), "the edits were discarded");
+    assert_eq!(agent.last_verification_passed(), None);
+    assert!(agent.verification_error().is_some());
+    assert!(agent.edited_since_verification());
+    let errors = error_events(&mut rx);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("couldn't run"), "{errors:?}");
+}
+
 /// Live finding (2026-10-21, just bug hunt in Docker): the model fixed all
 /// three planted bugs and rightly left alone a test that fails only in the
 /// sandbox; `--auto` discarded every fix because verification still failed.
@@ -5846,7 +5864,7 @@ async fn run_scoped_verification_reports_pass_and_records_history() {
         .run_scoped_verification(scoped, &[], dir.path(), &CancellationToken::new())
         .await;
 
-    assert!(passed);
+    assert_eq!(passed, Verified::Passed);
     assert_eq!(
         auto_verify_calls(&agent.history),
         1,
@@ -5873,7 +5891,7 @@ async fn run_scoped_verification_reports_failure_for_a_nonzero_exit() {
         .run_scoped_verification(scoped, &[], dir.path(), &CancellationToken::new())
         .await;
 
-    assert!(!passed);
+    assert_eq!(passed, Verified::Failed);
 }
 
 /// The scoped run is confined like `run_command`, so its failures get the
@@ -5904,7 +5922,7 @@ async fn a_sandboxed_scoped_verification_failure_gets_the_sandbox_note() {
         .run_scoped_verification(scoped, &[], &cwd, &CancellationToken::new())
         .await;
 
-    assert!(!passed);
+    assert_eq!(passed, Verified::Failed);
     let text = auto_verify_result_texts(&agent.history).last().cloned().unwrap();
     assert!(text.ends_with(aivyx_tools::SANDBOX_FAILURE_NOTE), "{text}");
 }
@@ -5939,7 +5957,7 @@ async fn run_scoped_verification_substitutes_touched_paths_into_argv() {
         .await;
 
     assert!(
-        passed,
+        passed == Verified::Passed,
         "the substituted path must resolve to a real file relative to cwd"
     );
 }
@@ -6521,7 +6539,7 @@ async fn run_verification_attempt_falls_back_to_full_only_when_no_paths_are_touc
         .await;
 
     assert!(
-        passed,
+        passed == Verified::Passed,
         "with no touched paths, only the (passing) full command should run"
     );
     assert!(

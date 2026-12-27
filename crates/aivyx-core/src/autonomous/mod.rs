@@ -184,10 +184,17 @@ fn write_report(path: &std::path::Path, json: &str) -> std::io::Result<()> {
 /// model decides the goal is achieved (its tasks are all done), not the
 /// tests, so a run can end that way with verification still failing --
 /// which the notice then says rather than reading as plain success.
-fn goal_achieved_notice(iterations_used: u32, last_verification_passed: Option<bool>) -> String {
+/// The same goes for one that couldn't run (`could_not_run`).
+fn goal_achieved_notice(
+    iterations_used: u32,
+    last_verification_passed: Option<bool>,
+    could_not_run: bool,
+) -> String {
     let notice =
         format!("autonomous run stopped: goal achieved after {iterations_used} iteration(s)");
-    if last_verification_passed == Some(false) {
+    if could_not_run {
+        format!("{notice} -- but verification couldn't run, so nobody checked the result")
+    } else if last_verification_passed == Some(false) {
         format!(
             "{notice} -- but the last verification run failed, so check the result before \
              relying on it"
@@ -268,6 +275,8 @@ pub struct RunEnd {
     pub notice: String,
     pub iterations: u32,
     pub last_verification_passed: Option<bool>,
+    /// The last verification couldn't run, so the edits are unverified.
+    pub verification_could_not_run: bool,
     /// Whether every `[verification] final_checks` command passed (`true`
     /// when none ran).
     pub final_checks_passed: bool,
@@ -308,7 +317,11 @@ pub async fn drive(
     agent.set_autonomous_goal(run.goal.clone());
     let (outcome, notice) = loop {
         let Some(message) = next_message.take() else {
-            let notice = goal_achieved_notice(iterations_used, agent.last_verification_passed());
+            let notice = goal_achieved_notice(
+                iterations_used,
+                agent.last_verification_passed(),
+                agent.verification_error().is_some(),
+            );
             break (Outcome::GoalAchieved, notice);
         };
         if stop.is_cancelled() {
@@ -445,6 +458,7 @@ async fn finish(
         verification: agent
             .verification_command()
             .map(|name| (name.to_string(), agent.last_verification_passed())),
+        verification_error: agent.verification_error().map(str::to_string),
         edited_after_verification: agent.edited_since_verification(),
         ..Default::default()
     };
@@ -488,6 +502,7 @@ async fn finish(
             iterations,
             duration_secs: started.elapsed().as_secs(),
             last_verification_passed: agent.last_verification_passed(),
+            verification_error: facts.verification_error.as_deref(),
             edited_after_verification: facts.edited_after_verification,
             final_checks: &facts.final_checks,
             changed_files: facts.changed.as_deref().unwrap_or_default(),
@@ -509,6 +524,7 @@ async fn finish(
         notice,
         iterations,
         last_verification_passed: agent.last_verification_passed(),
+        verification_could_not_run: facts.verification_error.is_some(),
         final_checks_passed: facts.final_checks.iter().all(|check| check.passed),
     }
 }

@@ -266,6 +266,30 @@ fn state_fingerprint(state: &SessionState) -> u64 {
     session::fnv1a(&serde_json::to_vec(&state).unwrap_or_default())
 }
 
+/// How a verification run went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Verified {
+    Passed,
+    Failed,
+    /// It was denied, isn't configured or didn't start: nothing is known
+    /// about the edits.
+    CouldNotRun(String),
+}
+
+impl Verified {
+    /// Reads a command's result. One stopped by its time limit did run.
+    fn of(passed: bool, output: &ToolOutput) -> Self {
+        match output {
+            _ if passed => Verified::Passed,
+            ToolOutput::Error(text) if !aivyx_tools::timed_out(text) => {
+                Verified::CouldNotRun(text.clone())
+            }
+            ToolOutput::Denied(why) => Verified::CouldNotRun(format!("it was denied ({why})")),
+            _ => Verified::Failed,
+        }
+    }
+}
+
 pub struct Agent {
     llm: std::sync::Arc<dyn LlmBackend>,
     /// Whether `llm` takes images, asked once (`LlmBackend::sees_images`).
@@ -606,10 +630,12 @@ pub struct Agent {
     last_test_passed: Option<bool>,
     /// The outcome of the most recent automatic verification attempt
     /// (`run_verification_attempt`): `Some(false)` if it failed, `None` if
-    /// none has run in this conversation. Lets `--auto` say so when the
+    /// none has run in this conversation or the last couldn't. Lets `--auto` say so when the
     /// model calls the goal achieved while the tests still fail. Reset
     /// with `last_test_passed`.
     last_verification_passed: Option<bool>,
+    /// See `verification_error()`.
+    verification_error: Option<String>,
     /// The worktree snapshot taken when an autonomous run started
     /// (`mark_run_start`), for `changed_since_run_start`.
     run_start_oid: Option<String>,
@@ -730,6 +756,7 @@ impl Agent {
             test_timeout: test_command::TEST_TIMEOUT,
             last_test_passed: None,
             last_verification_passed: None,
+            verification_error: None,
             run_start_oid: None,
             usage: crate::run_facts::UsageTotals::default(),
             run_start_checkpoints: (0, 0),
@@ -895,6 +922,7 @@ impl Agent {
         self.pending_notes.clear();
         self.last_test_passed = None;
         self.last_verification_passed = None;
+        self.verification_error = None;
         self.emit(AgentEvent::ConversationCleared);
         self.history_truncated = false;
         self.written_this_session.clear();
@@ -1073,6 +1101,13 @@ impl Agent {
     /// see the `last_verification_passed` field's doc comment.
     pub fn last_verification_passed(&self) -> Option<bool> {
         self.last_verification_passed
+    }
+
+    /// Why the last verification couldn't run (its command is denied,
+    /// unknown or doesn't start), if it couldn't: `last_verification_passed`
+    /// is `None` then, and the edits are still unverified.
+    pub fn verification_error(&self) -> Option<&str> {
+        self.verification_error.as_deref()
     }
 
     /// Whether a file edit succeeded after the last verification run, so
@@ -2021,6 +2056,7 @@ impl Agent {
         self.pending_notes.clear();
         self.last_test_passed = None;
         self.last_verification_passed = None;
+        self.verification_error = None;
 
         let specialist_sessions = state.specialist_sessions.clone();
         let plan_mode_active = state.plan_mode_active;
@@ -2641,14 +2677,14 @@ impl Agent {
     /// requires every `Role::Tool` result to correspond to a preceding
     /// assistant `tool_calls` entry — the same reason prompted-mode
     /// SEARCH/REPLACE blocks get synthesized into real calls), then the
-    /// dispatched result. Returns whether the command reported success.
+    /// dispatched result.
     /// See ROADMAP.md Phase 12 Part B.
     async fn run_auto_verification(
         &mut self,
         command_name: &str,
         cwd: &Path,
         cancellation: &CancellationToken,
-    ) -> bool {
+    ) -> Verified {
         self.synthetic_seq += 1;
         let call = ToolCall {
             id: ToolCallId(format!("auto-verify-{}", self.synthetic_seq)),
@@ -2724,8 +2760,9 @@ impl Agent {
             self.last_full_verification_output = Some(current_text);
         }
 
+        let verified = Verified::of(passed, &result.output);
         self.record_tool_result(result, &source);
-        passed
+        verified
     }
 
     /// Runs the scoped verification command directly — sandboxed via the
@@ -2746,7 +2783,7 @@ impl Agent {
         touched_paths: &[PathBuf],
         cwd: &Path,
         cancellation: &CancellationToken,
-    ) -> bool {
+    ) -> Verified {
         let args = substitute_touched_paths(&scoped.spec.args, touched_paths, cwd);
 
         self.synthetic_seq += 1;
@@ -2812,8 +2849,9 @@ impl Agent {
         }
 
         let source = format!("{} (scoped)", scoped.spec.name);
+        let verified = Verified::of(passed, &result.output);
         self.record_tool_result(result, &source);
-        passed
+        verified
     }
 
     /// One retry-budget attempt: if a scoped command is configured and at
@@ -2824,7 +2862,8 @@ impl Agent {
     /// completeness guarantee this feature had before scoping existed. If
     /// the scoped run fails, the full command is skipped entirely for
     /// this iteration (that's the whole point of scoping: avoiding its
-    /// cost when it wouldn't change the outcome). Exactly one
+    /// cost when it wouldn't change the outcome). One that can't run says
+    /// nothing, so the full command still does. Exactly one
     /// `verify_retries` slot is consumed per call to this method by its
     /// caller, regardless of whether it runs one command or two.
     async fn run_verification_attempt(
@@ -2832,20 +2871,24 @@ impl Agent {
         verification: &VerificationConfig,
         cwd: &Path,
         cancellation: &CancellationToken,
-    ) -> bool {
+    ) -> Verified {
         let changed = std::mem::take(&mut self.changed_since_verification);
         let unchanged = std::mem::take(&mut self.last_verification_unchanged);
-        let passed = self.run_verification_commands(verification, cwd, cancellation).await;
-        if !passed && cancellation.is_cancelled() {
+        let verified = self.run_verification_commands(verification, cwd, cancellation).await;
+        if verified != Verified::Passed && cancellation.is_cancelled() {
             // Stopped, not failed: nothing was learned, so the edits still
             // need this run and it uses up no retry.
             self.changed_since_verification = changed;
             self.last_verification_unchanged = unchanged;
             self.verify_retries = self.verify_retries.saturating_sub(1);
-            return false;
+            return Verified::Failed;
         }
-        self.last_verification_passed = Some(passed);
-        passed
+        (self.last_verification_passed, self.verification_error) = match &verified {
+            Verified::Passed => (Some(true), None),
+            Verified::Failed => (Some(false), None),
+            Verified::CouldNotRun(why) => (None, Some(why.clone())),
+        };
+        verified
     }
 
     /// `run_verification_attempt`'s commands: the scoped one first, when
@@ -2855,16 +2898,16 @@ impl Agent {
         verification: &VerificationConfig,
         cwd: &Path,
         cancellation: &CancellationToken,
-    ) -> bool {
+    ) -> Verified {
         if let Some(scoped) = verification.scoped.clone()
             && !self.verification_touched_paths.is_empty()
         {
             let touched = self.verification_touched_paths.clone();
-            let scoped_passed = self
+            let verified = self
                 .run_scoped_verification(scoped, &touched, cwd, cancellation)
                 .await;
-            if !scoped_passed {
-                return false;
+            if verified == Verified::Failed {
+                return verified;
             }
         }
         self.run_auto_verification(&verification.command_name, cwd, cancellation)
@@ -3927,10 +3970,23 @@ impl Agent {
                     let can_rerun = self.verify_retries == 0 || self.changed_since_verification;
                     if can_rerun && self.verify_retries < verification.max_retries {
                         self.verify_retries += 1;
-                        let passed = self
+                        let verified = self
                             .run_verification_attempt(&verification, cwd, &cancellation)
                             .await;
-                        if passed {
+                        if let Verified::CouldNotRun(why) = &verified {
+                            // Nothing was learned about the edits: they
+                            // stay, still unverified, and trying again now
+                            // would end the same way.
+                            self.verify_retries = 0;
+                            self.emit(AgentEvent::Error(format!(
+                                "verification (`{}`) couldn't run: {why} — the edits are kept, \
+                                 unverified",
+                                verification.command_name
+                            )));
+                            self.emit(AgentEvent::TurnComplete);
+                            return Ok(());
+                        }
+                        if verified == Verified::Passed {
                             self.unverified_edits = false;
                             self.verify_retries = 0;
                             self.pre_experiment_ref = None;

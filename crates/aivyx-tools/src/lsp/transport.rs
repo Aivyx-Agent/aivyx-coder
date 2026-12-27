@@ -132,6 +132,21 @@ impl Connection {
         }
     }
 
+    /// Whether the server says it is still loading or indexing the project,
+    /// so that what it doesn't find may be there.
+    pub(crate) fn is_busy(&self) -> bool {
+        match self.status.load(Ordering::Relaxed) {
+            STATUS_QUIESCENT => false,
+            STATUS_BUSY => true,
+            _ => self.open_progress_tokens.load(Ordering::Relaxed) > 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_busy_for_test(&self) {
+        self.status.store(STATUS_BUSY, Ordering::Relaxed);
+    }
+
     pub(crate) async fn request(&self, method: &str, params: Value) -> Result<Value, ToolError> {
         // "The content changed" and "the server gave this one up": both
         // mean ask again, which a fresh edit or a build going on causes.

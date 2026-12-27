@@ -262,8 +262,7 @@ impl LspClient {
             "position": { "line": line.saturating_sub(1), "character": column.saturating_sub(1) },
         });
         let result = self.request("textDocument/definition", params).await?;
-        let locations = parse_locations(&result);
-        format_locations(cwd, &locations, "no definition found").await
+        self.report(cwd, &result, "definition").await
     }
 
     /// Finds every reference to the symbol at `path:line:column`
@@ -289,8 +288,36 @@ impl LspClient {
             "context": { "includeDeclaration": true },
         });
         let result = self.request("textDocument/references", params).await?;
-        let locations = parse_locations(&result);
-        format_locations(cwd, &locations, "no references found").await
+        self.report(cwd, &result, "references").await
+    }
+
+    /// The model's answer for `result`: a server still indexing hasn't seen
+    /// everything, so it can't say that there is nothing.
+    async fn report(
+        &self,
+        cwd: &Path,
+        result: &serde_json::Value,
+        what: &str,
+    ) -> Result<String, ToolError> {
+        let locations = parse_locations(result)?;
+        let busy = self.state.lock().await.as_ref().is_some_and(|s| s.connection.is_busy());
+        if locations.is_empty() {
+            return Ok(if busy {
+                format!(
+                    "couldn't tell: rust-analyzer is still indexing the project and has found no \
+                     {what} so far; ask again in a while, or use grep"
+                )
+            } else {
+                format!("no {what} found")
+            });
+        }
+        let mut found = format_locations(cwd, &locations).await?;
+        if busy {
+            found.push_str(
+                "\n(rust-analyzer is still indexing the project: some may be missing)",
+            );
+        }
+        Ok(found)
     }
 
     /// Sends `request`, bounded by `self.timeout` — cold `rust-analyzer`
@@ -417,26 +444,21 @@ async fn initialize(
     Ok(())
 }
 
-fn parse_locations(result: &serde_json::Value) -> Vec<protocol::Location> {
+fn parse_locations(result: &serde_json::Value) -> Result<Vec<protocol::Location>, ToolError> {
     match result {
-        serde_json::Value::Array(_) => {
-            serde_json::from_value::<Vec<protocol::Location>>(result.clone()).unwrap_or_default()
-        }
-        serde_json::Value::Object(_) => serde_json::from_value::<protocol::Location>(result.clone())
-            .map(|loc| vec![loc])
-            .unwrap_or_default(),
-        _ => Vec::new(), // null, or an unexpected shape
+        serde_json::Value::Null => Ok(Vec::new()),
+        serde_json::Value::Array(_) => serde_json::from_value(result.clone()),
+        _ => serde_json::from_value(result.clone()).map(|location| vec![location]),
     }
+    .map_err(|err| {
+        ToolError::ExecutionFailed(format!("rust-analyzer's answer couldn't be read: {err}"))
+    })
 }
 
 async fn format_locations(
     cwd: &Path,
     locations: &[protocol::Location],
-    empty_message: &str,
 ) -> Result<String, ToolError> {
-    if locations.is_empty() {
-        return Ok(empty_message.to_string());
-    }
     const MAX_SHOWN: usize = 200;
     let mut lines = Vec::new();
     let mut files: HashMap<PathBuf, Vec<String>> = HashMap::new();
@@ -779,6 +801,36 @@ mod tests {
 
         assert_eq!(result, "no references found");
         server.await.unwrap();
+    }
+
+    /// Before the project is indexed, "found nothing" is no answer.
+    #[tokio::test]
+    async fn an_answer_from_a_server_still_indexing_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "fn a() {}\n").unwrap();
+        let confiner: Arc<dyn ExecutionConfiner> = Arc::new(NoopConfiner);
+        let uri = path_to_uri(&dir.path().join("a.rs"));
+        let at = serde_json::json!({ "line": 0, "character": 3 });
+        let found = serde_json::json!([{ "uri": uri, "range": { "start": at, "end": at } }]);
+        for (answer, expected) in [(serde_json::Value::Null, "couldn't tell"), (found, "may be missing")] {
+            let (client, _) =
+                recording_client(move |_| serde_json::json!({ "result": answer })).await;
+            client.state.lock().await.as_ref().unwrap().connection.set_busy_for_test();
+            let out = client.find_references(dir.path(), &confiner, "a.rs", 1, 4).await.unwrap();
+            assert!(out.contains(expected) && out.contains("indexing"), "{out}");
+            assert!(!out.contains("no references found"), "{out}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_cant_be_read_is_not_nothing_found() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "fn a() {}\n").unwrap();
+        let confiner: Arc<dyn ExecutionConfiner> = Arc::new(NoopConfiner);
+        let (client, _) =
+            recording_client(|_| serde_json::json!({ "result": [{ "targetUri": "file:///a.rs" }] })).await;
+        let err = client.go_to_definition(dir.path(), &confiner, "a.rs", 1, 4).await.unwrap_err();
+        assert!(err.to_string().contains("couldn't be read"), "{err}");
     }
 
     #[tokio::test]

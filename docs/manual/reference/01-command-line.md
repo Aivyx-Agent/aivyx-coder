@@ -97,6 +97,8 @@ aivyx-coder checked itself to this file as JSON:
 - the last verification result, and `edited_after_verification`: whether
   files were edited after that run (a run cut off mid-turn), so the result
   doesn't cover them;
+- `verification_error`: why the last verification couldn't run (its command
+  is refused, unknown or doesn't start), otherwise `null`;
 - the `[verification] final_checks` results with their warning counts;
 - every file the run changed, marking any in `read_only_paths`, and
   `read_only_touched`, the read-only files that changed anyway;
@@ -132,7 +134,7 @@ redirecting the output is enough.
   | Code | Meaning |
   |---|---|
   | 0 | goal achieved, the last verification passed (or never ran), and every final check passed |
-  | 1 | goal achieved, but the last verification or a final check failed |
+  | 1 | goal achieved, but the last verification failed or couldn't run, or a final check failed |
   | 2 | the `[autonomous]` budget ran out |
   | 3 | turns kept failing (for example, the model server is down), or an error stopped the run from starting (for example, a config error) |
   | 4 | possible prompt injection detected |

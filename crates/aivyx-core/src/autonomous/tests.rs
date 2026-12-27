@@ -284,14 +284,16 @@ fn the_report_file_is_private() {
 #[test]
 fn goal_achieved_notice_reports_iterations() {
     for verified in [None, Some(true)] {
-        let message = goal_achieved_notice(4, verified);
+        let message = goal_achieved_notice(4, verified, false);
         assert_eq!(message, "autonomous run stopped: goal achieved after 4 iteration(s)");
     }
 }
 
 #[test]
 fn goal_achieved_notice_says_when_the_last_verification_failed() {
-    let message = goal_achieved_notice(2, Some(false));
+    let message = goal_achieved_notice(3, None, true);
+    assert!(message.contains("verification couldn't run"), "{message}");
+    let message = goal_achieved_notice(2, Some(false), false);
     assert!(message.starts_with("autonomous run stopped: goal achieved after 2"), "{message}");
     assert!(message.contains("the last verification run failed"), "{message}");
 }

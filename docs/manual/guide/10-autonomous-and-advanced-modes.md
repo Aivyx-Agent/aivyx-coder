@@ -28,7 +28,9 @@ run that exits cleanly without running any tests (`cargo test` reporting
 `--passWithNoTests`) doesn't count as a pass: the model is told it verified
 nothing and must write tests. When a batch of edits keeps failing verification, it **rewinds** to the checkpoint
 from before that batch, throws the failed attempt away, and carries on with
-the remaining budget.
+the remaining budget. A verification command that can't run (it's refused, or
+not installed) says nothing about the edits, so they stay, marked as
+unverified.
 
 A batch that made things better is kept, though. Before rewinding, it runs
 the test command on the edited files and again on the checkpoint, then

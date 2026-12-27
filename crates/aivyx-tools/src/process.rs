@@ -104,6 +104,14 @@ fn take_drained(drain: &mut Drain) -> (Vec<u8>, usize) {
     std::pin::Pin::new(drain).take_output().and_then(Result::ok).unwrap_or_default()
 }
 
+const TIMED_OUT: &str = "command timed out after";
+
+/// Whether a command's error says that it ran out of time, rather than that
+/// it never ran.
+pub fn timed_out(error: &str) -> bool {
+    error.contains(TIMED_OUT)
+}
+
 /// The error a timed-out command gives the model: the timeout, then the
 /// tail of what it printed until it was killed, in `format_output`'s
 /// layout. A hang usually names itself there (cargo's `test … has been
@@ -113,7 +121,7 @@ fn timed_out_message(
     stdout: (Vec<u8>, usize),
     stderr: (Vec<u8>, usize),
 ) -> String {
-    let lead = format!("command timed out after {:.0}s and was killed", timeout.as_secs_f64());
+    let lead = format!("{TIMED_OUT} {:.0}s and was killed", timeout.as_secs_f64());
     if stdout.1 == 0 && stderr.1 == 0 {
         return format!("{lead}; it printed nothing before then.");
     }

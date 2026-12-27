@@ -60,6 +60,8 @@ pub struct RunFacts {
     /// The `[verification] command` and whether its last run passed
     /// (`None` when it never ran).
     pub verification: Option<(String, Option<bool>)>,
+    /// Why the last verification couldn't run (`Agent::verification_error`).
+    pub verification_error: Option<String>,
     /// Files were edited after the last verification run, so its result
     /// doesn't cover them (`Agent::edited_since_verification`) — a run
     /// cut off mid-turn by its budget or a signal. Live finding
@@ -110,6 +112,8 @@ pub struct RunReport<'a> {
     pub iterations: u32,
     pub duration_secs: u64,
     pub last_verification_passed: Option<bool>,
+    /// See `RunFacts::verification_error`.
+    pub verification_error: Option<&'a str>,
     /// See `RunFacts::edited_after_verification`.
     pub edited_after_verification: bool,
     pub final_checks: &'a [FinalCheck],
@@ -162,6 +166,7 @@ struct ReportJson<'a> {
     iterations: u32,
     duration_secs: u64,
     last_verification_passed: Option<bool>,
+    verification_error: Option<&'a str>,
     edited_after_verification: bool,
     final_checks: &'a [FinalCheck],
     changed_files: &'a [ChangedFile],
@@ -219,7 +224,12 @@ impl RunFacts {
     /// final checks, changed files, read-only files changed.
     pub fn notice_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
-        if let Some((name, passed)) = &self.verification {
+        if let (Some((name, _)), Some(why)) = (&self.verification, &self.verification_error) {
+            let why = why.lines().next().unwrap_or_default();
+            lines.push(format!(
+                "verification: `{name}` couldn't run ({why}), so the edits are unverified"
+            ));
+        } else if let Some((name, passed)) = &self.verification {
             let verdict = match passed {
                 Some(true) if self.edited_after_verification => {
                     "passed, but files were edited after its last run and those edits were never \
@@ -281,6 +291,7 @@ impl RunReport<'_> {
             iterations: self.iterations,
             duration_secs: self.duration_secs,
             last_verification_passed: self.last_verification_passed,
+            verification_error: self.verification_error,
             edited_after_verification: self.edited_after_verification,
             final_checks: self.final_checks,
             changed_files: self.changed_files,
@@ -335,7 +346,7 @@ mod tests {
                 file("data/airports.csv", "modified", 1, 1, true),
                 file("src/db.rs", "added", 300, 0, false),
             ]),
-            edited_after_verification: false,
+            ..RunFacts::default()
         };
         assert_eq!(
             facts.notice_lines(),
@@ -370,6 +381,16 @@ mod tests {
             ["verification: `test` failed, and files were edited after its last run without \
               being verified"]
         );
+        let broken = RunFacts {
+            verification: Some(("test".into(), None)),
+            verification_error: Some("failed to start command: no such file\nmore".into()),
+            ..RunFacts::default()
+        };
+        assert_eq!(
+            broken.notice_lines(),
+            ["verification: `test` couldn't run (failed to start command: no such file), so the \
+              edits are unverified"]
+        );
         // Never run: the existing wording already says nothing was verified.
         let never = RunFacts { verification: Some(("test".into(), None)), ..failed };
         assert!(never.notice_lines()[0].contains("was not run by automatic verification"));
@@ -383,7 +404,7 @@ mod tests {
             verification: Some(("test".into(), None)),
             final_checks: vec![],
             changed: Some(many),
-            edited_after_verification: false,
+            ..RunFacts::default()
         };
         assert_eq!(
             facts.notice_lines(),
@@ -422,6 +443,7 @@ mod tests {
             iterations: 5,
             duration_secs: 1200,
             last_verification_passed: Some(true),
+            verification_error: Some("it didn't start"),
             edited_after_verification: true,
             final_checks: &checks,
             changed_files: &files,
@@ -457,6 +479,7 @@ mod tests {
         assert_eq!(json["changed_files"][0]["status"], "modified");
         assert_eq!(json["changed_files"][0]["read_only"], false);
         assert_eq!(json["last_verification_passed"], true);
+        assert_eq!(json["verification_error"], "it didn't start");
         assert_eq!(json["edited_after_verification"], true);
         assert_eq!(json["model"], "Qwen3.8-27B");
         assert_eq!(json["base_url"], "http://llama:8080/v1");
