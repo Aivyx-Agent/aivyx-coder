@@ -56,7 +56,7 @@ pub fn scoped_gate_and_confiner(
     cwd: &Path,
 ) -> (Arc<dyn PermissionGate>, Arc<dyn ExecutionConfiner>) {
     let mut deny_paths = ingredients.base_deny_paths.clone();
-    for resolved in resolve_tilde_paths(&member.extra_deny_paths) {
+    for resolved in extra_deny_paths(member, cwd) {
         if !deny_paths.contains(&resolved) {
             deny_paths.push(resolved);
         }
@@ -89,39 +89,44 @@ pub fn scoped_gate_and_confiner(
 pub fn scoped_repo_map(
     map: &Arc<aivyx_repomap::RepoMap>,
     member: &aivyx_team::TeamMember,
+    cwd: &Path,
 ) -> Arc<aivyx_repomap::RepoMap> {
-    let extra = resolve_tilde_paths(&member.extra_deny_paths);
+    let extra = extra_deny_paths(member, cwd);
     if extra.is_empty() { Arc::clone(map) } else { Arc::new(map.restricted(&extra)) }
 }
 
-/// Mirrors `aivyx-config`'s own private `resolve_tilde_paths` exactly
-/// (tilde expansion + symlink canonicalization) — duplicated rather than
-/// adding a new `aivyx-core` -> `aivyx-config` dependency for one small
-/// helper, the same justified-duplication shape `aivyx-config` itself
-/// already uses for `resolve_symlinks` (borrowed from `aivyx-tools`, per
-/// its own doc comment). Keep the three in sync if any changes.
-fn resolve_tilde_paths(raw_paths: &[String]) -> Vec<PathBuf> {
-    let home_dir = directories::UserDirs::new().map(|dirs| dirs.home_dir().to_path_buf());
-
-    raw_paths
-        .iter()
-        .filter_map(|raw| {
-            let expanded = if let Some(rest) = raw.strip_prefix("~/") {
-                home_dir.as_ref().map(|home| home.join(rest))
-            } else if raw == "~" {
-                home_dir.clone()
-            } else if raw.starts_with('~') {
-                tracing::warn!(
-                    entry = %raw,
-                    "unsupported ~username path syntax in extra_deny_paths; skipping this entry"
-                );
-                None
-            } else {
-                Some(PathBuf::from(raw))
-            };
-            expanded.map(|path| resolve_symlinks(&path))
-        })
-        .collect()
+/// `member`'s `extra_deny_paths` in a session whose folder is `cwd`, by the
+/// rules `[permissions] deny_paths` has: an entry without a `/` is a file
+/// name or pattern and matches anywhere, any other a path, relative to
+/// `cwd`. A path that is a link counts under both names. (`deny_paths`
+/// itself is resolved in `aivyx-config`, which this crate doesn't use.)
+pub(crate) fn extra_deny_paths(member: &aivyx_team::TeamMember, cwd: &Path) -> Vec<PathBuf> {
+    let home = directories::UserDirs::new().map(|dirs| dirs.home_dir().to_path_buf());
+    let mut paths = Vec::new();
+    for raw in &member.extra_deny_paths {
+        let named = if !raw.starts_with('~') && !raw.contains('/') {
+            paths.push(PathBuf::from(raw));
+            continue;
+        } else if raw == "~" {
+            home.clone()
+        } else if let Some(rest) = raw.strip_prefix("~/") {
+            home.as_ref().map(|home| home.join(rest))
+        } else if raw.starts_with('~') {
+            // Refused when the roster is loaded.
+            None
+        } else {
+            Some(cwd.join(raw))
+        };
+        let Some(named) = named.map(|path| std::path::absolute(&path).unwrap_or(path)) else {
+            continue;
+        };
+        let resolved = resolve_symlinks(&named);
+        if named != resolved {
+            paths.push(named);
+        }
+        paths.push(resolved);
+    }
+    paths
 }
 
 /// Canonicalizes as much of `path` as exists, then re-appends whatever
@@ -332,5 +337,43 @@ mod tests {
         let (_bob_gate, _) = scoped_gate_and_confiner(&ing, &bob, Path::new("/tmp"));
         // ingredients.base_deny_paths itself must be unchanged after both calls.
         assert_eq!(ing.base_deny_paths, vec![PathBuf::from("/tmp/base")]);
+    }
+
+    async fn may_read(extra: &[&str], path: PathBuf, cwd: &Path) -> bool {
+        let (gate, _) = scoped_gate_and_confiner(&ingredients(vec![]), &member("m", extra), cwd);
+        let request = PermissionRequest {
+            tool_name: "read_file".to_string(),
+            action: aivyx_sandbox::ActionKind::Read,
+            target: PermissionTarget::Path(path),
+            arguments_preview: serde_json::json!({}),
+            preview: None,
+            diff: None,
+        };
+        matches!(gate.check(&request).await, PermissionDecision::Allow)
+    }
+
+    /// Entries used to be read against the folder the process runs in, so
+    /// they meant another folder in an MCP session, and nothing at all when
+    /// the folder didn't exist yet.
+    #[tokio::test]
+    async fn a_relative_entry_is_under_the_sessions_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(cwd.join("old")).unwrap();
+        for entry in ["old/", "new/", "new/deep"] {
+            let inside = cwd.join(entry).join("a.rs");
+            assert!(!may_read(&[entry], inside, &cwd).await, "{entry}");
+        }
+        assert!(may_read(&["old/"], cwd.join("a.rs"), &cwd).await);
+    }
+
+    /// A name without a folder means every file of that name, as in
+    /// `deny_paths` -- also when the project's top folder has one.
+    #[tokio::test]
+    async fn a_bare_name_is_denied_everywhere() {
+        // A name that exists where the test runs.
+        assert!(Path::new("Cargo.toml").exists());
+        let cwd = Path::new("/tmp/app");
+        assert!(!may_read(&["Cargo.toml"], cwd.join("sub/Cargo.toml"), cwd).await);
     }
 }

@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use aivyx_sandbox::{
@@ -81,6 +82,10 @@ impl GitCommitTool {
 impl Tool for GitCommitTool {
     fn name(&self) -> &str {
         "git_commit"
+    }
+
+    fn restricted(&self, extra: &[PathBuf]) -> Option<Arc<dyn Tool>> {
+        Some(Arc::new(Self::new([self.deny_paths.as_slice(), extra].concat())))
     }
 
     fn definition(&self) -> ToolDefinition {

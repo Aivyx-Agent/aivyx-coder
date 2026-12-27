@@ -92,6 +92,14 @@ impl Tool for GenerateImageTool {
         "generate_image"
     }
 
+    fn restricted(&self, extra: &[PathBuf]) -> Option<Arc<dyn Tool>> {
+        Some(Arc::new(Self {
+            provider: Arc::clone(&self.provider),
+            deny_paths: [self.deny_paths.as_slice(), extra].concat(),
+            previews: self.previews,
+        }))
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: self.name().to_string(),
@@ -257,6 +265,14 @@ impl Tool for UpscaleImageTool {
         "upscale_image"
     }
 
+    fn restricted(&self, extra: &[PathBuf]) -> Option<Arc<dyn Tool>> {
+        Some(Arc::new(Self {
+            provider: Arc::clone(&self.provider),
+            deny_paths: [self.deny_paths.as_slice(), extra].concat(),
+            previews: self.previews,
+        }))
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: self.name().to_string(),
@@ -361,6 +377,14 @@ impl GenerateThreeDTool {
 impl Tool for GenerateThreeDTool {
     fn name(&self) -> &str {
         "generate_3d"
+    }
+
+    fn restricted(&self, extra: &[PathBuf]) -> Option<Arc<dyn Tool>> {
+        Some(Arc::new(Self {
+            provider: Arc::clone(&self.provider),
+            deny_paths: [self.deny_paths.as_slice(), extra].concat(),
+            previews: self.previews,
+        }))
     }
 
     fn definition(&self) -> ToolDefinition {

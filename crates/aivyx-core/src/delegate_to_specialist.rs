@@ -6,13 +6,13 @@
 //! has. Registered conditionally in `agent_builder.rs`, gated on
 //! `[team] enabled` (`TeamSettings`, off by default) -- see
 //! `docs/superpowers/specs/2026-09-20-nonagon-team-entry-point-design.md`.
-//! When enabled, the team is always `aivyx_team::default_coding_roster()`;
-//! a custom-roster config format is still separate, later scope.
+//! The team is `aivyx_team::default_coding_roster()` or the user's own
+//! (`[team] roster_path`).
 //!
-//! Deny-paths attenuation is explicitly out of scope here: a specialist
-//! shares the lead's exact `deny_paths` (baked into each tool instance
-//! at construction time in `agent_builder.rs`, which this function
-//! never touches) -- only which tools are *visible* is attenuated.
+//! A specialist also has its own `extra_deny_paths` on top of the lead's
+//! `deny_paths`: in the gate and the confiner
+//! (`specialist_enforcement::scoped_gate_and_confiner`), in the tools that
+//! hold a deny list themselves (`specialist_registry`) and in its repo map.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -34,6 +34,7 @@ use tokio::sync::mpsc;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::agent::{Agent, AgentConfig, AgentEvent, EditFormat};
+use crate::sub_agent::{Exchange, SubAgent, edit_format_for, own_task_list};
 
 #[derive(Deserialize, JsonSchema)]
 struct DelegateToSpecialistArgs {
@@ -47,25 +48,6 @@ struct DelegateToSpecialistArgs {
     /// specialist's own persona.
     task: String,
 }
-
-/// Mirrors `delegate.rs`'s own `CUTOFF_NOTICE` -- same wording, "sub-agent"
-/// kept as-is rather than reworded to "specialist" (no behavioral
-/// difference either way; consistency with the sibling tool's text won
-/// out).
-const CUTOFF_NOTICE: &str = "\n\n(sub-agent stopped: reached its iteration budget before \
-finishing — the above is its best-effort partial result.)";
-
-/// The same for an exchange the user cancelled.
-const CANCELLED_NOTICE: &str = "\n\n(sub-agent stopped: the turn was cancelled before it \
-finished — the above is its best-effort partial result.)";
-
-/// Mirrors `delegate.rs`'s own `INJECTION_CUTOFF_NOTICE` -- see that
-/// constant's doc comment for why this outer loop's own taint check is
-/// the only place that can stop a second delegated round-trip's tool call
-/// once a result is flagged, given the specialist's own `AgentConfig`
-/// fixes `max_tool_iterations` at 1 just like `delegate_task`'s sub-agent.
-const INJECTION_CUTOFF_NOTICE: &str = "\n\n(sub-agent stopped: a tool result was flagged as a \
-possible prompt injection — the above is its best-effort partial result.)";
 
 const NO_TEXT_RESPONSE: &str = "(the sub-agent produced no text response)";
 
@@ -126,6 +108,31 @@ pub fn compute_specialist_registry(
     attenuated
 }
 
+/// The registry `member` works with in `cwd`: its allowed tools, with its
+/// `extra_deny_paths` in those that hold a deny list, because the gate
+/// allows a search as a whole. With `verified`, a member without
+/// `run_command` still gets it for the automatic check after its edits,
+/// which otherwise could never pass.
+pub(crate) fn specialist_registry(
+    member: &aivyx_team::TeamMember,
+    parent_registry: &ToolRegistry,
+    cwd: &Path,
+    verified: bool,
+) -> ToolRegistry {
+    let mut registry = compute_specialist_registry(member, parent_registry);
+    let extra = crate::specialist_enforcement::extra_deny_paths(member, cwd);
+    if !extra.is_empty() {
+        registry.restrict(&extra);
+    }
+    if verified
+        && registry.get("run_command").is_none()
+        && let Some(tool) = parent_registry.get("run_command")
+    {
+        registry.set_verify_only(Arc::clone(tool));
+    }
+    registry
+}
+
 pub struct DelegateToSpecialistConfig {
     pub llm: Arc<dyn LlmBackend>,
     pub enforcement: crate::specialist_enforcement::SpecialistEnforcementIngredients,
@@ -181,8 +188,11 @@ fn build_specialist_agent(
     config: &DelegateToSpecialistConfig,
     member: &aivyx_team::TeamMember,
     sub_executor: ToolExecutor,
+    tasks: Arc<std::sync::Mutex<Vec<aivyx_types::Task>>>,
+    cwd: &Path,
     sub_tx: UnboundedSender<AgentEvent>,
 ) -> Agent {
+    let edit_format = edit_format_for(&sub_executor, config.edit_format);
     let mut specialist = Agent::new(
         Arc::clone(&config.llm),
         sub_executor,
@@ -194,9 +204,9 @@ fn build_specialist_agent(
             // specialist's total LLM round-trip budget instead.
             max_tool_iterations: 1,
             context_tokens: config.context_tokens,
-            edit_format: config.edit_format,
+            edit_format,
         },
-        Arc::default(),
+        tasks,
         config.plan_mode.clone(),
         config.autonomous_mode.clone(),
         sub_tx,
@@ -205,7 +215,7 @@ fn build_specialist_agent(
         specialist.set_route_task(task.parse().unwrap_or_else(|never| match never {}));
     }
     if let Some((map, budget)) = &config.repo_map {
-        let map = crate::specialist_enforcement::scoped_repo_map(map, member);
+        let map = crate::specialist_enforcement::scoped_repo_map(map, member, cwd);
         specialist.set_repo_map(map, *budget);
     }
     if let Some((command, max_retries)) = &config.verification {
@@ -320,13 +330,19 @@ impl Tool for DelegateToSpecialistTool {
             )));
         };
 
-        let specialist_registry = compute_specialist_registry(member, &self.config.parent_registry);
+        let mut registry = specialist_registry(
+            member,
+            &self.config.parent_registry,
+            &ctx.cwd,
+            self.config.verification.is_some(),
+        );
+        let tasks = own_task_list(&mut registry, &self.config.plan_mode);
         let (gate, confiner) = crate::specialist_enforcement::scoped_gate_and_confiner(
             &self.config.enforcement,
             member,
             &ctx.cwd,
         );
-        let mut sub_executor = ToolExecutor::new(specialist_registry, gate, confiner);
+        let mut sub_executor = ToolExecutor::new(registry, gate, confiner);
         if let Some(checkpointer) = &self.config.checkpointer {
             // `set_checkpointer_at`, not plain `set_checkpointer` -- same
             // cwd/deny_paths the main agent's own executor uses. Note this
@@ -344,80 +360,18 @@ impl Tool for DelegateToSpecialistTool {
             );
         }
 
-        // See `delegate.rs`'s own `execute()` for the full rationale --
-        // the specialist gets its own event channel, forwarded onto the
-        // parent's real channel wrapped in `AgentEvent::SubAgentActivity`,
-        // with `TextDelta` content accumulated separately into
-        // `accumulated` since `AgentEvent` doesn't expose the specialist's
-        // assembled response text directly.
-        let (sub_tx, mut sub_rx) = mpsc::unbounded_channel();
-        let accumulated = Arc::new(std::sync::Mutex::new(String::new()));
-        let accumulated_for_task = Arc::clone(&accumulated);
-        let parent_tx = self.config.events_tx.clone();
-        let forward_task = tokio::spawn(async move {
-            while let Some(event) = sub_rx.recv().await {
-                if let AgentEvent::TextDelta(text) = &event {
-                    accumulated_for_task.lock().unwrap().push_str(text);
-                }
-                let _ = parent_tx.send(AgentEvent::SubAgentActivity(Box::new(event)));
-            }
-        });
-
-        let mut specialist = build_specialist_agent(&self.config, member, sub_executor, sub_tx);
-
-        let max_iterations = self.config.max_iterations.max(1);
-        let mut result = specialist
-            .run_turn(args.task, &ctx.cwd, ctx.cancellation.clone())
-            .await;
-        let mut iterations_used = 1u32;
-        let is_injection_tainted = || {
-            self.config.autonomous_mode.active() && self.config.injection_taint.current().is_some()
+        let (sub_tx, events) = mpsc::unbounded_channel();
+        let agent =
+            build_specialist_agent(&self.config, member, sub_executor, tasks, &ctx.cwd, sub_tx);
+        let run = Exchange {
+            events_tx: &self.config.events_tx,
+            max_iterations: self.config.max_iterations,
+            autonomous_mode: &self.config.autonomous_mode,
+            injection_taint: &self.config.injection_taint,
+            failed: "sub-agent failed",
+            empty: NO_TEXT_RESPONSE,
         };
-        while result.is_ok()
-            && specialist.last_turn_paused()
-            && iterations_used < max_iterations
-            && !ctx.cancellation.is_cancelled()
-            && !is_injection_tainted()
-        {
-            iterations_used += 1;
-            result = specialist
-                .run_turn("continue".to_string(), &ctx.cwd, ctx.cancellation.clone())
-                .await;
-        }
-        let paused = result.is_ok() && specialist.last_turn_paused();
-        let cap_hit = paused && !is_injection_tainted();
-        let injection_hit = paused && is_injection_tainted();
-
-        // Taken before `drop(specialist)` below: `accumulated` has no reply that
-        // was only reasoning (`Agent::answer_tail`).
-        let answer_tail = specialist.answer_tail();
-
-        // Dropping the specialist drops its `sub_tx` (the only remaining
-        // sender), closing the channel so `forward_task`'s `recv()` loop
-        // ends and it can be awaited to completion.
-        drop(specialist);
-        let _ = forward_task.await;
-
-        match result {
-            Err(err) => Ok(ToolOutput::Error(format!("sub-agent failed: {err}"))),
-            Ok(()) => {
-                let text = Arc::try_unwrap(accumulated)
-                    .map(|m| m.into_inner().unwrap())
-                    .unwrap_or_default();
-                let mut text = answer_tail.complete(text);
-                if injection_hit {
-                    text.push_str(INJECTION_CUTOFF_NOTICE);
-                } else if ctx.cancellation.is_cancelled() {
-                    text.push_str(CANCELLED_NOTICE);
-                } else if cap_hit {
-                    text.push_str(CUTOFF_NOTICE);
-                }
-                if text.trim().is_empty() {
-                    text = NO_TEXT_RESPONSE.to_string();
-                }
-                Ok(ToolOutput::Ok(text))
-            }
-        }
+        Ok(SubAgent { agent, events }.exchange(args.task, ctx, &run).await)
     }
 }
 
@@ -1083,7 +1037,7 @@ mod delegation_tests {
 
         let output = tool.execute(args, &ctx).await.unwrap();
         assert!(
-            matches!(&output, ToolOutput::Ok(text) if text == "wrote the file"),
+            matches!(&output, ToolOutput::Ok(text) if text == "wrote the file\n\nChanged: new.txt (+1, new)"),
             "unexpected output: {output:?}"
         );
 
@@ -1102,6 +1056,187 @@ mod delegation_tests {
             "a specialist's file write must produce a change summary (AgentEvent::Info \
              wrapped in SubAgentActivity) forwarded to the parent"
         );
+    }
+
+    use crate::sub_agent::test_support::tool_response;
+
+    async fn delegate(config: DelegateToSpecialistConfig, cwd: &std::path::Path) -> ToolOutput {
+        DelegateToSpecialistTool::new(config)
+            .execute(serde_json::json!({"member": "implementer", "task": "go"}), &exec_ctx(cwd))
+            .await
+            .unwrap()
+    }
+
+    fn requests(llm: &MockBackend) -> String {
+        format!("{:?}", llm.received.lock().unwrap().iter().map(|r| &r.messages).collect::<Vec<_>>())
+    }
+
+    /// `extra_deny_paths` reached the permission check only, and a search is
+    /// allowed as a whole: its matches showed the denied files' lines.
+    #[tokio::test]
+    async fn a_specialists_searches_leave_out_its_own_denied_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(cwd.join("private")).unwrap();
+        std::fs::write(cwd.join("private/plan.txt"), "needle hidden-line\n").unwrap();
+        std::fs::write(cwd.join("open.txt"), "needle shown-line\n").unwrap();
+        let llm = Arc::new(MockBackend::new(vec![
+            tool_response("", "grep", serde_json::json!({"pattern": "needle"})),
+            tool_response("", "glob", serde_json::json!({"pattern": "**/*.txt"})),
+            text_response("done"),
+        ]));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut team = simple_team();
+        team.members[1].tool_allowlist = vec!["grep".into(), "glob".into()];
+        team.members[1].extra_deny_paths = vec!["private/".into()];
+        let mut config = base_config(llm.clone(), tx, team);
+        config.parent_registry.register(Arc::new(aivyx_tools::GrepTool::new(vec![])));
+        config.parent_registry.register(Arc::new(aivyx_tools::GlobTool::new(vec![])));
+        delegate(config, &cwd).await;
+        let seen = requests(&llm);
+        assert!(seen.contains("shown-line") && seen.contains("open.txt"), "{seen}");
+        assert!(!seen.contains("hidden-line") && !seen.contains("plan.txt"), "{seen}");
+    }
+
+    /// The lead's list decides when an autonomous run is finished; a
+    /// specialist ticking off its own steps used to replace it.
+    #[tokio::test]
+    async fn a_specialists_task_list_is_its_own() {
+        let leads = Arc::new(Mutex::new(vec![aivyx_types::Task {
+            id: 1,
+            text: "the lead's".into(),
+            status: aivyx_types::TaskStatus::Pending,
+        }]));
+        let llm = Arc::new(MockBackend::new(vec![
+            tool_response(
+                "",
+                "set_tasks",
+                serde_json::json!({"tasks": [{"text": "mine", "status": "done"}]}),
+            ),
+            text_response("done"),
+        ]));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut team = simple_team();
+        team.members[1].tool_allowlist = vec!["set_tasks".into()];
+        let mut config = base_config(llm.clone(), tx, team);
+        config
+            .parent_registry
+            .register(Arc::new(aivyx_tools::SetTasksTool::new(leads.clone(), PlanMode::new())));
+        delegate(config, std::path::Path::new(".")).await;
+        assert!(requests(&llm).contains("task list updated"), "{}", requests(&llm));
+        assert_eq!(leads.lock().unwrap()[0].text, "the lead's");
+    }
+
+    fn command(name: &str, program: &str) -> aivyx_tools::CommandSpec {
+        aivyx_tools::CommandSpec {
+            name: name.into(),
+            program: program.into(),
+            args: vec![],
+            timeout: std::time::Duration::from_secs(20),
+        }
+    }
+
+    /// `[verification]` runs through `run_command`, which the built-in
+    /// implementer doesn't have: every edit it made counted as failing.
+    #[tokio::test]
+    async fn edits_are_verified_for_a_specialist_without_run_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let llm = Arc::new(MockBackend::new(vec![
+            tool_response("", "write_file", serde_json::json!({"path": "a.txt", "content": "x"})),
+            tool_response("", "run_command", serde_json::json!({"command": "test"})),
+            text_response("done"),
+        ]));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut team = simple_team();
+        team.members[1].tool_allowlist = vec!["write_file".into()];
+        let mut config = base_config(llm.clone(), tx, team);
+        config.parent_registry.register(Arc::new(WriteFileTool));
+        config
+            .parent_registry
+            .register(Arc::new(aivyx_tools::RunCommandTool::new(vec![command("test", "true")])));
+        config.enforcement.pre_approved_commands = vec![("true".into(), vec![])];
+        config.verification = Some(("test".into(), 2));
+        config.max_iterations = 5;
+        let output = delegate(config, dir.path()).await;
+        assert!(matches!(&output, ToolOutput::Ok(t) if t.trim() == "done"), "{output:?}");
+        let received = llm.received.lock().unwrap();
+        assert_eq!(received.len(), 3, "the check passed, so nothing follows it");
+        // Its own call is still refused: only the check may use the command.
+        assert!(received.iter().all(|r| r.tools.iter().all(|t| t.name != "run_command")));
+        let last = format!("{:?}", received[2].messages);
+        assert!(last.contains("not found") || last.contains("no tool"), "{last}");
+    }
+
+    /// In an unattended run a failed check also takes the edits back, and
+    /// the lead only got the specialist's "done".
+    #[tokio::test]
+    async fn the_lead_hears_that_a_specialists_check_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let llm = Arc::new(MockBackend::new(vec![
+            tool_response("", "write_file", serde_json::json!({"path": "a.txt", "content": "x"})),
+            text_response("All good."),
+            text_response("All good."),
+        ]));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut team = simple_team();
+        team.members[1].tool_allowlist = vec!["write_file".into()];
+        let mut config = base_config(llm, tx, team);
+        config.parent_registry.register(Arc::new(WriteFileTool));
+        config
+            .parent_registry
+            .register(Arc::new(aivyx_tools::RunCommandTool::new(vec![command("test", "false")])));
+        config.enforcement.pre_approved_commands = vec![("false".into(), vec![])];
+        config.verification = Some(("test".into(), 1));
+        config.max_iterations = 5;
+        let output = delegate(config, dir.path()).await;
+        assert!(
+            matches!(&output, ToolOutput::Ok(t) if t.contains("(note: verification (`test`) still failing")),
+            "{output:?}"
+        );
+    }
+
+    /// Out of budget in the middle of the work, it is asked where it got to.
+    #[tokio::test]
+    async fn a_specialist_out_of_budget_says_where_it_got_to() {
+        let list = serde_json::json!({"tasks": []});
+        let llm = Arc::new(MockBackend::new(vec![
+            tool_response("", "set_tasks", list),
+            text_response("Read two files, one to go."),
+        ]));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut config = base_config(llm, tx, simple_team());
+        config.max_iterations = 1;
+        let output = delegate(config, std::path::Path::new(".")).await;
+        assert!(
+            matches!(&output, ToolOutput::Ok(t) if t.starts_with("Read two files, one to go.")
+                && t.contains("iteration budget")),
+            "{output:?}"
+        );
+    }
+
+    /// A reviewer that can't edit was taught to write edit blocks, and each
+    /// one it wrote came back as an unknown tool.
+    #[tokio::test]
+    async fn edit_blocks_are_not_taught_to_a_specialist_that_cannot_edit() {
+        let llm = Arc::new(MockBackend::new(vec![text_response("done")]));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut config = base_config(llm.clone(), tx, simple_team());
+        config.edit_format = EditFormat::Prompted;
+        delegate(config, std::path::Path::new(".")).await;
+        assert!(!requests(&llm).contains("SEARCH"), "{}", requests(&llm));
+    }
+
+    /// What each round says is its own paragraph.
+    #[tokio::test]
+    async fn a_specialists_rounds_are_separate_paragraphs() {
+        let list = serde_json::json!({"tasks": []});
+        let llm = Arc::new(MockBackend::new(vec![
+            tool_response("Looking.", "set_tasks", list),
+            text_response("Found it."),
+        ]));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let output = delegate(base_config(llm, tx, simple_team()), std::path::Path::new(".")).await;
+        assert!(matches!(&output, ToolOutput::Ok(t) if t == "Looking.\n\nFound it."), "{output:?}");
     }
 
     #[test]
@@ -1125,7 +1260,14 @@ mod delegation_tests {
         let sub_executor = ToolExecutor::new(specialist_registry, gate, confiner);
         let (sub_tx, _sub_rx) = mpsc::unbounded_channel();
 
-        let agent = build_specialist_agent(&config, &member, sub_executor, sub_tx);
+        let agent = build_specialist_agent(
+            &config,
+            &member,
+            sub_executor,
+            Arc::default(),
+            std::path::Path::new("."),
+            sub_tx,
+        );
 
         assert_eq!(agent.generated_ignore(), ["custom.log".to_string()]);
     }

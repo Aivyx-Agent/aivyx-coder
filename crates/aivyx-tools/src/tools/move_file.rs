@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use aivyx_sandbox::{ActionKind, PermissionRequest, PermissionTarget, path_is_denied};
 use aivyx_types::{ToolDefinition, ToolOutput};
@@ -59,6 +60,13 @@ impl MoveFileTool {
 impl Tool for MoveFileTool {
     fn name(&self) -> &str {
         "move_file"
+    }
+
+    fn restricted(&self, extra: &[PathBuf]) -> Option<Arc<dyn Tool>> {
+        Some(Arc::new(Self {
+            deny_paths: [self.deny_paths.as_slice(), extra].concat(),
+            read_only_paths: self.read_only_paths.clone(),
+        }))
     }
 
     fn secret_target(

@@ -30,10 +30,17 @@ enabled = true
   follow-ups; `close_specialist` ends it. At most
   `max_concurrent_specialist_sessions` (default 3) are open at once, and a
   session idle for `specialist_session_idle_timeout_secs` (default 600) is
-  dropped. Specialists can consult each other directly, one hop deep.
+  dropped; time in which another specialist works doesn't count. A
+  specialist whose `tool_allowlist` names the session tools can consult
+  others directly, one hop deep. Closing a session also closes the ones it
+  opened.
 - **A mission** — `decompose_task` records a plan of steps, each assigned
   to a specialist; `verify_output` records whether each step's result
   passed; `synthesize_results` records the final deliverable.
+
+The lead gets what the specialist said, the files it changed, and whether
+your `[verification]` check still failed. The check runs after a
+specialist's edits also when that specialist can't run commands itself.
 
 Every specialist action goes through the same approvals as yours: you'll
 see prompts for a specialist's edits and commands just as for the lead's.
@@ -69,8 +76,19 @@ enabled = true
 roster_path = "~/my-team.toml"
 ```
 
-It's checked at start-up: an unknown lead, a duplicate member, or a tool
-the lead itself doesn't have stops aivyx-coder with an error rather than
-running with a broken team. `extra_deny_paths` adds to the global deny
-list for that member only. With [model routing](08-models-and-routing.md)
+It's checked at start-up: an unknown lead, a duplicate member, a misspelt
+key, a tool the lead itself doesn't have, or an `extra_deny_paths` entry
+that can't match anything stops aivyx-coder with an error rather than
+running with a broken team.
+
+`extra_deny_paths` adds to the global deny list for that member only, by
+the same rules as [`deny_paths`](../reference/03-configuration.md):
+an entry with a `/` is a path in the project, one without (`secrets.toml`,
+`*.key`) matches every file of that name. It covers reading, writing,
+searching, git output and commands.
+
+The lead's own `tool_allowlist` isn't applied: the lead keeps all its
+tools. A specialist never gets `delegate_task`, the interactive-process
+tools, field notes or playbooks, whatever its list says; you're told at the
+start if a roster names one. With [model routing](08-models-and-routing.md)
 on, `task` lets a member use a different model from the lead.

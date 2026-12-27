@@ -195,7 +195,8 @@ The model can hand a bounded piece of work to a fresh sub-agent with its
 own, separate conversation — useful for exploring something without
 cluttering the main context. The sub-agent works under the same approvals,
 checkpoints and plan mode as you; its steps show on the page of the strip that
-started it, and only its final answer comes back. It has its own budget
+started it, and what comes back is its text and the list of files it
+changed. It has its own task list and its own budget
 (`[sub_agent] max_iterations`, default 10), can't delegate further, and
 can't use interactive processes.
 

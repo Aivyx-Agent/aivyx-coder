@@ -24,6 +24,10 @@
 - `--mcp-server`: the image and 3D tools were offered from `edit` on. They need `execute` now, like the other tools that reach a service, and a tool that isn't sorted into a level is in none.
 - The repo map in a specialist's prompt named the files and functions under its `extra_deny_paths`. They are left out.
 - A line break or control character in a file name can't add lines to the system prompt through the repo map.
+- A team member's `extra_deny_paths` didn't cover its searches or git output: `grep`, `glob` and `git_read` showed the denied files to it, `git_commit` and `move_file` took them along, and the image tools could send them. They are left out now.
+- `extra_deny_paths` entries follow the rules of `deny_paths`. A bare name such as `.env` protected only the one in the folder aivyx-coder was started in, and `private/` nothing if the folder didn't exist yet.
+- A team roster with a misspelt key (`extra_deny_path`), or an `extra_deny_paths` entry that can't match anything, is an error at the start. The limit used to be missing without a word.
+- A specialist never gets `delegate_task`. The agent it starts has all the lead's tools and none of the specialist's limits.
 
 ### Fixed
 
@@ -96,6 +100,15 @@
 - The repo map lists wiki pages in large projects and in projects without supported source files. There was never room for them, or no map at all.
 - The repo map no longer holds up the first reply in a very large folder; it took more than 50 seconds for 60,000 files and could not be stopped. It parses for at most 3 seconds a turn and carries on with the next. On later turns it is many times faster.
 - The repo map skips `node_modules` and minified files, honours `.gitignore` before `git init`, reads `.mjs`, `.cjs`, `.mts`, `.cts` and `.pyi` files and files that aren't UTF-8, and comes out the same on every start, so the model server can reuse its cache.
+- With a team and `[verification]` on, the check after a specialist's edits could never run if that specialist had no `run_command`, like the built-in implementer. It counted as failed, and an unattended run threw the edits away. The check runs now; the specialist still can't use commands itself.
+- The start-up warning that verification "cannot run" with the built-in team is gone. It was wrong.
+- A sub-agent or specialist has its own task list. Ticking off its steps replaced the lead's list and could end an unattended run early.
+- When a sub-agent or specialist fails half-way, the lead gets what it had said and changed, not only the error. It also hears when the check still fails, which files changed, and, when the budget runs out, where the work got to. What was said between steps is no longer run together.
+- A specialist session whose own specialists took the last slot lost everything it had done. Its slot is kept from the start.
+- Specialist sessions no longer expire while another specialist is working, which on a local model can take longer than the idle limit.
+- Closing a specialist session also closes the ones it opened. They kept their slots, and nobody could use them.
+- With `edit_format = "prompted"`, specialists that can't edit are no longer taught to write edit blocks.
+- `decompose_task` refuses an empty plan, `verify_output` says when there is no plan, and `synthesize_results` names the steps that haven't passed.
 
 ## [2.6.0] - 2026-12-26
 

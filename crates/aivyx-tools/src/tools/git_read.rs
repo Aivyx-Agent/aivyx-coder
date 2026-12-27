@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use aivyx_sandbox::{ActionKind, PermissionRequest, PermissionTarget};
@@ -126,6 +127,10 @@ impl GitReadTool {
 impl Tool for GitReadTool {
     fn name(&self) -> &str {
         "git_read"
+    }
+
+    fn restricted(&self, extra: &[PathBuf]) -> Option<Arc<dyn Tool>> {
+        Some(Arc::new(Self::new([self.deny_paths.as_slice(), extra].concat())))
     }
 
     fn mutates_outside_session(&self) -> bool {

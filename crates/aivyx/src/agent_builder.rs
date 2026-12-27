@@ -344,6 +344,17 @@ fn resolve_team_config(
     };
     team.validate(available_tools)
         .map_err(|e| anyhow::anyhow!("[team] roster is invalid: {e}"))?;
+    for member in &team.members {
+        for entry in &member.extra_deny_paths {
+            if let Some(why) = aivyx_config::deny_entry_problem(entry) {
+                anyhow::bail!(
+                    "[team] roster is invalid: {:?}'s extra_deny_paths entry `{entry}` protects \
+                     nothing: {why}",
+                    member.name
+                );
+            }
+        }
+    }
     Ok(team)
 }
 
@@ -371,20 +382,24 @@ fn fail_closed_run_command(registry: &mut ToolRegistry, tool: &RunCommandTool) {
     }
 }
 
-/// A start-up warning when the roster's lead cannot call `run_command`,
-/// which the automatic `[verification]` check needs: it would otherwise
-/// fail after every turn looking like the project's tests did not start.
-fn roster_without_run_command_notice(team: &aivyx_team::TeamConfig) -> Option<String> {
-    let lead = team.members.iter().find(|m| m.name == team.lead)?;
-    if lead.tool_allowlist.iter().any(|tool| tool == "run_command") {
-        return None;
-    }
-    Some(format!(
-        "[verification] is configured, but the team roster's lead \"{}\" has no run_command in \
-         its tool_allowlist, so verification cannot run — add run_command to the lead's \
-         tool_allowlist, or remove [verification] command.",
-        lead.name
-    ))
+/// A start-up warning naming the tools a roster gives a specialist that no
+/// specialist gets (`TEAM_EXCLUDED`), or `None`.
+fn withheld_tools_notice(team: &aivyx_team::TeamConfig) -> Option<String> {
+    let withheld: Vec<String> = team
+        .members
+        .iter()
+        .filter(|member| member.name != team.lead)
+        .flat_map(|member| member.tool_allowlist.iter().map(move |tool| (member, tool)))
+        .filter(|(_, tool)| TEAM_EXCLUDED.contains(&tool.as_str()))
+        .map(|(member, tool)| format!("{} ({tool})", member.name))
+        .collect();
+    (!withheld.is_empty()).then(|| {
+        format!(
+            "The team roster lists tools that only the lead can use; these members work without \
+             them: {}",
+            withheld.join(", ")
+        )
+    })
 }
 
 /// Renders the skill-discovery listing appended to the system prompt via
@@ -656,7 +671,10 @@ const SUB_AGENT_EXCLUDED: &[&str] = &[
 
 /// The team parent's snapshot: no REPL, and no field notes at all (a
 /// specialist reads nothing it was not given, and proposes nothing).
+/// No `delegate_task` either: the agent it starts has the lead's tools and
+/// none of the member's `extra_deny_paths`.
 const TEAM_EXCLUDED: &[&str] = &[
+    "delegate_task",
     "repl_start",
     "repl_send",
     "repl_stop",
@@ -1578,11 +1596,8 @@ pub(crate) async fn build_agent(
         // repl_start/repl_send/repl_stop exclusion, for the identical
         // reason: a specialist sharing the parent's single global REPL
         // session would break the isolated-history guarantee delegation
-        // is supposed to provide. Unlike sub_agent_registry, this does
-        // NOT exclude delegate_task itself or any MCP-bridged tools -- a
-        // specialist can still see/call those, so one-level-deep
-        // delegation isn't fully structural yet for specialists; that's
-        // accepted, current scope, not a bug to fix here. Because this
+        // is supposed to provide. delegate_task is excluded as well (see
+        // TEAM_EXCLUDED). Because this
         // snapshot is taken before decompose_task/verify_output/
         // synthesize_results/spawn_specialist/query_specialist/
         // close_specialist are registered further down, a specialist's own
@@ -1632,9 +1647,7 @@ pub(crate) async fn build_agent(
             "close_specialist",
         ]);
         let team = resolve_team_config(settings, &available_tools)?;
-        if verification_command.is_some()
-            && let Some(notice) = roster_without_run_command_notice(&team)
-        {
+        if let Some(notice) = withheld_tools_notice(&team) {
             let _ = events_tx.send(aivyx_core::AgentEvent::Warning(notice));
         }
         registry.register(Arc::new(aivyx_core::DelegateToSpecialistTool::new(
@@ -3031,23 +3044,50 @@ mod tests {
         );
     }
 
+    fn roster_settings(dir: &std::path::Path, member: &str) -> Settings {
+        let path = dir.join("roster.toml");
+        let text = format!(
+            "lead = \"lead\"\n[[members]]\nname = \"lead\"\nrole = \"r\"\npersona = \"p\"\n\
+             tool_allowlist = []\n[[members]]\nname = \"docs\"\nrole = \"r\"\npersona = \"p\"\n{member}\n"
+        );
+        std::fs::write(&path, text).unwrap();
+        let mut settings = Settings::default();
+        settings.team.roster_path = Some(path.to_string_lossy().to_string());
+        settings
+    }
+
     #[test]
-    fn a_lead_without_run_command_is_called_out_when_verification_is_configured() {
-        let mut team = aivyx_team::default_coding_roster();
-        let lead = team.lead.clone();
-        for member in &mut team.members {
-            if member.name == lead {
-                member.tool_allowlist = vec!["set_tasks".to_string()];
-            }
+    fn a_roster_entry_that_would_protect_nothing_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        for entry in ["~someone/x", "src/*.rs", "a[", " "] {
+            let settings = roster_settings(
+                dir.path(),
+                &format!("tool_allowlist = []\nextra_deny_paths = [\"{entry}\"]"),
+            );
+            let err = resolve_team_config(&settings, &[]).unwrap_err().to_string();
+            assert!(err.contains("docs") && err.contains(entry), "{entry}: {err}");
         }
-        let notice = roster_without_run_command_notice(&team).unwrap();
-        assert!(notice.contains("run_command"), "{notice}");
-        for member in &mut team.members {
-            if member.name == lead {
-                member.tool_allowlist.push("run_command".to_string());
-            }
+        for entry in ["src/", "*.key", "~/x"] {
+            let settings = roster_settings(
+                dir.path(),
+                &format!("tool_allowlist = []\nextra_deny_paths = [\"{entry}\"]"),
+            );
+            resolve_team_config(&settings, &[]).unwrap();
         }
-        assert!(roster_without_run_command_notice(&team).is_none());
+    }
+
+    /// `delegate_task` starts an agent with every tool of the lead's and
+    /// none of the member's limits.
+    #[test]
+    fn a_specialist_never_gets_delegate_task() {
+        assert!(TEAM_EXCLUDED.contains(&"delegate_task"));
+        let dir = tempfile::tempdir().unwrap();
+        let settings = roster_settings(dir.path(), "tool_allowlist = [\"delegate_task\", \"grep\"]");
+        let team = resolve_team_config(&settings, &["delegate_task", "grep"]).unwrap();
+        let notice = withheld_tools_notice(&team).unwrap();
+        assert!(notice.contains("docs") && notice.contains("delegate_task"), "{notice}");
+        assert!(!notice.contains("grep"), "{notice}");
+        assert!(withheld_tools_notice(&aivyx_team::default_coding_roster()).is_none());
     }
 
     #[test]

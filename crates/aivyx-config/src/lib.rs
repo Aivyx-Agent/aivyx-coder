@@ -637,9 +637,8 @@ pub struct CouncilMember {
 /// real (attenuated, but real) file/command access
 /// should not be live out of the box, matching `[council]`/`[architect]`'s
 /// own "off until configured" posture. When enabled, the lead's specialist
-/// team is always `aivyx_team::default_coding_roster()` -- there's still no
-/// custom-roster config -- but this struct is no longer just a switch: it
-/// also carries the concurrent-session cap and idle-timeout knobs for the
+/// team is `aivyx_team::default_coding_roster()` or the file `roster_path`
+/// names. This struct also carries the concurrent-session cap and idle-timeout knobs for the
 /// resumable `spawn_specialist`/`query_specialist`/`close_specialist`
 /// sessions added alongside it. See
 /// `docs/superpowers/specs/2026-09-20-nonagon-team-entry-point-design.md`
@@ -1430,16 +1429,7 @@ impl PermissionSettings {
             [("deny_paths", &self.deny_paths), ("read_only_paths", &self.read_only_paths)]
         {
             for entry in entries {
-                let why = if entry.starts_with('~') && entry != "~" && !entry.starts_with("~/") {
-                    "another user's `~` isn't supported; write the full path"
-                } else if entry.contains('/') && entry.contains(['*', '?']) {
-                    "a pattern matches file names only, so it can't have a folder in it; name the \
-                     folder, or use the pattern without one (`*.key`)"
-                } else if !entry.contains('/') && globset::Glob::new(entry).is_err() {
-                    "it isn't a valid pattern"
-                } else {
-                    continue;
-                };
+                let Some(why) = deny_entry_problem(entry) else { continue };
                 notes.push(format!("[permissions] {key} entry `{entry}` protects nothing: {why}"));
             }
         }
@@ -1572,6 +1562,25 @@ impl FieldNotesSettings {
         out.sort();
         out.dedup();
         out
+    }
+}
+
+/// Why a `deny_paths` entry (or a team member's `extra_deny_paths` entry)
+/// protects nothing as written, if it doesn't.
+pub fn deny_entry_problem(entry: &str) -> Option<&'static str> {
+    if entry.trim().is_empty() {
+        Some("it is empty")
+    } else if entry.starts_with('~') && entry != "~" && !entry.starts_with("~/") {
+        Some("another user's `~` isn't supported; write the full path")
+    } else if entry.contains('/') && entry.contains(['*', '?']) {
+        Some(
+            "a pattern matches file names only, so it can't have a folder in it; name the \
+             folder, or use the pattern without one (`*.key`)",
+        )
+    } else if !entry.contains('/') && globset::Glob::new(entry).is_err() {
+        Some("it isn't a valid pattern")
+    } else {
+        None
     }
 }
 

@@ -9,13 +9,17 @@
 
 use serde::{Deserialize, Serialize};
 
+// Unknown keys are errors: a misspelt `extra_deny_paths` must not be a
+// limit that silently isn't there.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TeamConfig {
     pub lead: String,
     pub members: Vec<TeamMember>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TeamMember {
     pub name: String,
     pub role: String,
@@ -36,6 +40,10 @@ pub enum TeamConfigError {
     UnknownLead(String),
     #[error("duplicate member name: {0:?}")]
     DuplicateMember(String),
+    #[error("a member has an empty name")]
+    EmptyName,
+    #[error("the team has no member besides its lead ({0:?})")]
+    NoSpecialists(String),
     #[error("member {member:?}'s tool_allowlist names an unavailable tool: {tool:?}")]
     UnknownTool { member: String, tool: String },
 }
@@ -66,6 +74,9 @@ impl TeamConfig {
 
         let mut seen = std::collections::HashSet::new();
         for member in &self.members {
+            if member.name.trim().is_empty() {
+                return Err(TeamConfigError::EmptyName);
+            }
             if !seen.insert(member.name.clone()) {
                 return Err(TeamConfigError::DuplicateMember(member.name.clone()));
             }
@@ -78,6 +89,10 @@ impl TeamConfig {
                     tool: tool.to_string(),
                 });
             }
+        }
+
+        if self.members.len() == 1 {
+            return Err(TeamConfigError::NoSpecialists(self.lead.clone()));
         }
 
         Ok(())
@@ -624,5 +639,44 @@ mod roster_tests {
                 "coordinator should not directly hold {forbidden}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod roster_file_tests {
+    use super::*;
+
+    const ROSTER: &str = r#"
+lead = "lead"
+[[members]]
+name = "lead"
+role = "Lead"
+persona = "p"
+tool_allowlist = []
+[[members]]
+name = "writer"
+role = "Writer"
+persona = "p"
+tool_allowlist = []
+"#;
+
+    /// A misspelt `extra_deny_paths` was ignored, and with it the limit.
+    #[test]
+    fn a_misspelt_key_is_an_error() {
+        toml::from_str::<TeamConfig>(ROSTER).unwrap();
+        let err = toml::from_str::<TeamConfig>(&format!("{ROSTER}extra_deny_path = [\"src/\"]\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("extra_deny_path"), "{err}");
+        assert!(toml::from_str::<TeamConfig>(&format!("leed = \"x\"\n{ROSTER}")).is_err());
+    }
+
+    #[test]
+    fn a_member_needs_a_name_and_the_lead_someone_to_lead() {
+        let mut team: TeamConfig = toml::from_str(ROSTER).unwrap();
+        team.members[1].name = " ".to_string();
+        assert!(team.validate(&[]).is_err());
+        team.members.truncate(1);
+        assert!(team.validate(&[]).is_err());
     }
 }

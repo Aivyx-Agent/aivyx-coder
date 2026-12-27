@@ -183,6 +183,14 @@ pub trait Tool: Send + Sync {
         None
     }
 
+    /// This tool with `extra` denied on top of its own list, for an agent
+    /// that may see less. A tool that holds a deny list, because the gate
+    /// can't see everything it reads, must return one; `None` means the
+    /// gate's check covers it.
+    fn restricted(&self, _extra: &[PathBuf]) -> Option<Arc<dyn Tool>> {
+        None
+    }
+
     /// Inspect (already schema-validated) arguments and describe the
     /// permission needed. May do a bounded read (e.g. to build a diff
     /// preview) but must not perform the actual mutating side effect.
@@ -259,6 +267,8 @@ pub const MAX_TOOL_IMAGES: usize = 4;
 #[derive(Default, Clone)]
 pub struct ToolRegistry {
     tools: Vec<Arc<dyn Tool>>,
+    /// See `set_verify_only`.
+    verify_only: Option<Arc<dyn Tool>>,
 }
 
 impl ToolRegistry {
@@ -303,6 +313,30 @@ impl ToolRegistry {
     /// feature flag left it out) is not an error condition.
     pub fn exclude(&mut self, names: &[&str]) {
         self.tools.retain(|tool| !names.contains(&tool.name()));
+    }
+
+    /// Denies `extra` to every tool that holds a deny list of its own
+    /// (`Tool::restricted`).
+    pub fn restrict(&mut self, extra: &[PathBuf]) {
+        for tool in &mut self.tools {
+            if let Some(restricted) = tool.restricted(extra) {
+                *tool = restricted;
+            }
+        }
+    }
+
+    /// Registers `tool` for the agent's own `[verification]` runs only: the
+    /// model isn't offered it, and a call of the model's doesn't find it.
+    pub fn set_verify_only(&mut self, tool: Arc<dyn Tool>) {
+        self.verify_only = Some(tool);
+    }
+
+    fn for_call(&self, call: &ToolCall) -> Option<&Arc<dyn Tool>> {
+        self.get(&call.name).or_else(|| {
+            self.verify_only.as_ref().filter(|tool| {
+                call.source == aivyx_types::ToolCallSource::AutoVerification && tool.name() == call.name
+            })
+        })
     }
 }
 
@@ -902,7 +936,7 @@ impl ToolExecutor {
         call: &ToolCall,
         cwd: &Path,
     ) -> Option<PermissionRequest> {
-        let tool = self.registry.get(&call.name)?;
+        let tool = self.registry.for_call(call)?;
         let (action, target) = tool.permission_target(&call.arguments, cwd).ok()?;
         Some(PermissionRequest {
             tool_name: call.name.clone(),
@@ -952,7 +986,7 @@ impl ToolExecutor {
     ) -> Result<ToolOutput, ToolError> {
         let tool = self
             .registry
-            .get(&call.name)
+            .for_call(call)
             .ok_or_else(|| ToolError::NotFound(call.name.clone()))?;
         if tool.playbook_runner().is_some() || is_playbook_tool(&call.name) {
             if let GateMode::Step { .. } = mode {
@@ -3605,5 +3639,58 @@ mod secret_tests {
         let f = fixture(&["echo"], false, false).await;
         let out = run(&f, json!({"text": "plain"})).await;
         assert!(matches!(out, ToolOutput::Ok(_)));
+    }
+}
+
+#[cfg(test)]
+mod restricted_tests {
+    use super::*;
+
+    /// Every tool that holds a deny list has to pass on what a specialist
+    /// may not see; the others leave it to the gate.
+    #[tokio::test]
+    async fn restrict_reaches_the_tools_with_their_own_deny_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.name", "t"],
+            &["config", "user.email", "t@example.com"],
+        ] {
+            assert!(run_git(&cwd, args, &[]).await.is_ok());
+        }
+        std::fs::create_dir_all(cwd.join("top/private")).unwrap();
+        std::fs::write(cwd.join("top/private/a.txt"), "hidden-line\n").unwrap();
+        std::fs::write(cwd.join("top/b.txt"), "shown-line\n").unwrap();
+        assert!(run_git(&cwd, &["add", "-A"], &[]).await.is_ok());
+
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(GitReadTool::new(vec![])));
+        registry.register(Arc::new(GitCommitTool::new(vec![])));
+        registry.register(Arc::new(MoveFileTool::new(vec![])));
+        registry.register(Arc::new(ReadFileTool));
+        registry.restrict(&[cwd.join("top/private")]);
+        assert_eq!(registry.definitions().len(), 4);
+
+        let ctx = ToolExecutionContext {
+            scrubber: None,
+            cwd: cwd.clone(),
+            confiner: Arc::new(aivyx_sandbox::NoopConfiner),
+            cancellation: CancellationToken::new(),
+        };
+        let run = async |name: &str, args: serde_json::Value| {
+            format!("{:?}", registry.get(name).unwrap().execute(args, &ctx).await)
+        };
+        let moved = registry
+            .get("move_file")
+            .unwrap()
+            .permission_request(&serde_json::json!({"from": "top", "to": "other"}), &cwd);
+        assert!(format!("{moved:?}").contains("deny_paths"), "{moved:?}");
+        let read = run("git_read", serde_json::json!({"mode": "diff", "staged": true})).await;
+        assert!(read.contains("shown-line") && !read.contains("hidden-line"), "{read}");
+        run("git_commit", serde_json::json!({"message": "m"})).await;
+        let tree = run_git(&cwd, &["ls-tree", "-r", "--name-only", "HEAD"], &[]).await.unwrap();
+        let tree = format!("{tree:?}");
+        assert!(tree.contains("b.txt") && !tree.contains("private"), "{tree}");
     }
 }

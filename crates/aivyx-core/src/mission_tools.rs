@@ -112,7 +112,20 @@ impl Tool for DecomposeTaskTool {
         let args: DecomposeTaskArgs = serde_json::from_value(arguments)
             .map_err(|err| ToolError::InvalidArguments(err.to_string()))?;
 
-        for step in &args.steps {
+        // A plan ends an unattended run once it has a summary, so an empty
+        // one must not replace the real one.
+        if args.steps.is_empty() {
+            return Ok(ToolOutput::Error(
+                "a mission needs at least one step; nothing was stored".to_string(),
+            ));
+        }
+        for (i, step) in args.steps.iter().enumerate() {
+            if step.task.trim().is_empty() {
+                return Ok(ToolOutput::Error(format!(
+                    "step {} has no task; nothing was stored",
+                    i + 1
+                )));
+            }
             if step.member == self.config.team.lead {
                 return Ok(ToolOutput::Error(format!(
                     "cannot delegate a step to the team's own lead ({:?}) -- delegate to one \
@@ -242,10 +255,13 @@ impl Tool for VerifyOutputTool {
 
         let mut plan = self.config.plan.lock().unwrap();
         let Some(step) = plan.steps.iter_mut().find(|s| s.id == args.step_id) else {
-            return Ok(ToolOutput::Error(format!(
-                "unknown step_id: {} -- no such step in the current mission plan",
-                args.step_id
-            )));
+            return Ok(ToolOutput::Error(match plan.steps.len() {
+                0 => "there is no mission plan -- call decompose_task first".to_string(),
+                last => format!(
+                    "unknown step_id: {} -- the current mission plan has steps 1 to {last}",
+                    args.step_id
+                ),
+            }));
         };
         step.status = match args.verdict {
             Verdict::Pass => StepStatus::Verified,
@@ -336,13 +352,28 @@ impl Tool for SynthesizeResultsTool {
             plan.summary = Some(args.summary);
             plan.clone()
         };
+        let open: Vec<String> = updated_plan
+            .steps
+            .iter()
+            .filter_map(|step| match step.status {
+                StepStatus::Verified => None,
+                StepStatus::Failed => Some(format!("step {} failed", step.id)),
+                _ => Some(format!("step {} not verified", step.id)),
+            })
+            .collect();
         let _ = self
             .config
             .events_tx
             .send(AgentEvent::MissionsUpdated(updated_plan));
-        Ok(ToolOutput::Ok(format!(
-            "mission synthesis recorded ({char_count} chars, {line_count} line(s))"
-        )))
+        let mut message =
+            format!("mission synthesis recorded ({char_count} chars, {line_count} line(s))");
+        if !open.is_empty() {
+            message.push_str(&format!(
+                "\nBut {} -- finish them and call this again, or say so in your answer",
+                open.join(", ")
+            ));
+        }
+        Ok(ToolOutput::Ok(message))
     }
 }
 
@@ -628,5 +659,48 @@ mod mission_tools_tests {
             }
         }
         assert!(found, "expected a MissionsUpdated event");
+    }
+
+    async fn run(tool: &dyn Tool, arguments: serde_json::Value) -> ToolOutput {
+        tool.execute(arguments, &ctx()).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_empty_plan_is_refused_and_leaves_the_old_one() {
+        let cfg = config(tokio::sync::mpsc::unbounded_channel().0, simple_team());
+        let tool = DecomposeTaskTool::new(cfg.clone());
+        let step = |task: &str| serde_json::json!({"member": "implementer", "task": task});
+        run(&tool, serde_json::json!({"mission": "m", "steps": [step("a")]})).await;
+        for steps in [serde_json::json!([]), serde_json::json!([step(" ")])] {
+            let output = run(&tool, serde_json::json!({"mission": "m", "steps": steps})).await;
+            assert!(matches!(output, ToolOutput::Error(_)), "{output:?}");
+        }
+        assert_eq!(cfg.plan.lock().unwrap().steps.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn verifying_without_a_plan_says_there_is_none() {
+        let cfg = config(tokio::sync::mpsc::unbounded_channel().0, simple_team());
+        let args = serde_json::json!({"step_id": 1, "verdict": "pass", "notes": ""});
+        let output = run(&VerifyOutputTool::new(cfg), args).await;
+        assert!(matches!(&output, ToolOutput::Error(t) if t.contains("decompose_task")), "{output:?}");
+    }
+
+    /// The summary ends an unattended mission, so the lead is told which
+    /// steps it hasn't passed.
+    #[tokio::test]
+    async fn a_summary_names_the_steps_that_did_not_pass() {
+        let cfg = config(tokio::sync::mpsc::unbounded_channel().0, simple_team());
+        let step = serde_json::json!({"member": "implementer", "task": "t"});
+        let args = serde_json::json!({"mission": "m", "steps": [step, step, step]});
+        run(&DecomposeTaskTool::new(cfg.clone()), args).await;
+        let verify = VerifyOutputTool::new(cfg.clone());
+        run(&verify, serde_json::json!({"step_id": 1, "verdict": "pass", "notes": ""})).await;
+        run(&verify, serde_json::json!({"step_id": 2, "verdict": "fail", "notes": ""})).await;
+        let summary = serde_json::json!({"summary": "all done"});
+        let output = run(&SynthesizeResultsTool::new(cfg), summary).await;
+        let ToolOutput::Ok(text) = &output else { panic!("{output:?}") };
+        assert!(text.contains("step 2 failed") && text.contains("step 3 not verified"), "{text}");
+        assert!(!text.contains("step 1"), "{text}");
     }
 }

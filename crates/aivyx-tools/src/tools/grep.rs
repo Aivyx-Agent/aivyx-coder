@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use aivyx_sandbox::{ActionKind, PermissionRequest, PermissionTarget, path_is_denied};
 use aivyx_types::{ToolDefinition, ToolOutput};
@@ -60,6 +61,10 @@ impl GrepTool {
 impl Tool for GrepTool {
     fn name(&self) -> &str {
         "grep"
+    }
+
+    fn restricted(&self, extra: &[PathBuf]) -> Option<Arc<dyn Tool>> {
+        Some(Arc::new(Self::new([self.deny_paths.as_slice(), extra].concat())))
     }
 
     fn mutates_outside_session(&self) -> bool {

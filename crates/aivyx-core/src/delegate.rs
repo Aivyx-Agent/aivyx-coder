@@ -32,6 +32,7 @@ use tokio::sync::mpsc;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::agent::{Agent, AgentConfig, AgentEvent, EditFormat};
+use crate::sub_agent::{Exchange, SubAgent, own_task_list};
 
 #[derive(Deserialize, JsonSchema)]
 struct DelegateTaskArgs {
@@ -39,31 +40,6 @@ struct DelegateTaskArgs {
     /// sub-agent — it starts with no context beyond this text.
     task: String,
 }
-
-/// Appended to a sub-agent's accumulated text when its iteration budget
-/// runs out before it produces a natural final answer — the tool still
-/// returns `Ok`, never an error, since the sub-agent may have done real,
-/// useful work even if incomplete.
-const CUTOFF_NOTICE: &str = "\n\n(sub-agent stopped: reached its iteration budget before \
-finishing — the above is its best-effort partial result.)";
-
-/// The same for an exchange the user cancelled.
-const CANCELLED_NOTICE: &str = "\n\n(sub-agent stopped: the turn was cancelled before it \
-finished — the above is its best-effort partial result.)";
-
-/// Mirrors `CUTOFF_NOTICE` but for the injection-taint stop condition below —
-/// added alongside Task 3's `run_turn`-internal mid-turn taint check. That
-/// internal check has no effect on a sub-agent: its own `AgentConfig` fixes
-/// `max_tool_iterations` at 1 (see this file's own `max_tool_iterations: 1`
-/// comment), so every `run_turn`/"continue" call here is already exactly one
-/// iteration — the internal check and the pre-existing cap-pause always fire
-/// on the same call. This outer loop's own taint check (below) is therefore
-/// the only place that can stop a *second* delegated round-trip's tool call
-/// from executing once a result is flagged, mirroring
-/// `aivyx-mcp-server::session::run_bounded_turn`'s identical fix for the
-/// identical `max_tool_iterations: 1` shape.
-const INJECTION_CUTOFF_NOTICE: &str = "\n\n(sub-agent stopped: a tool result was flagged as a \
-possible prompt injection — the above is its best-effort partial result.)";
 
 const NO_TEXT_RESPONSE: &str = "(the sub-agent produced no text response)";
 
@@ -170,6 +146,7 @@ impl DelegateTaskTool {
 fn build_sub_agent(
     config: &DelegateTaskConfig,
     sub_executor: ToolExecutor,
+    tasks: Arc<std::sync::Mutex<Vec<aivyx_types::Task>>>,
     sub_tx: UnboundedSender<AgentEvent>,
 ) -> Agent {
     let mut sub_agent = Agent::new(
@@ -196,7 +173,7 @@ fn build_sub_agent(
             context_tokens: config.context_tokens,
             edit_format: config.edit_format,
         },
-        Arc::default(),
+        tasks,
         config.plan_mode.clone(),
         config.autonomous_mode.clone(),
         sub_tx,
@@ -287,8 +264,10 @@ impl Tool for DelegateTaskTool {
         let args: DelegateTaskArgs = serde_json::from_value(arguments)
             .map_err(|err| ToolError::InvalidArguments(err.to_string()))?;
 
+        let mut registry = self.config.sub_agent_registry.clone();
+        let tasks = own_task_list(&mut registry, &self.config.plan_mode);
         let mut sub_executor = ToolExecutor::new(
-            self.config.sub_agent_registry.clone(),
+            registry,
             Arc::clone(&self.config.gate),
             Arc::clone(&self.config.confiner),
         );
@@ -307,97 +286,19 @@ impl Tool for DelegateTaskTool {
             );
         }
 
-        // The sub-agent gets its own event channel — sharing the parent's
-        // directly would make its ToolCallDetected/ToolResult/TextDelta
-        // events indistinguishable from the parent's own in the
-        // transcript. A background task drains it for the duration of
-        // this call, forwarding each event wrapped in
-        // `AgentEvent::SubAgentActivity` onto the parent's real channel,
-        // and — since `AgentEvent` doesn't expose the sub-agent's
-        // assembled response text directly — also accumulates
-        // `TextDelta` content into `accumulated`, which is what this
-        // tool call ultimately returns. Note this is *every* TextDelta
-        // across every internal round-trip, not just the sub-agent's
-        // final turn — a sub-agent that narrates between tool calls
-        // ("let me check X...") has that narration folded in alongside
-        // its actual final summary. Mild context bloat, not a
-        // correctness issue (the system prompt nudges toward one final
-        // summary); isolating just the last turn's text would need
-        // tracking turn boundaries here, left as a possible future
-        // refinement.
-        let (sub_tx, mut sub_rx) = mpsc::unbounded_channel();
-        let accumulated = Arc::new(std::sync::Mutex::new(String::new()));
-        let accumulated_for_task = Arc::clone(&accumulated);
-        let parent_tx = self.config.events_tx.clone();
-        let forward_task = tokio::spawn(async move {
-            while let Some(event) = sub_rx.recv().await {
-                if let AgentEvent::TextDelta(text) = &event {
-                    accumulated_for_task.lock().unwrap().push_str(text);
-                }
-                let _ = parent_tx.send(AgentEvent::SubAgentActivity(Box::new(event)));
-            }
-        });
-
-        let mut sub_agent = build_sub_agent(&self.config, sub_executor, sub_tx);
-
-        let max_iterations = self.config.max_iterations.max(1);
-        let mut result = sub_agent
-            .run_turn(args.task, &ctx.cwd, ctx.cancellation.clone())
-            .await;
-        let mut iterations_used = 1u32;
-        // See `INJECTION_CUTOFF_NOTICE`'s doc comment above -- `current()`,
-        // not `take()`: this is the parent's own *shared* `injection_taint`
-        // (`DelegateTaskConfig::injection_taint`'s doc comment), so consuming
-        // it here would clear the flag the parent's own `ConfirmationGate`
-        // and autonomous driver still need to see.
-        let is_injection_tainted = || {
-            self.config.autonomous_mode.active() && self.config.injection_taint.current().is_some()
+        // Its own event channel: sent straight to the parent's, its events
+        // would look like the parent's own in the transcript.
+        let (sub_tx, events) = mpsc::unbounded_channel();
+        let agent = build_sub_agent(&self.config, sub_executor, tasks, sub_tx);
+        let run = Exchange {
+            events_tx: &self.config.events_tx,
+            max_iterations: self.config.max_iterations,
+            autonomous_mode: &self.config.autonomous_mode,
+            injection_taint: &self.config.injection_taint,
+            failed: "sub-agent failed",
+            empty: NO_TEXT_RESPONSE,
         };
-        while result.is_ok()
-            && sub_agent.last_turn_paused()
-            && iterations_used < max_iterations
-            && !ctx.cancellation.is_cancelled()
-            && !is_injection_tainted()
-        {
-            iterations_used += 1;
-            result = sub_agent
-                .run_turn("continue".to_string(), &ctx.cwd, ctx.cancellation.clone())
-                .await;
-        }
-        let paused = result.is_ok() && sub_agent.last_turn_paused();
-        let cap_hit = paused && !is_injection_tainted();
-        let injection_hit = paused && is_injection_tainted();
-
-        // Taken before `drop(sub_agent)` below: `accumulated` has no reply that
-        // was only reasoning (`Agent::answer_tail`).
-        let answer_tail = sub_agent.answer_tail();
-
-        // Dropping the sub-agent drops its `sub_tx` (the only remaining
-        // sender), closing the channel so `forward_task`'s `recv()` loop
-        // ends and it can be awaited to completion.
-        drop(sub_agent);
-        let _ = forward_task.await;
-
-        match result {
-            Err(err) => Ok(ToolOutput::Error(format!("sub-agent failed: {err}"))),
-            Ok(()) => {
-                let text = Arc::try_unwrap(accumulated)
-                    .map(|m| m.into_inner().unwrap())
-                    .unwrap_or_default();
-                let mut text = answer_tail.complete(text);
-                if injection_hit {
-                    text.push_str(INJECTION_CUTOFF_NOTICE);
-                } else if ctx.cancellation.is_cancelled() {
-                    text.push_str(CANCELLED_NOTICE);
-                } else if cap_hit {
-                    text.push_str(CUTOFF_NOTICE);
-                }
-                if text.trim().is_empty() {
-                    text = NO_TEXT_RESPONSE.to_string();
-                }
-                Ok(ToolOutput::Ok(text))
-            }
-        }
+        Ok(SubAgent { agent, events }.exchange(args.task, ctx, &run).await)
     }
 }
 
@@ -850,7 +751,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            matches!(&output, ToolOutput::Ok(text) if text == "wrote the file"),
+            matches!(&output, ToolOutput::Ok(text) if text == "wrote the file\n\nChanged: new.txt (+1, new)"),
             "unexpected output: {output:?}"
         );
 
@@ -1231,7 +1132,7 @@ mod tests {
         );
         let (sub_tx, _sub_rx) = mpsc::unbounded_channel();
 
-        let agent = build_sub_agent(&config, sub_executor, sub_tx);
+        let agent = build_sub_agent(&config, sub_executor, Arc::default(), sub_tx);
 
         assert_eq!(agent.generated_ignore(), ["custom.log".to_string()]);
     }

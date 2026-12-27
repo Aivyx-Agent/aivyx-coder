@@ -37,18 +37,10 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::agent::{Agent, AgentConfig, AgentEvent, EditFormat};
 use crate::delegate_to_specialist::{
-    compute_specialist_registry, specialist_names, specialist_roster_description,
+    specialist_names, specialist_registry, specialist_roster_description,
 };
+use crate::sub_agent::{Exchange, SubAgent, edit_format_for, own_task_list};
 
-/// Mirrors `delegate_to_specialist.rs`'s own identical constants -- same
-/// wording, kept consistent across both sibling modules.
-const CUTOFF_NOTICE: &str = "\n\n(sub-agent stopped: reached its iteration budget before \
-finishing — the above is its best-effort partial result.)";
-/// The same for an exchange the user cancelled.
-const CANCELLED_NOTICE: &str = "\n\n(sub-agent stopped: the turn was cancelled before it \
-finished — the above is its best-effort partial result.)";
-const INJECTION_CUTOFF_NOTICE: &str = "\n\n(sub-agent stopped: a tool result was flagged as a \
-possible prompt injection — the above is its best-effort partial result.)";
 const NO_TEXT_RESPONSE: &str = "(the specialist produced no text response)";
 
 /// A specialist's own registry gets `spawn_specialist`/`query_specialist`/
@@ -71,21 +63,9 @@ const NO_TEXT_RESPONSE: &str = "(the specialist produced no text response)";
 /// shared snapshot.
 const MAX_SPECIALIST_SPAWN_DEPTH: u32 = 1;
 
-/// The barrier-sync channel `run_bounded_exchange` and `forward_task` use
-/// to agree the accumulator has caught up -- see `run_bounded_exchange`'s
-/// doc comment for the full rationale.
-type BarrierSender = mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>;
-
 struct ParkedSpecialistSession {
-    agent: Agent,
+    agent: SubAgent,
     member: String,
-    forward_task: tokio::task::JoinHandle<()>,
-    accumulated: Arc<Mutex<String>>,
-    /// See `run_bounded_exchange`'s barrier-sync comment: send a oneshot
-    /// reply channel here and await it to be sure `forward_task` has
-    /// drained every event sent by the exchange that just finished before
-    /// `accumulated` is read.
-    barrier_tx: BarrierSender,
     last_active: Instant,
     /// Who opened this session -- the lead, or a specialist (by its own
     /// session_id). `query_specialist`/`close_specialist` check this
@@ -116,20 +96,88 @@ struct SessionPoolState {
     /// for these -- `query_specialist` rebuilds one on first use;
     /// `close_specialist` can also discard one unused.
     dehydrated: HashMap<String, PersistedSpecialistSession>,
+    /// The ids of the sessions in the middle of an exchange. They are out of
+    /// `sessions`, but keep their slot; more than one when a specialist
+    /// waits for another it asked.
+    working: Vec<String>,
     max_concurrent: usize,
     idle_timeout: Duration,
 }
 
 impl SessionPoolState {
+    fn has_room(&self) -> bool {
+        self.sessions.len() + self.dehydrated.len() + self.working.len() < self.max_concurrent
+    }
+
+    /// Drops the sessions the specialist in session `id` opened, once that
+    /// one is gone: nobody else may use them, and they would keep their
+    /// slots. Returns whose they were.
+    fn close_opened_by(&mut self, id: &str) -> Vec<String> {
+        let mut closed = Vec::new();
+        let theirs = |owner: &SessionOwner| *owner == SessionOwner::Specialist(id.to_string());
+        self.sessions.retain(|_, s| {
+            let gone = theirs(&s.owner);
+            if gone {
+                closed.push(s.member.clone());
+            }
+            !gone
+        });
+        self.dehydrated.retain(|_, s| {
+            let gone = theirs(&s.owner);
+            if gone {
+                closed.push(s.member.clone());
+            }
+            !gone
+        });
+        closed.sort();
+        closed
+    }
+
     /// Removes every session idle longer than `idle_timeout`. Called at
     /// the top of every `take`/`insert_new`/`has_room` so staleness is
     /// judged relative to "now", not to whenever the pool was last
     /// touched -- mirrors `aivyx-mcp-server/src/server.rs`'s
-    /// `SessionMap::evict_stale`.
+    /// `SessionMap::evict_stale`. Not while an exchange runs: the lead can't
+    /// use the others then (see `Working`).
     fn evict_stale(&mut self) {
+        if !self.working.is_empty() {
+            return;
+        }
         let idle_timeout = self.idle_timeout;
-        self.sessions
-            .retain(|_, s| s.last_active.elapsed() < idle_timeout);
+        let mut gone = Vec::new();
+        self.sessions.retain(|id, s| {
+            let keep = s.last_active.elapsed() < idle_timeout;
+            if !keep {
+                gone.push(id.clone());
+            }
+            keep
+        });
+        for id in gone {
+            self.close_opened_by(&id);
+        }
+    }
+}
+
+/// Marks a session as working, from before its exchange until after it is
+/// back in the pool (or dropped). It holds the session's slot, and on drop
+/// moves the other sessions' idle clocks on by the time it took: on a local
+/// model one exchange can take longer than the whole idle limit.
+struct Working {
+    pool: SpecialistSessionPool,
+    id: String,
+    since: Instant,
+}
+
+impl Drop for Working {
+    fn drop(&mut self) {
+        let shared = self.pool.state();
+        let mut state = shared.lock().unwrap();
+        state.working.retain(|id| *id != self.id);
+        let took = self.since.elapsed();
+        let now = Instant::now();
+        for session in state.sessions.values_mut() {
+            session.last_active = (session.last_active + took).min(now);
+        }
     }
 }
 
@@ -162,6 +210,7 @@ impl SpecialistSessionPool {
             inner: PoolRef::Owned(Arc::new(Mutex::new(SessionPoolState {
                 sessions: HashMap::new(),
                 dehydrated: HashMap::new(),
+                working: Vec::new(),
                 max_concurrent,
                 idle_timeout,
             }))),
@@ -189,6 +238,7 @@ impl SpecialistSessionPool {
                 Arc::new(Mutex::new(SessionPoolState {
                     sessions: HashMap::new(),
                     dehydrated: HashMap::new(),
+                    working: Vec::new(),
                     max_concurrent: 0,
                     idle_timeout: Duration::ZERO,
                 }))
@@ -204,11 +254,27 @@ impl SpecialistSessionPool {
         }
     }
 
-    fn has_room(&self) -> bool {
+    /// Takes a slot for the new session `id`, or `None` when all are taken.
+    fn open(&self, id: &str) -> Option<Working> {
         let shared = self.state();
         let mut state = shared.lock().unwrap();
         state.evict_stale();
-        state.sessions.len() + state.dehydrated.len() < state.max_concurrent
+        if !state.has_room() {
+            return None;
+        }
+        state.working.push(id.to_string());
+        drop(state);
+        Some(Working { pool: self.clone(), id: id.to_string(), since: Instant::now() })
+    }
+
+    /// Keeps the slot of session `id`, just taken out of the pool.
+    fn work(&self, id: &str) -> Working {
+        self.state().lock().unwrap().working.push(id.to_string());
+        Working { pool: self.clone(), id: id.to_string(), since: Instant::now() }
+    }
+
+    fn close_opened_by(&self, id: &str) -> Vec<String> {
+        self.state().lock().unwrap().close_opened_by(id)
     }
 
     pub fn max_concurrent(&self) -> usize {
@@ -290,6 +356,7 @@ impl SpecialistSessionPool {
             .map(|(id, s)| format!("{id} ({})", s.member))
             .collect();
         dehydrated.sort();
+        let working = state.working.len();
         drop(state);
 
         let mut parts = Vec::new();
@@ -302,6 +369,9 @@ impl SpecialistSessionPool {
                 dehydrated.len(),
                 dehydrated.join(", ")
             ));
+        }
+        if working > 0 {
+            parts.push(format!("{working} working right now"));
         }
         parts.join("; ")
     }
@@ -337,22 +407,6 @@ impl SpecialistSessionPool {
     /// that caller was never authorized to touch it.
     fn restore_untouched(&self, id: String, session: ParkedSpecialistSession) {
         self.state().lock().unwrap().sessions.insert(id, session);
-    }
-
-    /// Inserts a brand-new session, enforcing the concurrent-session cap.
-    /// `Err(max_concurrent)` if the pool is already full at the moment of
-    /// insertion -- callers should prefer checking `has_room()` first to
-    /// avoid running a wasted specialist turn, but this is still checked
-    /// here too as the authoritative guard.
-    fn insert_new(&self, id: String, session: ParkedSpecialistSession) -> Result<(), usize> {
-        let shared = self.state();
-        let mut state = shared.lock().unwrap();
-        state.evict_stale();
-        if state.sessions.len() + state.dehydrated.len() >= state.max_concurrent {
-            return Err(state.max_concurrent);
-        }
-        state.sessions.insert(id, session);
-        Ok(())
     }
 
     /// Loads a previously-persisted set of specialist sessions into the
@@ -398,7 +452,7 @@ impl SpecialistSessionPool {
                 .map(|(id, session)| PersistedSpecialistSession {
                     session_id: id.clone(),
                     member: session.member.clone(),
-                    history: session.agent.history_snapshot(),
+                    history: session.agent.agent.history_snapshot(),
                     owner: session.owner.clone(),
                 }),
         );
@@ -456,125 +510,45 @@ pub struct SpecialistSessionsConfig {
     pub caller: SessionOwner,
 }
 
-/// Runs one bounded exchange against `agent` (a `run_turn` call, then the
-/// same "continue" loop `delegate_to_specialist::execute` uses for a
-/// single exchange, bounded by `config.max_iterations`), draining
-/// `accumulated` into the returned `ToolOutput` and leaving it empty for
-/// the next exchange (`std::mem::take`, not `Arc::try_unwrap` --
-/// `accumulated` must survive for a possible future exchange on the same
-/// session, unlike `delegate_to_specialist`'s one-shot teardown). Used by
-/// both `spawn_specialist` (the first exchange, right after constructing
-/// `agent`) and `query_specialist` (every later exchange on an
-/// already-parked `agent`) -- the only difference between the two call
-/// sites is whether `agent` was just constructed or was already sitting
-/// in the pool.
-///
-/// `barrier_tx` exists to close a real race: `agent.run_turn` sends every
-/// `AgentEvent` for the exchange synchronously into the `sub_tx`/`sub_rx`
-/// channel before it returns (confirmed against `Agent::emit`'s plain,
-/// non-async `self.events_tx.send(event)`), but `forward_task` (spawned in
-/// `build_specialist_agent`) drains that channel and updates `accumulated`
-/// on its own schedule as a separately-spawned task -- there is no
-/// guarantee it has caught up by the time this function would otherwise
-/// read `accumulated` right after `run_turn` resolves.
-/// `delegate_to_specialist::execute` sidesteps this by dropping its
-/// one-shot specialist (closing the channel) and awaiting `forward_task`
-/// to completion before reading its own `accumulated`; that isn't
-/// available here since the whole point of this module is to keep the
-/// specialist (and its event channel) alive across exchanges. Sending a
-/// oneshot reply channel through `barrier_tx` and awaiting the reply
-/// instead gives a deterministic synchronization point: `forward_task`'s
-/// `biased` `select!` always prefers draining `sub_rx` over servicing a
-/// barrier request, so replying to a barrier request guarantees every
-/// event sent before that request was already forwarded/accumulated.
-async fn run_bounded_exchange(
-    agent: &mut Agent,
-    input: String,
-    ctx: &ToolExecutionContext,
-    config: &SpecialistSessionsConfig,
-    accumulated: &Arc<Mutex<String>>,
-    barrier_tx: &BarrierSender,
-) -> ToolOutput {
-    let max_iterations = config.max_iterations.max(1);
-    let mut result = agent
-        .run_turn(input, &ctx.cwd, ctx.cancellation.clone())
-        .await;
-    let mut iterations_used = 1u32;
-    let is_injection_tainted =
-        || config.autonomous_mode.active() && config.injection_taint.current().is_some();
-    while result.is_ok()
-        && agent.last_turn_paused()
-        && iterations_used < max_iterations
-        && !ctx.cancellation.is_cancelled()
-        && !is_injection_tainted()
-    {
-        iterations_used += 1;
-        result = agent
-            .run_turn("continue".to_string(), &ctx.cwd, ctx.cancellation.clone())
-            .await;
-    }
-    let paused = result.is_ok() && agent.last_turn_paused();
-    let cap_hit = paused && !is_injection_tainted();
-    let injection_hit = paused && is_injection_tainted();
-
-    // See the doc comment above: block until `forward_task` confirms it
-    // has drained every event this exchange sent, so the read below never
-    // races it. If `forward_task` has already exited (the channel is
-    // closed), `send` fails and there is nothing to wait for.
-    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-    if barrier_tx.send(reply_tx).is_ok() {
-        let _ = reply_rx.await;
+impl SpecialistSessionsConfig {
+    async fn exchange(
+        &self,
+        agent: &mut SubAgent,
+        input: String,
+        ctx: &ToolExecutionContext,
+    ) -> ToolOutput {
+        let run = Exchange {
+            events_tx: &self.events_tx,
+            max_iterations: self.max_iterations,
+            autonomous_mode: &self.autonomous_mode,
+            injection_taint: &self.injection_taint,
+            failed: "specialist turn failed",
+            empty: NO_TEXT_RESPONSE,
+        };
+        agent.exchange(input, ctx, &run).await
     }
 
-    // Drained unconditionally, before branching on `result`: a failed turn
-    // can still have emitted `TextDelta` text before it errored (e.g. a
-    // stream that yields partial text then an error event), and the
-    // session is put back into the pool on both success AND failure --
-    // leaving `accumulated` undrained on the `Err` arm would leak this
-    // exchange's partial text into the next exchange's output the next
-    // time this function runs on the same session.
-    let drained = std::mem::take(&mut *accumulated.lock().unwrap());
-    match result {
-        Err(err) => ToolOutput::Error(format!("specialist turn failed: {err}")),
-        Ok(()) => {
-            // `accumulated` has no reply that was only reasoning.
-            let mut text = agent.answer_tail().complete(drained);
-            if injection_hit {
-                text.push_str(INJECTION_CUTOFF_NOTICE);
-            } else if ctx.cancellation.is_cancelled() {
-                text.push_str(CANCELLED_NOTICE);
-            } else if cap_hit {
-                text.push_str(CUTOFF_NOTICE);
-            }
-            if text.trim().is_empty() {
-                text = NO_TEXT_RESPONSE.to_string();
-            }
-            ToolOutput::Ok(text)
-        }
+    fn announce_open_sessions(&self) {
+        let open = self.pool.open_sessions();
+        let _ = self.events_tx.send(AgentEvent::SpecialistSessionsUpdated(open));
     }
 }
 
-/// Builds a fresh specialist `Agent` for `member`, identical construction
-/// to `delegate_to_specialist::execute`'s own (same attenuated registry,
-/// same shared gate/confiner/checkpointer/injection-taint/plan-mode/
-/// autonomous-mode, same event-forwarding task). Returns the agent, its
-/// forward-task handle, the shared accumulator, and the barrier-sync
-/// sender `run_bounded_exchange` uses to know `forward_task` has caught
-/// up (see that function's doc comment) -- the caller
-/// (`SpawnSpecialistTool::execute`) still owns running the first exchange
-/// and deciding whether to park the result.
+/// Builds a fresh specialist for `member`, set up as
+/// `delegate_to_specialist` sets up its own, plus the session tools.
 fn build_specialist_agent(
     member: &aivyx_team::TeamMember,
     config: &SpecialistSessionsConfig,
     cwd: &std::path::Path,
     own_session_id: &str,
-) -> (
-    Agent,
-    tokio::task::JoinHandle<()>,
-    Arc<Mutex<String>>,
-    BarrierSender,
-) {
-    let mut specialist_registry = compute_specialist_registry(member, &config.parent_registry);
+) -> SubAgent {
+    let mut specialist_registry = specialist_registry(
+        member,
+        &config.parent_registry,
+        cwd,
+        config.verification.is_some(),
+    );
+    let tasks = own_task_list(&mut specialist_registry, &config.plan_mode);
     // `compute_specialist_registry`'s own snapshot (`config.parent_registry`)
     // structurally excludes spawn_specialist/query_specialist/
     // close_specialist/the three mission tools/delegate_to_specialist --
@@ -632,54 +606,8 @@ fn build_specialist_agent(
         );
     }
 
-    let (sub_tx, mut sub_rx) = mpsc::unbounded_channel();
-    let (barrier_tx, mut barrier_rx) =
-        mpsc::unbounded_channel::<tokio::sync::oneshot::Sender<()>>();
-    let accumulated = Arc::new(Mutex::new(String::new()));
-    let accumulated_for_task = Arc::clone(&accumulated);
-    let parent_tx = config.events_tx.clone();
-    let forward_task = tokio::spawn(async move {
-        // `biased` always checks `sub_rx` first: as long as it has a
-        // buffered event, this loop keeps draining it before ever
-        // servicing a pending barrier request -- see
-        // `run_bounded_exchange`'s doc comment for why that ordering is
-        // what makes the barrier reply a valid synchronization point.
-        loop {
-            tokio::select! {
-                biased;
-                maybe_event = sub_rx.recv() => {
-                    match maybe_event {
-                        Some(event) => {
-                            if let AgentEvent::TextDelta(text) = &event {
-                                accumulated_for_task.lock().unwrap().push_str(text);
-                            }
-                            let _ = parent_tx.send(AgentEvent::SubAgentActivity(Box::new(event)));
-                        }
-                        None => break,
-                    }
-                }
-                maybe_barrier = barrier_rx.recv() => {
-                    match maybe_barrier {
-                        Some(reply) => {
-                            // Defensive: with `biased` this should already
-                            // be empty, but drain unconditionally so the
-                            // reply's guarantee never depends on `select!`
-                            // internals.
-                            while let Ok(event) = sub_rx.try_recv() {
-                                if let AgentEvent::TextDelta(text) = &event {
-                                    accumulated_for_task.lock().unwrap().push_str(text);
-                                }
-                                let _ = parent_tx.send(AgentEvent::SubAgentActivity(Box::new(event)));
-                            }
-                            let _ = reply.send(());
-                        }
-                        None => break,
-                    }
-                }
-            }
-        }
-    });
-
+    let edit_format = edit_format_for(&sub_executor, config.edit_format);
+    let (sub_tx, events) = mpsc::unbounded_channel();
     let mut agent = Agent::new(
         Arc::clone(&config.llm),
         sub_executor,
@@ -687,9 +615,9 @@ fn build_specialist_agent(
         AgentConfig {
             max_tool_iterations: 1,
             context_tokens: config.context_tokens,
-            edit_format: config.edit_format,
+            edit_format,
         },
-        Arc::default(),
+        tasks,
         config.plan_mode.clone(),
         config.autonomous_mode.clone(),
         sub_tx,
@@ -698,7 +626,7 @@ fn build_specialist_agent(
         agent.set_route_task(task.parse().unwrap_or_else(|never| match never {}));
     }
     if let Some((map, budget)) = &config.repo_map {
-        let map = crate::specialist_enforcement::scoped_repo_map(map, member);
+        let map = crate::specialist_enforcement::scoped_repo_map(map, member, cwd);
         agent.set_repo_map(map, *budget);
     }
     if let Some((command, max_retries)) = &config.verification {
@@ -715,7 +643,7 @@ fn build_specialist_agent(
     // ignore` list.
     agent.set_generated_ignore(config.generated_ignore.clone());
 
-    (agent, forward_task, accumulated, barrier_tx)
+    SubAgent { agent, events }
 }
 
 fn internal_permission_request(tool_name: &str) -> Result<PermissionRequest, ToolError> {
@@ -727,6 +655,15 @@ fn internal_permission_request(tool_name: &str) -> Result<PermissionRequest, Too
         preview: None,
         diff: None,
     })
+}
+
+/// The end of a close message, naming the sessions that went with it.
+fn also_closed(members: &[String]) -> String {
+    if members.is_empty() {
+        String::new()
+    } else {
+        format!("; the sessions it had opened are closed too: {}", members.join(", "))
+    }
 }
 
 /// Shared by `query_specialist`/`close_specialist`'s ownership checks --
@@ -831,57 +768,35 @@ impl Tool for SpawnSpecialistTool {
             )));
         };
 
-        if !self.config.pool.has_room() {
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let Some(working) = self.config.pool.open(&session_id) else {
             return Ok(ToolOutput::Error(format!(
-                "cannot open a new specialist session: {} are already open ({}) -- close one \
-                with close_specialist first",
+                "cannot open a new specialist session: at most {} may be open ({}) -- close one \
+                 with close_specialist first, or use delegate_to_specialist",
                 self.config.pool.max_concurrent(),
                 self.config.pool.open_sessions_description()
             )));
-        }
-
-        let session_id = uuid::Uuid::new_v4().to_string();
-        let (mut agent, forward_task, accumulated, barrier_tx) =
-            build_specialist_agent(member, &self.config, &ctx.cwd, &session_id);
-        let output = run_bounded_exchange(
-            &mut agent,
-            args.task,
-            ctx,
-            &self.config,
-            &accumulated,
-            &barrier_tx,
-        )
-        .await;
+        };
+        let mut agent = build_specialist_agent(member, &self.config, &ctx.cwd, &session_id);
+        let output = self.config.exchange(&mut agent, args.task, ctx).await;
 
         let ToolOutput::Ok(text) = output else {
             drop(agent);
-            let _ = forward_task.await;
+            if !self.config.pool.close_opened_by(&session_id).is_empty() {
+                self.config.announce_open_sessions();
+            }
             return Ok(output);
         };
 
         let session = ParkedSpecialistSession {
             agent,
             member: member.name.clone(),
-            forward_task,
-            accumulated,
-            barrier_tx,
             last_active: Instant::now(),
             owner: self.config.caller.clone(),
         };
-        if let Err(max) = self.config.pool.insert_new(session_id.clone(), session) {
-            return Ok(ToolOutput::Error(format!(
-                "cannot open a new specialist session: {max} are already open ({}) -- close \
-                one with close_specialist first",
-                self.config.pool.open_sessions_description()
-            )));
-        }
-
-        let _ = self
-            .config
-            .events_tx
-            .send(AgentEvent::SpecialistSessionsUpdated(
-                self.config.pool.open_sessions(),
-            ));
+        self.config.pool.put_back(session_id.clone(), session);
+        drop(working);
+        self.config.announce_open_sessions();
 
         Ok(ToolOutput::Ok(format!(
             "session_id: {session_id}\n\n{text}"
@@ -980,16 +895,13 @@ impl Tool for QuerySpecialistTool {
                     args.session_id, persisted.member
                 )));
             };
-            let (mut agent, forward_task, accumulated, barrier_tx) =
+            let mut agent =
                 build_specialist_agent(member, &self.config, &ctx.cwd, &args.session_id);
-            agent.restore_history(persisted.history);
+            agent.agent.restore_history(persisted.history);
             brought_back = true;
             ParkedSpecialistSession {
                 agent,
                 member: member.name.clone(),
-                forward_task,
-                accumulated,
-                barrier_tx,
                 last_active: Instant::now(),
                 owner: persisted.owner,
             }
@@ -1001,21 +913,12 @@ impl Tool for QuerySpecialistTool {
             )));
         };
 
-        let output = run_bounded_exchange(
-            &mut session.agent,
-            args.message,
-            ctx,
-            &self.config,
-            &session.accumulated,
-            &session.barrier_tx,
-        )
-        .await;
-
+        let working = self.config.pool.work(&args.session_id);
+        let output = self.config.exchange(&mut session.agent, args.message, ctx).await;
         self.config.pool.put_back(args.session_id, session);
+        drop(working);
         if brought_back {
-            let _ = self.config.events_tx.send(AgentEvent::SpecialistSessionsUpdated(
-                self.config.pool.open_sessions(),
-            ));
+            self.config.announce_open_sessions();
         }
         Ok(output)
     }
@@ -1100,19 +1003,13 @@ impl Tool for CloseSpecialistTool {
                 return Ok(ownership_error(&args.session_id));
             }
             let member = session.member.clone();
-            drop(session.agent);
-            let _ = session.forward_task.await;
-
-            let _ = self
-                .config
-                .events_tx
-                .send(AgentEvent::SpecialistSessionsUpdated(
-                    self.config.pool.open_sessions(),
-                ));
-
+            drop(session);
+            let others = self.config.pool.close_opened_by(&args.session_id);
+            self.config.announce_open_sessions();
             return Ok(ToolOutput::Ok(format!(
-                "specialist session {:?} closed ({member})",
-                args.session_id
+                "specialist session {:?} closed ({member}){}",
+                args.session_id,
+                also_closed(&others)
             )));
         }
 
@@ -1121,10 +1018,13 @@ impl Tool for CloseSpecialistTool {
                 self.config.pool.seed_dehydrated(vec![persisted]);
                 return Ok(ownership_error(&args.session_id));
             }
+            let others = self.config.pool.close_opened_by(&args.session_id);
             return Ok(ToolOutput::Ok(format!(
                 "specialist session {:?} closed ({}) -- it was dehydrated from a previous \
-                run and had not been resumed",
-                args.session_id, persisted.member
+                run and had not been resumed{}",
+                args.session_id,
+                persisted.member,
+                also_closed(&others)
             )));
         }
 
@@ -2810,7 +2710,7 @@ mod specialist_session_tests {
             panic!("expected Ok, got {output:?}");
         };
         assert!(
-            text.ends_with("wrote the file"),
+            text.ends_with("wrote the file\n\nChanged: new.txt (+1, new)"),
             "unexpected specialist reply: {text}"
         );
 
@@ -2831,6 +2731,140 @@ mod specialist_session_tests {
         );
     }
 
+    fn tool_response(name: &str, arguments: serde_json::Value) -> Vec<StreamEvent> {
+        crate::sub_agent::test_support::tool_response("", name, arguments)
+    }
+
+    async fn call(tool: &dyn Tool, arguments: serde_json::Value) -> ToolOutput {
+        tool.execute(arguments, &exec_ctx(std::path::Path::new("."))).await.unwrap()
+    }
+
+    fn session_id(output: &ToolOutput) -> String {
+        let ToolOutput::Ok(text) = output else { panic!("expected Ok, got {output:?}") };
+        text.lines().next().unwrap().strip_prefix("session_id: ").unwrap().to_string()
+    }
+
+    fn orchestrator_team() -> TeamConfig {
+        let mut team = team_with_spawn_specialist_allowlisted();
+        team.members[2].tool_allowlist.clear();
+        team
+    }
+
+    /// A session counts against the limit from the start of its first
+    /// exchange: its own specialists used to be able to take the last slot,
+    /// and everything it had done was then thrown away as "too many open".
+    #[tokio::test]
+    async fn a_session_keeps_its_slot_while_its_first_exchange_runs() {
+        let llm = Arc::new(MockBackend::new(vec![
+            tool_response("spawn_specialist", serde_json::json!({"member": "worker", "task": "t"})),
+            text_response("did it alone"),
+        ]));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let pool = SpecialistSessionPool::new(1, Duration::from_secs(600));
+        let cfg = config(llm.clone(), tx, orchestrator_team(), pool.clone());
+        let output = call(
+            &SpawnSpecialistTool::new(cfg),
+            serde_json::json!({"member": "orchestrator", "task": "go"}),
+        )
+        .await;
+        assert!(matches!(&output, ToolOutput::Ok(t) if t.contains("did it alone")), "{output:?}");
+        assert_eq!(pool.open_sessions().len(), 1);
+    }
+
+    /// The sessions a specialist opened can be used by nobody once its own
+    /// is closed; they used to keep their slots.
+    #[tokio::test]
+    async fn closing_a_session_closes_the_ones_it_opened() {
+        let llm = Arc::new(MockBackend::new(vec![
+            tool_response("spawn_specialist", serde_json::json!({"member": "worker", "task": "t"})),
+            text_response("from the worker"),
+            text_response("from the orchestrator"),
+        ]));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let pool = SpecialistSessionPool::new(3, Duration::from_secs(600));
+        let cfg = config(llm.clone(), tx, orchestrator_team(), pool.clone());
+        let output = call(
+            &SpawnSpecialistTool::new(cfg.clone()),
+            serde_json::json!({"member": "orchestrator", "task": "go"}),
+        )
+        .await;
+        assert_eq!(pool.open_sessions().len(), 2, "{output:?}");
+        let closed = call(
+            &CloseSpecialistTool::new(cfg),
+            serde_json::json!({"session_id": session_id(&output)}),
+        )
+        .await;
+        assert_eq!(pool.open_sessions(), vec![], "{closed:?}");
+        assert!(matches!(&closed, ToolOutput::Ok(t) if t.contains("worker")), "{closed:?}");
+    }
+
+    /// The lead got one line about the failure, and nothing about what had
+    /// already been found or changed.
+    #[tokio::test]
+    async fn a_failed_exchange_still_reports_what_was_said() {
+        let llm = Arc::new(MockBackend::new_with_mixed_results(vec![
+            crate::sub_agent::test_support::tool_response(
+                "The bug is in b.rs.",
+                "nope",
+                serde_json::json!({}),
+            )
+            .into_iter()
+            .map(Ok)
+            .collect(),
+            vec![Err("backend gone".to_string())],
+        ]));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let pool = SpecialistSessionPool::new(3, Duration::from_secs(600));
+        let output = call(
+            &SpawnSpecialistTool::new(config(llm, tx, simple_team(), pool)),
+            serde_json::json!({"member": "implementer", "task": "t"}),
+        )
+        .await;
+        let ToolOutput::Error(text) = &output else { panic!("{output:?}") };
+        assert!(text.contains("backend gone") && text.contains("The bug is in b.rs."), "{text}");
+    }
+
+    /// Answers after 150 ms.
+    struct Slow(MockBackend);
+    #[async_trait]
+    impl LlmBackend for Slow {
+        fn model_id(&self) -> &str {
+            "slow"
+        }
+        async fn stream_chat(
+            &self,
+            request: ChatRequest,
+        ) -> Result<BoxStream<'static, Result<StreamEvent, LlmError>>, LlmError> {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            self.0.stream_chat(request).await
+        }
+    }
+
+    /// While one specialist works the lead can't use the others, so that
+    /// time isn't idle time. On a local model one exchange can take longer
+    /// than the whole idle limit.
+    #[tokio::test]
+    async fn a_session_does_not_expire_while_another_one_works() {
+        let llm = Arc::new(Slow(MockBackend::new(vec![
+            text_response("one"),
+            text_response("two"),
+            text_response("one again"),
+        ])));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let pool = SpecialistSessionPool::new(3, Duration::from_millis(100));
+        let cfg = config(llm, tx, simple_team(), pool);
+        let spawn = SpawnSpecialistTool::new(cfg.clone());
+        let args = serde_json::json!({"member": "implementer", "task": "t"});
+        let first = call(&spawn, args.clone()).await;
+        call(&spawn, args).await;
+        let again = call(
+            &QuerySpecialistTool::new(cfg),
+            serde_json::json!({"session_id": session_id(&first), "message": "more"}),
+        )
+        .await;
+        assert!(matches!(&again, ToolOutput::Ok(t) if t == "one again"), "{again:?}");
+    }
+
     #[tokio::test]
     async fn build_specialist_agent_threads_the_configured_generated_ignore_list() {
         // Mirrors `delegate.rs`/`delegate_to_specialist.rs`'s identical
@@ -2847,9 +2881,9 @@ mod specialist_session_tests {
         cfg.generated_ignore = vec!["custom.log".to_string()];
         let member = cfg.team.members[1].clone();
 
-        let (agent, _forward_task, _accumulated, _barrier_tx) =
+        let built =
             build_specialist_agent(&member, &cfg, std::path::Path::new("."), "session-1");
 
-        assert_eq!(agent.generated_ignore(), ["custom.log".to_string()]);
+        assert_eq!(built.agent.generated_ignore(), ["custom.log".to_string()]);
     }
 }

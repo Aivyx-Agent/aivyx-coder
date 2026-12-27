@@ -198,10 +198,8 @@ enabled = false
 # a specialist the lead spawns may spawn peers of its own, but a
 # specialist spawned BY another specialist cannot spawn further. A
 # session can only be queried or closed by whoever opened it, with one
-# exception -- the lead can still close (but not query) any session as a
-# supervisory override, so a specialist-owned session doesn't get
-# permanently stranded if its owning specialist's own session ever goes
-# away.
+# exception -- the lead can still close (but not query) any session.
+# Closing a session also closes the ones its specialist opened.
 
 # How the terminal looks.
 [ui]

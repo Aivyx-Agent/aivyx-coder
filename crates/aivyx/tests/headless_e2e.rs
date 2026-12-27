@@ -375,3 +375,44 @@ check = { exit = 0 }
     assert!(gone, "the step's grandchild outlived playbook run (exit {status})");
     assert_eq!(status.code(), Some(128 + 15));
 }
+
+/// Serves `replies` in order, the last one for every later request.
+async fn scripted_server(replies: Vec<String>) -> MockServer {
+    let server = MockServer::start().await;
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(move |_: &wiremock::Request| {
+            let n = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst).min(replies.len() - 1);
+            ResponseTemplate::new(200).set_body_raw(replies[n].clone(), "text/event-stream")
+        })
+        .mount(&server)
+        .await;
+    server
+}
+
+/// The built-in implementer has no `run_command`, so the check after its
+/// edits could not start, counted as failed, and an unattended run threw
+/// every file it wrote away.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_teams_edits_survive_an_unattended_run() {
+    let server = scripted_server(vec![
+        tool_reply("delegate_to_specialist", serde_json::json!({"member": "implementer", "task": "Write a.txt"})),
+        tool_reply("write_file", serde_json::json!({"path": "a.txt", "content": "kept\n"})),
+        text_reply("Wrote it."),
+        tool_reply("set_tasks", serde_json::json!({"tasks": [{"text": "a.txt", "status": "done"}]})),
+        text_reply("Done."),
+    ])
+    .await;
+    let (home, project) = setup(&server, 3);
+    let config = home.path().join("config/aivyx-coder/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("{text}\n[team]\nenabled = true\n")).unwrap();
+    let report = home.path().join("run.json");
+    let output = run_bounded(&mut coder(home.path(), project.path(), &report, &["--headless"]));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    let written = std::fs::read_to_string(project.path().join("a.txt"));
+    assert_eq!(written.ok().as_deref(), Some("kept\n"), "{stderr}");
+    assert!(!stderr.contains("verification cannot run"), "{stderr}");
+}
