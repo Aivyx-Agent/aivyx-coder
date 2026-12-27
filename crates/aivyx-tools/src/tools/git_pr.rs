@@ -67,10 +67,9 @@ impl GitPrTool {
             "--title".to_string(),
             args.title.clone(),
         ];
-        if let Some(body) = &args.body {
-            argv.push("--body".to_string());
-            argv.push(body.clone());
-        }
+        // Always given: without a terminal gh refuses a title alone.
+        argv.push("--body".to_string());
+        argv.push(args.body.clone().unwrap_or_default());
         if let Some(base) = &args.base {
             argv.push("--base".to_string());
             argv.push(base.clone());
@@ -241,6 +240,14 @@ async fn check_gh_authenticated(gh_program: &str, ctx: &ToolExecutionContext) ->
     .map(|output| output.status);
     match status {
         Ok(status) if status.success() => Ok(()),
+        // In the sandbox gh can't read a login it saved (`~/.config/gh` and
+        // the keyring are kept from every command).
+        Ok(_) if aivyx_sandbox::has_sandbox() => Err(
+            "gh is installed but not authenticated here: the sandbox keeps a saved `gh auth login` \
+             from every command. The user can start aivyx-coder with GH_TOKEN set, or open the pull \
+             request themselves"
+                .to_string(),
+        ),
         Ok(_) => Err(
             "gh is installed but not authenticated — run `gh auth login`, then try git_pr again"
                 .to_string(),
@@ -559,5 +566,14 @@ mod tests {
 
         assert!(result.is_ok(), "expected Ok, got {result:?}");
         assert_eq!(spy.calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// `gh pr create` without a terminal refuses a title with no body.
+    #[test]
+    fn a_request_without_a_body_sends_an_empty_one() {
+        let args: GitPrArgs = serde_json::from_value(json!({ "title": "t" })).unwrap();
+        let argv = GitPrTool::build_argv(&args);
+        let at = argv.iter().position(|a| a == "--body").expect("--body");
+        assert_eq!(argv[at + 1], "");
     }
 }

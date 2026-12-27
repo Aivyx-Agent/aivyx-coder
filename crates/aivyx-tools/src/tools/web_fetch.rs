@@ -145,6 +145,8 @@ impl Tool for WebFetchTool {
         // resolve_and_check exactly once" trivially true.
         let mut builder = reqwest::Client::builder()
             .timeout(self.timeout)
+            // Several documentation sites and APIs refuse a request without one.
+            .user_agent(concat!("aivyx-coder/", env!("CARGO_PKG_VERSION")))
             .redirect(reqwest::redirect::Policy::none());
         if let (Some(addrs), Some(host)) = (&pinned, url.host_str()) {
             builder = builder.resolve_to_addrs(host, addrs);
@@ -166,7 +168,8 @@ impl Tool for WebFetchTool {
                     .headers()
                     .get(reqwest::header::LOCATION)
                     .and_then(|value| value.to_str().ok())
-                    .unwrap_or("<no Location header>");
+                    .map(|to| response.url().join(to).map_or_else(|_| to.to_string(), String::from))
+                    .unwrap_or_else(|| "<no Location header>".to_string());
                 return Err(ToolError::ExecutionFailed(format!(
                     "request to {} redirected ({}) to {location} — call web_fetch again with \
                      that URL if you want to follow it",
@@ -182,6 +185,13 @@ impl Tool for WebFetchTool {
             }
             // Read chunk by chunk and stop at the cap: dropping the response
             // closes the connection, so a huge body is not pulled in.
+            let kind = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.split(';').next())
+                .map(|value| value.trim().to_ascii_lowercase())
+                .unwrap_or_default();
             let mut response = response;
             let mut bytes: Vec<u8> = Vec::new();
             let mut cut = false;
@@ -196,10 +206,17 @@ impl Tool for WebFetchTool {
                 }
                 bytes.extend_from_slice(&chunk);
             }
-            Ok((String::from_utf8_lossy(&bytes).into_owned(), cut))
+            if !is_text(&kind, &bytes) {
+                return Err(ToolError::ExecutionFailed(format!(
+                    "{} is not text ({}), so there is nothing to read",
+                    response.url(),
+                    if kind.is_empty() { "no type given" } else { &kind }
+                )));
+            }
+            Ok((String::from_utf8_lossy(&bytes).into_owned(), cut, kind))
         };
 
-        let (body, cut) = tokio::select! {
+        let (body, cut, kind) = tokio::select! {
             result = fetch => result?,
             _ = ctx.cancellation.cancelled() => {
                 return Err(ToolError::ExecutionFailed("fetch was cancelled".to_string()));
@@ -208,11 +225,15 @@ impl Tool for WebFetchTool {
 
         // The conversion is CPU work: off the async worker, and abandoned
         // (not waited for) when the call is cancelled.
-        let text = tokio::select! {
-            text = convert_html(body) => text,
-            _ = ctx.cancellation.cancelled() => {
-                return Err(ToolError::ExecutionFailed("fetch was cancelled".to_string()));
+        let text = if is_html(&kind, &body) {
+            tokio::select! {
+                text = convert_html(body) => text,
+                _ = ctx.cancellation.cancelled() => {
+                    return Err(ToolError::ExecutionFailed("fetch was cancelled".to_string()));
+                }
             }
+        } else {
+            body
         };
         let mut out = head_truncate(&text, ctx.output_scrub().as_ref());
         if cut {
@@ -223,6 +244,27 @@ impl Tool for WebFetchTool {
         }
         Ok(ToolOutput::Ok(out))
     }
+}
+
+/// Whether a body of the declared type `kind` can be read as text.
+fn is_text(kind: &str, body: &[u8]) -> bool {
+    if body.contains(&0) {
+        return false;
+    }
+    let declared = kind.contains("html") || kind.starts_with("text/") || kind.ends_with("json");
+    // Otherwise it has to be UTF-8 (cut mid-character is fine).
+    declared || std::str::from_utf8(body).map_or_else(|err| err.error_len().is_none(), |_| true)
+}
+
+/// Whether to convert a page: by its declared type, or its look when none is
+/// given. Source, JSON or a log put through the converter loses everything
+/// between `<` and `>` and its line breaks.
+fn is_html(kind: &str, body: &str) -> bool {
+    if !kind.is_empty() {
+        return kind.contains("html");
+    }
+    let start: String = body.trim_start().chars().take(1000).collect::<String>().to_ascii_lowercase();
+    start.starts_with('<') && ["<!doctype html", "<html", "<head", "<body", "<p>", "<div"].iter().any(|t| start.contains(t))
 }
 
 /// Readable text for a page. The parsing is bounded and iterative (see
@@ -304,7 +346,7 @@ fn break_long_runs(html: &str) -> std::borrow::Cow<'_, str> {
 /// The head of `text`, cut on a char boundary with a note of how much was
 /// dropped. With `scrub` the whole text is scrubbed first, so a secret's
 /// value straddling the cut is replaced whole, never left as a fragment.
-fn head_truncate(text: &str, scrub: Option<&crate::process::OutputScrub<'_>>) -> String {
+pub(super) fn head_truncate(text: &str, scrub: Option<&crate::process::OutputScrub<'_>>) -> String {
     let scrubbed;
     let text = match scrub {
         Some(scrub) => {
@@ -533,6 +575,84 @@ mod tests {
             request.target,
             PermissionTarget::Other("https://example.com".to_string())
         );
+    }
+
+    async fn fetch(content_type: &str, body: &str) -> Result<String, ToolError> {
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let addr = spawn_mock_http_server(Box::leak(response.into_boxed_str())).await;
+        let output = WebFetchTool::new(5, true)
+            .execute(
+                json!({ "url": format!("http://{addr}/") }),
+                &ctx(tokio_util::sync::CancellationToken::new()),
+            )
+            .await?;
+        match output {
+            ToolOutput::Ok(text) => Ok(text),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Source, JSON and logs are not HTML: converting them ate everything
+    /// between `<` and `>` and ran the lines together.
+    #[tokio::test]
+    async fn text_that_is_not_html_comes_back_as_it_is() {
+        let code = "fn a(v: Vec<String>) {\n    b::<u8>();\n}\n";
+        assert_eq!(fetch("text/plain; charset=utf-8", code).await.unwrap(), code);
+        let data = "{\n  \"a\": \"<b>\"\n}\n";
+        assert_eq!(fetch("application/json", data).await.unwrap(), data);
+        // No type given: judged by its look.
+        assert_eq!(fetch("", code).await.unwrap(), code);
+        assert!(!fetch("", "<!doctype html><p>hi</p>").await.unwrap().contains("<p>"));
+    }
+
+    #[tokio::test]
+    async fn a_file_that_is_not_text_is_refused() {
+        for kind in ["application/pdf", "image/png", "application/octet-stream"] {
+            let err = fetch(kind, "%PDF-1.7 \0\0").await.unwrap_err();
+            assert!(err.to_string().contains("not text"), "{kind}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_relative_redirect_is_named_in_full() {
+        let addr = spawn_mock_http_server(
+            "HTTP/1.1 302 Found\r\nLocation: /en/docs\r\nContent-Length: 0\r\n\r\n",
+        )
+        .await;
+        let err = WebFetchTool::new(5, true)
+            .execute(
+                json!({ "url": format!("http://{addr}/docs") }),
+                &ctx(tokio_util::sync::CancellationToken::new()),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(&format!("http://{addr}/en/docs")), "{err}");
+    }
+
+    /// Several documentation sites and APIs refuse a request without one.
+    #[tokio::test]
+    async fn a_fetch_names_its_client() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = socket.read(&mut buf).await.unwrap();
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+            String::from_utf8_lossy(&buf[..n]).to_lowercase()
+        });
+        let _ = WebFetchTool::new(5, true)
+            .execute(
+                json!({ "url": format!("http://{addr}/") }),
+                &ctx(tokio_util::sync::CancellationToken::new()),
+            )
+            .await;
+        let request = server.await.unwrap();
+        assert!(request.contains("user-agent: aivyx-coder/"), "{request}");
     }
 }
 

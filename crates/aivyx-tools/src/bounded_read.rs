@@ -186,6 +186,43 @@ pub(crate) fn check_write_target(path: &Path) -> io::Result<()> {
     }
 }
 
+/// The most of one line shown; a longer one (a minified bundle is a single
+/// line of megabytes) is cut to the part around its match.
+const MAX_LINE_BYTES: usize = 500;
+
+/// `line`, or the part of it around byte `at`, with `…` where it was cut.
+pub(crate) fn clip_line(line: &str, at: usize) -> String {
+    if line.len() <= MAX_LINE_BYTES {
+        return line.to_string();
+    }
+    let mut start = at.min(line.len()).saturating_sub(MAX_LINE_BYTES / 4);
+    while !line.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = (start + MAX_LINE_BYTES).min(line.len());
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    let (before, after) = (if start > 0 { "…" } else { "" }, if end < line.len() { "…" } else { "" });
+    format!("{before}{}{after} [line of {} bytes, cut]", &line[start..end], line.len())
+}
+
+/// Whether every line of `text` ends the Windows way (`\r\n`).
+fn has_windows_line_ends(text: &str) -> bool {
+    text.contains('\n') && text.matches('\n').count() == text.matches("\r\n").count()
+}
+
+/// `text`, from a model that writes plain newlines, with the line ends of
+/// the file it is about: unchanged unless every line of `file` ends in
+/// `\r\n` and `text` has none.
+pub(crate) fn with_line_ends_of<'a>(file: &str, text: &'a str) -> std::borrow::Cow<'a, str> {
+    if text.contains('\n') && !text.contains('\r') && has_windows_line_ends(file) {
+        text.replace('\n', "\r\n").into()
+    } else {
+        text.into()
+    }
+}
+
 /// `1.5 MiB`-style size for messages.
 pub(crate) fn human_size(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["bytes", "KiB", "MiB", "GiB"];

@@ -14,7 +14,6 @@ use serde::Deserialize;
 #[derive(Debug, Clone, Copy, Deserialize)]
 pub(crate) struct Position {
     pub line: u32,
-    #[allow(dead_code)]
     pub character: u32,
 }
 

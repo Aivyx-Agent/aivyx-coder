@@ -14,17 +14,17 @@ pub struct ToolInfo {
 }
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct ToolsListResult {
-    #[serde(default)]
-    pub(crate) tools: Vec<ToolInfo>,
-}
-
-#[derive(Debug, Deserialize)]
 pub(crate) struct ContentBlock {
     #[serde(rename = "type")]
     pub(crate) kind: String,
     #[serde(default)]
     pub(crate) text: Option<String>,
+    /// Of a `resource` block.
+    #[serde(default)]
+    pub(crate) resource: Option<ResourceContent>,
+    /// Of a `resource_link` block.
+    #[serde(default)]
+    pub(crate) uri: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -33,6 +33,8 @@ pub(crate) struct ToolCallResult {
     pub(crate) content: Vec<ContentBlock>,
     #[serde(default, rename = "isError")]
     pub(crate) is_error: bool,
+    #[serde(default, rename = "structuredContent")]
+    pub(crate) structured_content: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -42,12 +44,6 @@ pub struct ResourceInfo {
     pub name: String,
     #[serde(default)]
     pub description: String,
-}
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct ResourcesListResult {
-    #[serde(default)]
-    pub(crate) resources: Vec<ResourceInfo>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -82,12 +78,6 @@ pub struct PromptInfo {
     pub description: String,
     #[serde(default)]
     pub arguments: Vec<PromptArgumentInfo>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct PromptsListResult {
-    #[serde(default)]
-    pub(crate) prompts: Vec<PromptInfo>,
 }
 
 #[derive(Debug, Deserialize)]

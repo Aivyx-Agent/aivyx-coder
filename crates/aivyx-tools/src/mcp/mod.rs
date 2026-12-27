@@ -32,6 +32,7 @@ pub struct McpClient {
     program: String,
     args: Vec<String>,
     env: Vec<(String, String)>,
+    start_timeout: std::time::Duration,
     state: Mutex<Option<Started>>,
 }
 
@@ -42,8 +43,17 @@ impl McpClient {
             program,
             args,
             env,
+            start_timeout: std::time::Duration::from_secs(30),
             state: Mutex::new(None),
         }
+    }
+
+    /// How long the server may take to come up (`timeout_secs`), also when
+    /// it is started again after a crash.
+    #[must_use]
+    pub fn with_start_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.start_timeout = timeout;
+        self
     }
 
     pub fn server_name(&self) -> &str {
@@ -115,7 +125,15 @@ impl McpClient {
         let stdout = child.stdout.take().expect("stdout was piped");
         let connection = McpConnection::new(stdout, stdin);
 
-        initialize(&connection, &self.server_name).await?;
+        tokio::time::timeout(self.start_timeout, initialize(&connection, &self.server_name))
+            .await
+            .map_err(|_| {
+                ToolError::ExecutionFailed(format!(
+                    "MCP server \"{}\" didn't answer within {}s of starting",
+                    self.server_name,
+                    self.start_timeout.as_secs()
+                ))
+            })??;
 
         *guard = Some(Started {
             connection: Arc::new(connection),
@@ -139,13 +157,35 @@ impl McpClient {
             })
     }
 
-    pub async fn list_tools(&self) -> Result<Vec<protocol::ToolInfo>, ToolError> {
+    /// Everything `method` lists under `key`, page by page.
+    async fn list_all<T: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        key: &str,
+    ) -> Result<Vec<T>, ToolError> {
+        /// For a server whose list never ends.
+        const MAX_PAGES: usize = 100;
         let connection = self.connection().await?;
-        let result = connection.request("tools/list", serde_json::json!({})).await?;
-        let parsed: protocol::ToolsListResult = serde_json::from_value(result).map_err(|err| {
-            ToolError::ExecutionFailed(format!("malformed tools/list response: {err}"))
-        })?;
-        Ok(parsed.tools)
+        let malformed =
+            |err: serde_json::Error| ToolError::ExecutionFailed(format!("malformed {method} response: {err}"));
+        let mut all = Vec::new();
+        let mut params = serde_json::json!({});
+        for _ in 0..MAX_PAGES {
+            let mut page = connection.request(method, params).await?;
+            if let Some(items) = page.get_mut(key).map(serde_json::Value::take) {
+                all.append(&mut serde_json::from_value::<Vec<T>>(items).map_err(malformed)?);
+            }
+            match page.get("nextCursor").and_then(|c| c.as_str()) {
+                Some(cursor) => params = serde_json::json!({ "cursor": cursor }),
+                None => return Ok(all),
+            }
+        }
+        tracing::warn!(server = %self.server_name, method, "the list didn't end; taking what came");
+        Ok(all)
+    }
+
+    pub async fn list_tools(&self) -> Result<Vec<protocol::ToolInfo>, ToolError> {
+        self.list_all("tools/list", "tools").await
     }
 
     pub async fn call_tool(
@@ -159,19 +199,17 @@ impl McpClient {
         let parsed: protocol::ToolCallResult = serde_json::from_value(result).map_err(|err| {
             ToolError::ExecutionFailed(format!("malformed tools/call response: {err}"))
         })?;
-        Ok((render_content_blocks(&parsed.content), parsed.is_error))
+        let mut text = render_content_blocks(&parsed.content);
+        if parsed.content.is_empty()
+            && let Some(data) = parsed.structured_content
+        {
+            text = data.to_string();
+        }
+        Ok((text, parsed.is_error))
     }
 
     pub async fn list_resources(&self) -> Result<Vec<protocol::ResourceInfo>, ToolError> {
-        let connection = self.connection().await?;
-        let result = connection
-            .request("resources/list", serde_json::json!({}))
-            .await?;
-        let parsed: protocol::ResourcesListResult =
-            serde_json::from_value(result).map_err(|err| {
-                ToolError::ExecutionFailed(format!("malformed resources/list response: {err}"))
-            })?;
-        Ok(parsed.resources)
+        self.list_all("resources/list", "resources").await
     }
 
     pub async fn read_resource(&self, uri: &str) -> Result<String, ToolError> {
@@ -186,14 +224,7 @@ impl McpClient {
     }
 
     pub async fn list_prompts(&self) -> Result<Vec<protocol::PromptInfo>, ToolError> {
-        let connection = self.connection().await?;
-        let result = connection
-            .request("prompts/list", serde_json::json!({}))
-            .await?;
-        let parsed: protocol::PromptsListResult = serde_json::from_value(result).map_err(|err| {
-            ToolError::ExecutionFailed(format!("malformed prompts/list response: {err}"))
-        })?;
-        Ok(parsed.prompts)
+        self.list_all("prompts/list", "prompts").await
     }
 
     pub async fn get_prompt(
@@ -231,20 +262,22 @@ async fn initialize(connection: &McpConnection, server_name: &str) -> Result<(),
     Ok(())
 }
 
+fn render_block(block: &protocol::ContentBlock) -> String {
+    match (block.kind.as_str(), &block.resource, &block.uri) {
+        ("text", ..) => block.text.clone().unwrap_or_default(),
+        ("resource", Some(resource), _) => render_resource_contents(std::slice::from_ref(resource)),
+        ("resource_link", _, Some(uri)) => format!("[resource: {uri}]"),
+        (kind, ..) => format!("[non-text content of type \"{kind}\" omitted]"),
+    }
+}
+
 fn render_content_blocks(blocks: &[protocol::ContentBlock]) -> String {
     let mut rendered = String::new();
     for block in blocks {
         if !rendered.is_empty() {
             rendered.push('\n');
         }
-        if block.kind == "text" {
-            rendered.push_str(block.text.as_deref().unwrap_or(""));
-        } else {
-            rendered.push_str(&format!(
-                "[non-text content of type \"{}\" omitted]",
-                block.kind
-            ));
-        }
+        rendered.push_str(&render_block(block));
     }
     rendered
 }
@@ -270,16 +303,7 @@ fn render_resource_contents(contents: &[protocol::ResourceContent]) -> String {
 fn render_prompt_messages(messages: &[protocol::PromptMessage]) -> String {
     messages
         .iter()
-        .map(|m| {
-            if m.content.kind == "text" {
-                format!("{}: {}", m.role, m.content.text.clone().unwrap_or_default())
-            } else {
-                format!(
-                    "{}: [non-text content of type \"{}\" omitted]",
-                    m.role, m.content.kind
-                )
-            }
-        })
+        .map(|m| format!("{}: {}", m.role, render_block(&m.content)))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -624,5 +648,39 @@ for line in sys.stdin:
             .unwrap();
         assert!(text.contains("user"));
         assert!(text.contains("summarize this"));
+    }
+
+    #[tokio::test]
+    async fn a_list_in_pages_is_read_to_its_end() {
+        let page = std::sync::atomic::AtomicUsize::new(0);
+        let client = wired_client(move |_| {
+            let tool = |n: &str| serde_json::json!([{ "name": n, "inputSchema": {} }]);
+            match page.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
+                0 => serde_json::json!({ "tools": tool("one"), "nextCursor": "c1" }),
+                _ => serde_json::json!({ "tools": tool("two") }),
+            }
+        })
+        .await;
+        let names: Vec<String> = client.list_tools().await.unwrap().into_iter().map(|t| t.name).collect();
+        assert_eq!(names, ["one", "two"]);
+        // A server that never ends its list doesn't hold the start-up.
+        let client = wired_client(|_| serde_json::json!({ "tools": [], "nextCursor": "again" })).await;
+        assert!(client.list_tools().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn text_inside_a_resource_block_and_a_link_are_shown() {
+        let client = wired_client(|_| {
+            serde_json::json!({ "content": [
+                { "type": "resource", "resource": { "uri": "file:///a.txt", "text": "inside" } },
+                { "type": "resource_link", "uri": "file:///b.txt", "name": "b" },
+                { "type": "image", "data": "x", "mimeType": "image/png" },
+            ]})
+        })
+        .await;
+        let (text, _) = client.call_tool("t", serde_json::json!({})).await.unwrap();
+        assert_eq!(text, "inside\n[resource: file:///b.txt]\n[non-text content of type \"image\" omitted]");
+        let client = wired_client(|_| serde_json::json!({ "structuredContent": { "n": 3 } })).await;
+        assert_eq!(client.call_tool("t", serde_json::json!({})).await.unwrap().0, "{\"n\":3}");
     }
 }

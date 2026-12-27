@@ -230,6 +230,11 @@ impl Tool for DelegateTaskTool {
         "delegate_task"
     }
 
+    // Its agent stops its own tools first.
+    fn stop_grace(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(15)
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: self.name().to_string(),

@@ -3,9 +3,10 @@ use std::path::{Path, PathBuf};
 use aivyx_sandbox::{ActionKind, PermissionRequest, PermissionTarget, path_is_denied};
 use aivyx_types::{ToolDefinition, ToolOutput};
 use async_trait::async_trait;
+use grep_matcher::Matcher;
 use grep_regex::RegexMatcherBuilder;
-use grep_searcher::SearcherBuilder;
-use grep_searcher::sinks::UTF8;
+use grep_searcher::sinks::Lossy;
+use grep_searcher::{BinaryDetection, SearcherBuilder};
 use ignore::WalkBuilder;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -19,6 +20,14 @@ use crate::{Tool, ToolError, ToolExecutionContext};
 /// principle already applied elsewhere in this codebase (right-sized,
 /// actionable output rather than dumping everything).
 const MAX_MATCHES: usize = 200;
+
+/// The most text one search returns, whatever the number of matches.
+const MAX_OUTPUT_BYTES: usize = 30_000;
+
+/// Added to an empty result: a model otherwise takes "nothing" in `.github`
+/// or a build folder for an answer about them.
+pub(super) const NOT_SEARCHED: &str =
+    "(hidden files and files ignored by git are not searched; to look in a hidden folder, name it as `path`)";
 
 #[derive(Deserialize, JsonSchema)]
 struct GrepArgs {
@@ -97,6 +106,7 @@ impl Tool for GrepTool {
         let root = resolve(&ctx.cwd, args.path.as_deref().unwrap_or("."));
         let cwd = ctx.cwd.clone();
         let deny_paths = self.deny_paths.clone();
+        let cancellation = ctx.cancellation.clone();
 
         let handle = tokio::task::spawn_blocking(move || {
             run_grep(
@@ -105,14 +115,13 @@ impl Tool for GrepTool {
                 &root,
                 &cwd,
                 &deny_paths,
+                &cancellation,
             )
         });
 
         // `spawn_blocking` runs on a real OS thread tokio can't forcibly
-        // preempt — this can't stop an in-flight walk, but it does stop the
-        // *UI* from blocking on Ctrl+C while a large/slow search finishes;
-        // the abandoned thread keeps running detached until it naturally
-        // completes, its result simply discarded.
+        // preempt: the call returns at once on Ctrl+C, and the walk itself
+        // looks at the same token before each file and stops.
         tokio::select! {
             result = handle => {
                 let output = result
@@ -132,7 +141,11 @@ fn run_grep(
     root: &Path,
     cwd: &Path,
     deny_paths: &[PathBuf],
+    cancellation: &tokio_util::sync::CancellationToken,
 ) -> Result<String, ToolError> {
+    if !root.exists() {
+        return Err(ToolError::ExecutionFailed(format!("{} does not exist", root.display())));
+    }
     let mut builder = RegexMatcherBuilder::new();
     builder.case_insensitive(case_insensitive);
     let matcher = builder
@@ -146,12 +159,16 @@ fn run_grep(
     // "there were exactly MAX_MATCHES matches, no more" apart from "there
     // were more". Mirrors `glob.rs`'s already-correct pattern.
     let mut truncated = false;
+    let mut size = 0usize;
 
     // `WalkBuilder` respects .gitignore and does not follow symlinks by
     // default — reusing ripgrep's own default closes the same class of
     // symlink-based deny_paths escape that `path_resolve::resolve_symlinks`
     // fixes for single-file tools, without reimplementing it here.
     for entry in WalkBuilder::new(root).build() {
+        if cancellation.is_cancelled() {
+            return Err(ToolError::ExecutionFailed("search was cancelled".to_string()));
+        }
         let Ok(entry) = entry else { continue };
         let path = entry.path();
         if path_is_denied(path, deny_paths) {
@@ -162,24 +179,26 @@ fn run_grep(
         }
 
         let display_path = path.strip_prefix(cwd).unwrap_or(path).display().to_string();
-        let mut searcher = SearcherBuilder::new().build();
+        let mut searcher = SearcherBuilder::new().binary_detection(BinaryDetection::quit(0)).build();
         let sink_results = &mut results;
         let sink_truncated = &mut truncated;
-        // Errors here (binary content, permission denied, non-UTF8 match)
-        // are skipped rather than propagated — matches grep's own behavior
-        // of silently passing over files it can't search as text.
+        let sink_size = &mut size;
+        // Errors here (permission denied) are skipped rather than
+        // propagated, and a file with a NUL byte is left as binary, as grep
+        // does. A line in another encoding is shown as well as it can be.
         let _ = searcher.search_path(
             &matcher,
             path,
-            UTF8(|line_number, line| {
-                if sink_results.len() >= MAX_MATCHES {
+            Lossy(|line_number, line| {
+                if sink_results.len() >= MAX_MATCHES || *sink_size >= MAX_OUTPUT_BYTES {
                     *sink_truncated = true;
                     return Ok(false);
                 }
-                sink_results.push(format!(
-                    "{display_path}:{line_number}:{}",
-                    line.trim_end_matches('\n')
-                ));
+                let line = line.trim_end_matches('\n');
+                let at = matcher.find(line.as_bytes()).ok().flatten().map_or(0, |m| m.start());
+                let shown = format!("{display_path}:{line_number}:{}", crate::bounded_read::clip_line(line, at));
+                *sink_size += shown.len() + 1;
+                sink_results.push(shown);
                 Ok(true)
             }),
         );
@@ -191,11 +210,12 @@ fn run_grep(
     let mut output = results.join("\n");
     if truncated {
         output.push_str(&format!(
-            "\n... {MAX_MATCHES}+ matches, showing first {MAX_MATCHES} — narrow your pattern or path\n"
+            "\n... {0}+ matches, showing first {0} — narrow your pattern or path\n",
+            results.len()
         ));
     }
     if output.is_empty() {
-        output = "no matches found".to_string();
+        output = format!("no matches found {NOT_SEARCHED}");
     }
     Ok(output)
 }
@@ -360,6 +380,69 @@ mod tests {
         let ToolOutput::Ok(text) = output else {
             panic!("expected Ok output")
         };
-        assert_eq!(text, "no matches found");
+        assert!(text.starts_with("no matches found"), "{text}");
+    }
+
+    async fn text(dir: &Path, arguments: serde_json::Value) -> String {
+        match run(&GrepTool::new(vec![]), dir, arguments).await {
+            ToolOutput::Ok(t) => t,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A minified bundle is one line of megabytes; two hundred of those
+    /// would fill any context window.
+    #[tokio::test]
+    async fn a_very_long_line_is_cut_around_the_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let line = format!("{}needle{}\n", "é".repeat(200_000), "b".repeat(200_000));
+        std::fs::write(dir.path().join("app.min.js"), line).unwrap();
+        let out = text(dir.path(), args("needle", None)).await;
+        assert!(out.len() < 2_000, "{} bytes", out.len());
+        assert!(out.contains("app.min.js:1:") && out.contains("needle"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn many_matches_stay_within_a_total_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let line = format!("needle{}\n", "b".repeat(450));
+        std::fs::write(dir.path().join("a.txt"), line.repeat(190)).unwrap();
+        let out = text(dir.path(), args("needle", None)).await;
+        assert!(out.len() < 31_000, "{} bytes", out.len());
+        assert!(out.contains("narrow your pattern"), "says it was cut");
+    }
+
+    #[tokio::test]
+    async fn a_line_in_another_encoding_does_not_end_the_search() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("latin1.c"), b"needle caf\xe9\nneedle two\n").unwrap();
+        std::fs::write(dir.path().join("image.bin"), b"needle\0\0\x01\n").unwrap();
+        let out = text(dir.path(), args("needle", None)).await;
+        assert!(out.contains("latin1.c:1:needle caf") && out.contains("latin1.c:2:needle two"), "{out}");
+        assert!(!out.contains("image.bin"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn a_missing_folder_is_an_error_not_no_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolExecutionContext {
+            scrubber: None,
+            cwd: dir.path().to_path_buf(),
+            confiner: std::sync::Arc::new(aivyx_sandbox::NoopConfiner),
+            cancellation: tokio_util::sync::CancellationToken::new(),
+        };
+        let err = GrepTool::new(vec![]).execute(args("x", Some("scr")), &ctx).await.unwrap_err();
+        assert!(err.to_string().contains("does not exist"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn no_matches_says_what_was_not_searched() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".github")).unwrap();
+        std::fs::write(dir.path().join(".github/ci.yml"), "needle\n").unwrap();
+        let out = text(dir.path(), args("needle", None)).await;
+        assert!(out.starts_with("no matches found") && out.contains("hidden"), "{out}");
+        let out = text(dir.path(), args("needle", Some(".github"))).await;
+        assert!(out.contains("ci.yml:1:"), "{out}");
     }
 }

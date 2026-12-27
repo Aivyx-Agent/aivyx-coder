@@ -136,5 +136,8 @@ Besides `git_commit`, the model can create and switch branches
 (`git_branch`), push (`git_push`) and open a pull request through the `gh`
 CLI (`git_pr`). Each asks first, like a command. `git_push` can never
 force-push, branch and remote names starting with `-` are refused (git would
-read them as options), and `git_pr` checks that the branch is pushed and
-`gh` is signed in before trying.
+read them as options), and so is pushing a branch whose name starts with `+`
+(git would read that as a forced push). `git_pr` checks that the branch is
+pushed and `gh` is signed in before trying. In the sandbox, `gh` can't read a
+login saved by `gh auth login`: start aivyx-coder with `GH_TOKEN` set to a
+token that may open pull requests, or open them yourself.

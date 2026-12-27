@@ -8,6 +8,65 @@ use std::ffi::CStr;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
+/// The master side, driven without blocking. A blocking write to a program
+/// that doesn't read its input never returns, and on tokio's blocking pool
+/// nothing can cancel it: not Ctrl+C, not even aivyx-coder exiting.
+pub(crate) struct PtyMaster(tokio::io::unix::AsyncFd<OwnedFd>);
+
+impl PtyMaster {
+    /// Must be called inside a tokio runtime.
+    pub(crate) fn new(fd: OwnedFd) -> io::Result<Self> {
+        // SAFETY: plain fcntl calls on a descriptor this function owns.
+        let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: an `OwnedFd` always names the same open descriptor, and the
+        // `AsyncFd` owns it from here on.
+        Ok(Self(unsafe { tokio::io::unix::AsyncFd::register(fd) }?))
+    }
+
+    pub(crate) async fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let mut ready = self.0.readable().await?;
+            // SAFETY: `buf` is valid for writes of its own length.
+            let read = ready.try_io(|fd| {
+                size(unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) })
+            });
+            if let Ok(result) = read {
+                return result;
+            }
+        }
+    }
+
+    /// Writes all of `bytes`, counting in `written`, which stays right when
+    /// this future is dropped partway.
+    pub(crate) async fn write_all(&self, bytes: &[u8], written: &mut usize) -> io::Result<()> {
+        while *written < bytes.len() {
+            let rest = &bytes[*written..];
+            let mut ready = self.0.writable().await?;
+            // SAFETY: `rest` is valid for reads of its own length.
+            let wrote = ready.try_io(|fd| {
+                size(unsafe { libc::write(fd.as_raw_fd(), rest.as_ptr().cast(), rest.len()) })
+            });
+            if let Ok(result) = wrote {
+                *written += result?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl AsRawFd for PtyMaster {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.0.as_raw_fd()
+    }
+}
+
+fn size(result: libc::ssize_t) -> io::Result<usize> {
+    usize::try_from(result).map_err(|_| io::Error::last_os_error())
+}
+
 /// Allocates a fresh pty pair via the standard POSIX `posix_openpt`/
 /// `grantpt`/`unlockpt`/`ptsname_r` sequence. Both fds are already open
 /// when this returns, so a caller that wires the *slave* as a child's

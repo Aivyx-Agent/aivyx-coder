@@ -52,7 +52,9 @@ impl GitBranchTool {
                 }
                 argv
             }
-            GitBranchMode::Switch => vec!["checkout".to_string(), args.name.clone()],
+            // The `--` makes the name a branch, never a file: `git checkout
+            // <file>` throws the file's changes away.
+            GitBranchMode::Switch => vec!["checkout".to_string(), args.name.clone(), "--".to_string()],
         }
     }
 }
@@ -295,5 +297,19 @@ mod tests {
             dir.path(),
         );
         assert!(result.is_ok(), "expected Ok, got {result:?}");
+    }
+
+    /// `git checkout <file>` throws the file's changes away.
+    #[tokio::test]
+    async fn switching_to_a_file_name_does_not_revert_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        init_repo(dir.path()).await;
+        std::fs::write(dir.path().join("tracked.txt"), "my work\n").unwrap();
+        for name in ["tracked.txt", "."] {
+            let _ = GitBranchTool::new()
+                .execute(json!({ "mode": "switch", "name": name }), &ctx(dir.path()))
+                .await;
+            assert_eq!(std::fs::read_to_string(dir.path().join("tracked.txt")).unwrap(), "my work\n", "{name}");
+        }
     }
 }

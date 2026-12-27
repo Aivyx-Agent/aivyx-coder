@@ -24,6 +24,7 @@ mod memory_topic;
 mod path_resolve;
 mod process;
 mod pty;
+mod rpc;
 mod tools;
 pub mod web;
 pub mod wiki;
@@ -230,6 +231,14 @@ pub trait Tool: Send + Sync {
         arguments: serde_json::Value,
         ctx: &ToolExecutionContext,
     ) -> Result<ToolOutput, ToolError>;
+
+    /// How long after the user stops the turn this tool may take to finish
+    /// in its own way (kill its command, say how far it got). After that the
+    /// executor drops the call: a tool waiting on a server that never
+    /// answers would otherwise hold the turn for good.
+    fn stop_grace(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(3)
+    }
 
     /// `execute`, plus images for the model to look at (at most
     /// `MAX_TOOL_IMAGES`, small previews): the agent shows them after the
@@ -1067,7 +1076,17 @@ impl ToolExecutor {
             cancellation,
         };
 
-        let executed = tool.execute_with_images(arguments.clone(), &ctx).await;
+        let executed = {
+            let stopped = async {
+                ctx.cancellation.cancelled().await;
+                tokio::time::sleep(tool.stop_grace()).await;
+            };
+            tokio::select! {
+                biased;
+                done = tool.execute_with_images(arguments.clone(), &ctx) => done,
+                _ = stopped => Err(ToolError::ExecutionFailed("the call was cancelled".to_string())),
+            }
+        };
         drop(resolved_args);
         // The value was sent whether or not the tool succeeded.
         if !used.is_empty() {
@@ -1638,6 +1657,60 @@ mod tests {
         assert!(matches!(result.output, ToolOutput::Ok(_)));
         assert_eq!(executor.take_images(&result.call_id).len(), MAX_TOOL_IMAGES);
         assert!(executor.take_images(&result.call_id).is_empty());
+    }
+
+    /// Never finishes and ignores cancellation, as an MCP server or an
+    /// image model that hangs would make its tool do.
+    struct NeverDone;
+
+    #[async_trait]
+    impl Tool for NeverDone {
+        fn name(&self) -> &str {
+            "never_done"
+        }
+        fn definition(&self) -> ToolDefinition {
+            OneImage.definition()
+        }
+        fn mutates_outside_session(&self) -> bool {
+            false
+        }
+        fn permission_request(
+            &self,
+            arguments: &serde_json::Value,
+            cwd: &Path,
+        ) -> Result<PermissionRequest, ToolError> {
+            OneImage.permission_request(arguments, cwd)
+        }
+        async fn execute(
+            &self,
+            _arguments: serde_json::Value,
+            _ctx: &ToolExecutionContext,
+        ) -> Result<ToolOutput, ToolError> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn stopping_ends_a_call_whose_tool_ignores_it() {
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(NeverDone));
+        let executor =
+            ToolExecutor::new(registry, Arc::new(AllowAll), Arc::new(aivyx_sandbox::NoopConfiner));
+        let call = ToolCall {
+            id: aivyx_types::ToolCallId("c1".to_string()),
+            name: "never_done".to_string(),
+            arguments: serde_json::json!({}),
+            source: aivyx_types::ToolCallSource::Native,
+        };
+        let stop = CancellationToken::new();
+        stop.cancel();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            executor.dispatch(call, Path::new("."), stop),
+        )
+        .await
+        .expect("the call went on after the stop");
+        assert!(matches!(&result.output, ToolOutput::Error(e) if e.contains("cancelled")), "{:?}", result.output);
     }
 
     #[test]

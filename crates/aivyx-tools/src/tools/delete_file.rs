@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::bounded_read;
-use crate::path_resolve::{missing_leading_slash, resolve};
+use crate::path_resolve::{describe_link, is_link, missing_leading_slash, resolve_entry};
 use crate::{Tool, ToolError, ToolExecutionContext};
 
 #[derive(Deserialize, JsonSchema)]
@@ -69,7 +69,7 @@ impl Tool for DeleteFileTool {
         if let Some(hint) = missing_leading_slash(cwd, &args.path) {
             return Err(ToolError::InvalidArguments(hint));
         }
-        Ok((ActionKind::Delete, PermissionTarget::Path(resolve(cwd, &args.path))))
+        Ok((ActionKind::Delete, PermissionTarget::Path(resolve_entry(cwd, &args.path))))
     }
 
     fn permission_request(
@@ -84,7 +84,7 @@ impl Tool for DeleteFileTool {
         let args: DeleteFileArgs = serde_json::from_value(arguments.clone())
             .map_err(|err| ToolError::InvalidArguments(err.to_string()))?;
 
-        let metadata = std::fs::metadata(resolved).map_err(|_| {
+        let metadata = std::fs::symlink_metadata(resolved).map_err(|_| {
             ToolError::ExecutionFailed(format!("{} does not exist", resolved.display()))
         })?;
         if metadata.is_dir() {
@@ -96,6 +96,7 @@ impl Tool for DeleteFileTool {
         }
 
         let (preview, diff) = match bounded_read::read_whole(resolved) {
+            _ if is_link(resolved) => (Some(describe_link(resolved)), None),
             Ok(content) => (
                 Some(content.clone()),
                 Some(DiffContent { old_content: content, new_content: String::new() }),
@@ -127,7 +128,7 @@ impl Tool for DeleteFileTool {
     ) -> Result<ToolOutput, ToolError> {
         let args: DeleteFileArgs = serde_json::from_value(arguments)
             .map_err(|err| ToolError::InvalidArguments(err.to_string()))?;
-        let resolved = resolve(&ctx.cwd, &args.path);
+        let resolved = resolve_entry(&ctx.cwd, &args.path);
 
         tokio::fs::remove_file(&resolved).await?;
 
@@ -262,5 +263,29 @@ mod tests {
             .unwrap();
 
         assert!(request.diff.is_none(), "a binary file has no text diff content");
+    }
+
+    /// Deleting a link removes the link, as `rm` does, not the file it
+    /// points at, which may be anywhere.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn deleting_a_link_leaves_what_it_points_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        std::fs::write(cwd.join("real.txt"), "keep me\n").unwrap();
+        std::os::unix::fs::symlink("real.txt", cwd.join("link")).unwrap();
+        std::os::unix::fs::symlink("nowhere", cwd.join("dangling")).unwrap();
+        std::fs::create_dir(cwd.join("dir")).unwrap();
+        std::os::unix::fs::symlink("dir", cwd.join("dirlink")).unwrap();
+        for name in ["link", "dangling", "dirlink"] {
+            let args = json!({ "path": name });
+            let request = DeleteFileTool.permission_request(&args, &cwd).unwrap();
+            assert_eq!(request.target, PermissionTarget::Path(cwd.join(name)));
+            assert!(request.preview.unwrap().contains("link to"), "{name}");
+            DeleteFileTool.execute(args, &ctx(&cwd)).await.unwrap();
+            assert!(std::fs::symlink_metadata(cwd.join(name)).is_err(), "{name}");
+        }
+        assert_eq!(std::fs::read_to_string(cwd.join("real.txt")).unwrap(), "keep me\n");
+        assert!(cwd.join("dir").is_dir());
     }
 }

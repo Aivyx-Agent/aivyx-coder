@@ -8,11 +8,25 @@
 - A shell startup file, service or global git config that is a link into a dotfiles folder is recognised under its real path. Before, such a file lost its "runs later" warning and could be allowed for the whole session, and the git config wasn't blocked. More startup files count: X session files, login environment files, `~/.bash_aliases`, fish functions, macOS launch agents.
 - Once a session has read text that looked like a prompt injection, input to a live process (`repl_send`) asks each time. It used to go through unasked, though a live shell can do anything a command can.
 - Control characters and blank filler characters in what you are asked to approve are shown as escapes instead of disappearing.
+- `git_commit` given a folder, or a name like `*`, committed the denied files in it (`.env`, keys). They stay out now, as they already did when everything was committed, and a `*` in a path is only that character.
+- `git_push` refuses a branch whose name starts with `+`, which git reads as a forced push of another branch.
+- `git_branch` switching to a name that is a file threw that file's changes away. It only switches branches now.
+- `delete_file` and `move_file` on a link act on the link, not on the file it points at, and the approval says it is a link. A denied path that is itself a link is denied under its own name too.
 
 ### Fixed
 
 - aivyx-coder starts when it can't write its log file (a sandbox, a read-only config folder). It used to crash.
 - An approval cancelled with its turn no longer stays on offer in the editor, and two sessions in one project don't take away each other's request. The editor's request carries the same warnings as the terminal, and what a push or commit would send.
+- Ctrl+C stops every tool call. An MCP server, language server or image model that didn't answer used to hold the turn for good.
+- MCP: a server that dies during a call ends the call instead of hanging it; tool, resource and prompt lists are read to the last page; the server's pings are answered; a stray line of output no longer ends the connection; text inside resource blocks and structured results is shown; one server without resources no longer hides the others' lists; long answers are cut at 50 KB; tools keep the order of your config between runs.
+- `go_to_definition` and `find_references` work in folders with spaces, `#` or accents, see edits to files asked about earlier, report an error as one instead of "no definition found", and show at most 200 references.
+- `web_fetch` returns source code, JSON and logs as they are. They went through the HTML converter, which removed everything between `<` and `>` and joined the lines. PDFs and images are refused with a reason, a redirect names the full address, and requests carry a user agent, which some sites require.
+- `web_search` no longer fails when one result has an empty field.
+- `edit_file` and `patch_file` match files with Windows line ends, and keep them.
+- `grep` cuts very long lines around the match and stops at 30 KB, no longer ends a file's search at a line in another encoding, and like `glob` says when a folder doesn't exist or that hidden and ignored files weren't searched. Both stop when cancelled.
+- `move_file` creates the folder it moves into.
+- `git_push` lists every commit a first push sends. `git_pr` works without a description, and says why a saved `gh` login can't be used in the sandbox.
+- `repl_send` to a program that doesn't read its input says so instead of hanging, which could also keep aivyx-coder from exiting.
 
 ## [2.6.0] - 2026-12-26
 

@@ -88,13 +88,13 @@ impl Tool for GlobTool {
         let root = resolve(&ctx.cwd, args.path.as_deref().unwrap_or("."));
         let cwd = ctx.cwd.clone();
         let deny_paths = self.deny_paths.clone();
+        let cancellation = ctx.cancellation.clone();
 
         let handle =
-            tokio::task::spawn_blocking(move || run_glob(&args.pattern, &root, &cwd, &deny_paths));
+            tokio::task::spawn_blocking(move || run_glob(&args.pattern, &root, &cwd, &deny_paths, &cancellation));
 
-        // See `grep.rs`'s `execute` for why this only makes the UI
-        // responsive to Ctrl+C, not the underlying walk itself — tokio has
-        // no way to forcibly preempt a `spawn_blocking` thread.
+        // See `grep.rs`'s `execute`: the call returns at once on Ctrl+C and
+        // the walk stops at its next entry.
         tokio::select! {
             result = handle => {
                 let output = result
@@ -113,7 +113,11 @@ fn run_glob(
     root: &Path,
     cwd: &Path,
     deny_paths: &[PathBuf],
+    cancellation: &tokio_util::sync::CancellationToken,
 ) -> Result<String, ToolError> {
+    if !root.exists() {
+        return Err(ToolError::ExecutionFailed(format!("{} does not exist", root.display())));
+    }
     let matcher = Glob::new(pattern)
         .map_err(|err| ToolError::InvalidArguments(format!("invalid glob pattern: {err}")))?
         .compile_matcher();
@@ -125,6 +129,9 @@ fn run_glob(
     // (gitignore-aware, no symlink following) are load-bearing here, not
     // just a convenience.
     for entry in WalkBuilder::new(root).build() {
+        if cancellation.is_cancelled() {
+            return Err(ToolError::ExecutionFailed("search was cancelled".to_string()));
+        }
         let Ok(entry) = entry else { continue };
         let path = entry.path();
         if path_is_denied(path, deny_paths) {
@@ -153,7 +160,7 @@ fn run_glob(
         ));
     }
     if output.is_empty() {
-        output = "no matching paths found".to_string();
+        output = format!("no matching paths found {}", super::grep::NOT_SEARCHED);
     }
     Ok(output)
 }
@@ -297,6 +304,28 @@ mod tests {
         let ToolOutput::Ok(text) = output else {
             panic!("expected Ok output")
         };
-        assert_eq!(text, "no matching paths found");
+        assert!(text.starts_with("no matching paths found"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_missing_folder_is_an_error_not_no_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolExecutionContext {
+            scrubber: None,
+            cwd: dir.path().to_path_buf(),
+            confiner: std::sync::Arc::new(aivyx_sandbox::NoopConfiner),
+            cancellation: tokio_util::sync::CancellationToken::new(),
+        };
+        let err = GlobTool::new(vec![]).execute(args("*", Some("scr")), &ctx).await.unwrap_err();
+        assert!(err.to_string().contains("does not exist"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn no_paths_says_what_was_not_searched() {
+        let dir = tempfile::tempdir().unwrap();
+        let ToolOutput::Ok(out) = run(&GlobTool::new(vec![]), dir.path(), args("*.yml", None)).await else {
+            panic!()
+        };
+        assert!(out.starts_with("no matching paths found") && out.contains("hidden"), "{out}");
     }
 }

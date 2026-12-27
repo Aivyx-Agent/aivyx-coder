@@ -770,6 +770,11 @@ impl Tool for SpawnSpecialistTool {
         "spawn_specialist"
     }
 
+    // Its agent stops its own tools first.
+    fn stop_grace(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(15)
+    }
+
     fn mutates_outside_session(&self) -> bool {
         false
     }
@@ -913,6 +918,11 @@ impl Tool for QuerySpecialistTool {
         "query_specialist"
     }
 
+    // Its agent stops its own tools first.
+    fn stop_grace(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(15)
+    }
+
     fn mutates_outside_session(&self) -> bool {
         false
     }
@@ -1040,6 +1050,11 @@ impl CloseSpecialistTool {
 impl Tool for CloseSpecialistTool {
     fn name(&self) -> &str {
         "close_specialist"
+    }
+
+    // Its agent stops its own tools first.
+    fn stop_grace(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(15)
     }
 
     fn mutates_outside_session(&self) -> bool {

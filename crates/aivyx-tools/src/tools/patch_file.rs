@@ -34,8 +34,17 @@ struct PatchFileArgs {
 fn apply_patch(old: &str, patch_text: &str) -> Result<String, ToolError> {
     let patch = diffy::Patch::from_str(patch_text)
         .map_err(|err| ToolError::InvalidArguments(format!("could not parse patch: {err}")))?;
-    let new = diffy::apply(old, &patch)
-        .map_err(|err| ToolError::InvalidArguments(format!("could not apply patch: {err}")))?;
+    let apply = |text: &str| {
+        diffy::apply(text, &patch)
+            .map_err(|err| ToolError::InvalidArguments(format!("could not apply patch: {err}")))
+    };
+    // A Windows file and a patch written with plain newlines: matched as
+    // plain lines, then given the file's line ends back.
+    let new = if matches!(bounded_read::with_line_ends_of(old, patch_text), std::borrow::Cow::Owned(_)) {
+        apply(&old.replace("\r\n", "\n"))?.replace('\n', "\r\n")
+    } else {
+        apply(old)?
+    };
     if new == old {
         return Err(ToolError::InvalidArguments(
             "this patch changes nothing — the file already matches the patched result (or the \
@@ -392,5 +401,12 @@ mod tests {
             panic!("expected InvalidArguments, got {result:?}");
         };
         assert!(message.contains("changes nothing"), "message: {message}");
+    }
+
+    #[test]
+    fn a_patch_with_plain_newlines_applies_to_a_windows_file() {
+        let old = "one\r\ntwo\r\nthree\r\n";
+        let patch = "--- a\n+++ b\n@@ -1,3 +1,3 @@\n one\n-two\n+2\n three\n";
+        assert_eq!(apply_patch(old, patch).unwrap(), "one\r\n2\r\nthree\r\n");
     }
 }

@@ -3,24 +3,22 @@
 //! real child process's stdin/stdout (production) or a `tokio::io::duplex()`
 //! pair (tests) with no subprocess involved.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU8, Ordering};
 use std::time::Duration;
 
 use serde_json::Value;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{Mutex, oneshot};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, BufReader};
 
 use crate::ToolError;
-
-type PendingMap = Arc<Mutex<HashMap<i64, oneshot::Sender<Value>>>>;
+use crate::rpc::{Outbox, Pending};
 
 pub(crate) struct Connection {
-    writer: Mutex<Box<dyn AsyncWrite + Unpin + Send>>,
-    pending: PendingMap,
+    outbox: Outbox,
+    pending: Pending,
     next_id: AtomicI64,
     reader_task: tokio::task::JoinHandle<()>,
+    writer_task: tokio::task::JoinHandle<()>,
     /// Net count of open `$/progress` tokens (incremented on `kind:
     /// "begin"`, decremented on `kind: "end"`) — rust-analyzer answers
     /// requests immediately even while its initial workspace load/index is
@@ -51,8 +49,9 @@ impl Connection {
         reader: impl AsyncRead + Unpin + Send + 'static,
         writer: impl AsyncWrite + Unpin + Send + 'static,
     ) -> Self {
-        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let pending = Pending::new();
         let pending_for_task = pending.clone();
+        let (outbox, writer_task) = Outbox::spawn(writer, pending.clone());
         let open_progress_tokens = Arc::new(AtomicI64::new(0));
         let progress_for_task = open_progress_tokens.clone();
         let status = Arc::new(AtomicU8::new(STATUS_UNKNOWN));
@@ -63,10 +62,11 @@ impl Connection {
             Arc::clone(&status),
         ));
         Self {
-            writer: Mutex::new(Box::new(writer)),
+            outbox,
             pending,
             next_id: AtomicI64::new(1),
             reader_task,
+            writer_task,
             open_progress_tokens,
             status,
         }
@@ -77,7 +77,7 @@ impl Connection {
     /// framing error, so this is the liveness signal callers use to decide
     /// whether to respawn.
     pub(crate) fn is_dead(&self) -> bool {
-        self.reader_task.is_finished()
+        self.reader_task.is_finished() || self.writer_task.is_finished()
     }
 
     /// Blocks until no `$/progress` token has been open for a short
@@ -133,37 +133,48 @@ impl Connection {
     }
 
     pub(crate) async fn request(&self, method: &str, params: Value) -> Result<Value, ToolError> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(id, tx);
-        // Registered after the reader stopped (and cleared the map): no
-        // reply can come.
-        if self.is_dead() {
-            self.pending.lock().await.remove(&id);
-            return Err(ToolError::ExecutionFailed(
-                "LSP server closed the connection before responding".to_string(),
-            ));
+        // "The content changed" and "the server gave this one up": both
+        // mean ask again, which a fresh edit or a build going on causes.
+        const PASSING: [i64; 2] = [-32801, -32802];
+        const TRIES: u32 = 10;
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            let mut reply = self.request_once(method, params.clone()).await?;
+            let Some(error) = reply.get("error") else {
+                return Ok(reply["result"].take());
+            };
+            let code = error.get("code").and_then(Value::as_i64).unwrap_or_default();
+            if PASSING.contains(&code) && tries < TRIES {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
+            }
+            let message = error.get("message").and_then(Value::as_str).unwrap_or("<no message>");
+            return Err(ToolError::ExecutionFailed(format!(
+                "the language server returned an error (code {code}): {message}"
+            )));
         }
+    }
 
+    /// The whole reply, error or result.
+    async fn request_once(&self, method: &str, params: Value) -> Result<Value, ToolError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let closed = || {
+            ToolError::ExecutionFailed("LSP server closed the connection before responding".to_string())
+        };
+        let rx = self.pending.register(id).ok_or_else(closed)?;
+        // Dropped before the reply (a timeout, Ctrl+C): the server is told.
+        let _waiting = Waiting { connection: self, id };
         let message = serde_json::json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": method,
             "params": params,
         });
-        if let Err(err) = write_framed(&mut *self.writer.lock().await, &message).await {
-            self.pending.lock().await.remove(&id);
-            return Err(ToolError::ExecutionFailed(format!(
-                "failed to write LSP request: {err}"
-            )));
+        if !self.outbox.send(framed(&message)) {
+            return Err(closed());
         }
-
-        match rx.await {
-            Ok(value) => Ok(value),
-            Err(_) => Err(ToolError::ExecutionFailed(
-                "LSP server closed the connection before responding".to_string(),
-            )),
-        }
+        rx.await.map_err(|_| closed())
     }
 
     pub(crate) async fn notify(&self, method: &str, params: Value) -> Result<(), ToolError> {
@@ -172,34 +183,49 @@ impl Connection {
             "method": method,
             "params": params,
         });
-        write_framed(&mut *self.writer.lock().await, &message)
-            .await
-            .map_err(|err| {
-                ToolError::ExecutionFailed(format!("failed to write LSP notification: {err}"))
-            })
+        if self.outbox.send(framed(&message)) {
+            Ok(())
+        } else {
+            Err(ToolError::ExecutionFailed("failed to write LSP notification: the server is gone".to_string()))
+        }
+    }
+}
+
+/// One request waiting for its reply (see `request_once`).
+struct Waiting<'a> {
+    connection: &'a Connection,
+    id: i64,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        if self.connection.pending.remove(self.id) {
+            self.connection.outbox.send(framed(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "$/cancelRequest",
+                "params": { "id": self.id },
+            })));
+        }
     }
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
         self.reader_task.abort();
+        self.writer_task.abort();
     }
 }
 
-async fn write_framed(
-    writer: &mut (impl AsyncWrite + Unpin + ?Sized),
-    message: &Value,
-) -> std::io::Result<()> {
+fn framed(message: &Value) -> Vec<u8> {
     let body = serde_json::to_vec(message).expect("Value always serializes");
-    let header = format!("Content-Length: {}\r\n\r\n", body.len());
-    writer.write_all(header.as_bytes()).await?;
-    writer.write_all(&body).await?;
-    writer.flush().await
+    let mut framed = format!("Content-Length: {}\r\n\r\n", body.len()).into_bytes();
+    framed.extend(body);
+    framed
 }
 
 async fn read_loop(
     reader: impl AsyncRead + Unpin,
-    pending: PendingMap,
+    pending: Pending,
     progress: Arc<AtomicI64>,
     status: Arc<AtomicU8>,
 ) {
@@ -253,10 +279,8 @@ async fn read_loop(
                     && (value.get("result").is_some() || value.get("error").is_some());
                 if is_response
                     && let Some(id) = value.get("id").and_then(Value::as_i64)
-                    && let Some(tx) = pending.lock().await.remove(&id)
                 {
-                    let payload = value.get("result").cloned().unwrap_or(Value::Null);
-                    let _ = tx.send(payload);
+                    pending.resolve(id, value);
                 }
                 // Anything else — a server-initiated request (has "id" AND
                 // "method") or a server notification (has "method", no
@@ -273,7 +297,7 @@ async fn read_loop(
     // Nothing will answer now: fail whoever is waiting rather than leaving
     // them to their timeout (a server that dies at start-up otherwise
     // reads as a handshake that never came).
-    pending.lock().await.clear();
+    pending.close();
 }
 
 /// The largest message body accepted from the language server.
@@ -332,6 +356,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncWriteExt;
 
     #[tokio::test]
     async fn a_huge_content_length_is_refused_before_allocating() {

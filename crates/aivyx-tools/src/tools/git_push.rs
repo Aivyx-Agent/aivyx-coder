@@ -77,6 +77,7 @@ impl Tool for GitPushTool {
             ));
         }
         let current = current_branch(cwd).unwrap_or_else(|| "(unknown)".to_string());
+        check_branch(&current)?;
         let argv = vec![
             "push".to_string(),
             "-u".to_string(),
@@ -108,6 +109,7 @@ impl Tool for GitPushTool {
         let current = current_branch_confined(ctx).await.ok_or_else(|| {
             ToolError::ExecutionFailed("could not determine the current branch".to_string())
         })?;
+        check_branch(&current)?;
         let argv = vec!["push".to_string(), "-u".to_string(), remote, current];
         run(
             git_command(&argv, ctx),
@@ -119,10 +121,29 @@ impl Tool for GitPushTool {
     }
 }
 
+/// The name is handed to `git push` as a refspec, where a leading `+` means
+/// a forced push of the rest: `+main` would overwrite the remote's `main`.
+/// An empty name is a detached `HEAD`.
+fn check_branch(name: &str) -> Result<(), ToolError> {
+    if name.is_empty() {
+        return Err(ToolError::ExecutionFailed(
+            "no branch is checked out (detached HEAD) — create one with git_branch first".to_string(),
+        ));
+    }
+    if name.starts_with('+') {
+        return Err(ToolError::ExecutionFailed(format!(
+            "the branch `{name}` starts with `+`, which git would read as a forced push — rename it first"
+        )));
+    }
+    Ok(())
+}
+
 fn git_command(args: &[String], ctx: &ToolExecutionContext) -> tokio::process::Command {
     let mut command = tokio::process::Command::new("git");
     command
         .args(args)
+        // Never ask for a login on the terminal the interface draws on.
+        .env("GIT_TERMINAL_PROMPT", "0")
         .current_dir(&ctx.cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -175,10 +196,12 @@ async fn current_branch_confined(ctx: &ToolExecutionContext) -> Option<String> {
 /// remote-tracking ref doesn't exist, which `run_git_capture`'s
 /// `output.status.success()` gate already treats as "nothing to show."
 fn build_preview(cwd: &Path, remote: &str, branch: &str) -> String {
-    let range = format!("{remote}/{branch}..HEAD");
-    let mut preview = match super::unconfined_git_capture(cwd, &["log", "--oneline", &range]) {
+    // What no branch of the remote has, as of the last fetch: on a first
+    // push that is everything it sends.
+    let known = format!("--remotes={remote}");
+    let mut preview = match super::unconfined_git_capture(cwd, &["log", "--oneline", "HEAD", "--not", &known]) {
         Some(log) if !log.trim().is_empty() => format!("Commits to push:\n{log}"),
-        _ => "No commits ahead of the remote yet (or this is the first push).".to_string(),
+        _ => format!("No commits that {remote} doesn't have already; this sets `{branch}` there."),
     };
     if preview.chars().count() > MAX_PREVIEW_CHARS {
         let truncated: String = preview.chars().take(MAX_PREVIEW_CHARS).collect();
@@ -315,7 +338,7 @@ mod tests {
         let tool = GitPushTool::new();
         let request = tool.permission_request(&json!({}), dir.path()).unwrap();
         let preview = request.preview.expect("preview expected");
-        assert!(preview.contains("first push") || preview.contains("No commits"));
+        assert!(preview.contains("Commits to push"), "{preview}");
     }
 
     #[tokio::test]
@@ -335,5 +358,31 @@ mod tests {
 
         assert_eq!(branch.as_deref(), Some("main"));
         assert_eq!(spy.calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// `git push origin +main` is a forced push of `main`, whatever the
+    /// current branch: a branch may be called `+main`.
+    #[tokio::test]
+    async fn a_branch_named_with_a_plus_is_not_pushed() {
+        let dir = tempfile::tempdir().unwrap();
+        init_repo(dir.path()).await;
+        git(dir.path(), &["checkout", "-b", "+main"]).await;
+        let tool = GitPushTool::new();
+        let err = tool.permission_request(&json!({}), dir.path()).unwrap_err();
+        assert!(err.to_string().contains("force"), "{err}");
+        assert!(tool.execute(json!({}), &ctx(dir.path())).await.is_err());
+    }
+
+    /// The first push sends every commit, so the approval lists them.
+    #[tokio::test]
+    async fn a_first_push_lists_what_it_sends() {
+        let dir = tempfile::tempdir().unwrap();
+        init_repo(dir.path()).await;
+        std::fs::write(dir.path().join("n.txt"), "n").unwrap();
+        git(dir.path(), &["add", "."]).await;
+        git(dir.path(), &["commit", "-m", "never seen upstream"]).await;
+        let request = GitPushTool::new().permission_request(&json!({}), dir.path()).unwrap();
+        let preview = request.preview.unwrap();
+        assert!(preview.contains("never seen upstream"), "{preview}");
     }
 }

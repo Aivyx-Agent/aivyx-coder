@@ -65,13 +65,15 @@ impl GitCommitTool {
     /// whole-index) keeps anything the user had staged *outside* the
     /// requested scope out of the agent's commit.
     fn pathspecs(&self, resolved: &[PathBuf], cwd: &Path) -> Vec<String> {
-        if resolved.is_empty() {
-            let mut specs = vec![".".to_string()];
-            specs.extend(exclude_pathspecs(cwd, &self.deny_paths));
-            specs
+        let mut specs: Vec<String> = if resolved.is_empty() {
+            vec![".".to_string()]
         } else {
-            resolved.iter().map(|p| p.display().to_string()).collect()
-        }
+            // As written: a `*` in a name is that name, not a pattern.
+            resolved.iter().map(|p| format!(":(literal){}", p.display())).collect()
+        };
+        // Always: a named folder can hold a denied file.
+        specs.extend(exclude_pathspecs(cwd, &self.deny_paths));
+        specs
     }
 }
 
@@ -487,5 +489,24 @@ mod tests {
             "argv: {args:?}"
         );
         assert_eq!(args[4], "status");
+    }
+
+    /// Naming a folder, or a name git reads as a pattern, must not take the
+    /// denied files along.
+    #[tokio::test]
+    async fn named_paths_never_take_a_denied_file_with_them() {
+        for path in ["config", "*", "."] {
+            let dir = tempfile::tempdir().unwrap();
+            let cwd = dir.path().canonicalize().unwrap();
+            init_repo(&cwd).await;
+            std::fs::create_dir(cwd.join("config")).unwrap();
+            std::fs::write(cwd.join("config/.env"), "TOKEN=1\n").unwrap();
+            std::fs::write(cwd.join("config/app.toml"), "a = 1\n").unwrap();
+            let tool = GitCommitTool::new(vec![PathBuf::from(".env")]);
+            let _ = tool.execute(json!({ "message": "m", "paths": [path] }), &ctx(&cwd)).await;
+            let files = git(&cwd, &["ls-files"]).await;
+            assert!(!files.contains(".env"), "{path}: {files}");
+            assert_eq!(files.contains("config/app.toml"), path != "*", "{path}: {files}");
+        }
     }
 }

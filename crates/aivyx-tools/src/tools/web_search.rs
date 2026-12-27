@@ -24,10 +24,16 @@ struct SearxngResponse {
 
 #[derive(Debug, Deserialize)]
 struct SearxngResult {
+    #[serde(default, deserialize_with = "text_or_null")]
     title: String,
     url: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "text_or_null")]
     content: String,
+}
+
+/// Some engines leave a field `null`; one such result must not fail them all.
+fn text_or_null<'de, D: serde::Deserializer<'de>>(value: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(value)?.unwrap_or_default())
 }
 
 /// Queries a configured SearXNG instance. The agent's second
@@ -126,7 +132,7 @@ impl Tool for WebSearchTool {
             .map_err(|err| {
                 ToolError::ExecutionFailed(format!("failed to build HTTP client: {err}"))
             })?;
-        let url = format!("{base_url}/search");
+        let url = format!("{}/search", base_url.trim_end_matches('/'));
 
         let search = async {
             let response = client
@@ -169,7 +175,11 @@ fn format_results(results: &[SearxngResult], max_results: u32) -> String {
     results
         .iter()
         .take(max_results as usize)
-        .map(|r| format!("{} | {} | {}", r.title, r.url, r.content))
+        .map(|r| {
+            // One line each, whatever the page put in its title.
+            let line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+            format!("{} | {} | {}", line(&r.title), r.url, line(&r.content))
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -345,5 +355,18 @@ mod tests {
             .permission_request(&json!({"query": "test"}), Path::new("."))
             .unwrap();
         assert_eq!(request.action, ActionKind::Network);
+    }
+
+    #[test]
+    fn a_result_with_an_empty_field_does_not_fail_the_search() {
+        let parsed: SearxngResponse = serde_json::from_value(json!({ "results": [
+            { "title": null, "url": "https://a.example", "content": null },
+            { "title": "B", "url": "https://b.example", "content": "one\ntwo" },
+        ]}))
+        .unwrap();
+        assert_eq!(
+            format_results(&parsed.results, 10),
+            " | https://a.example | \nB | https://b.example | one two"
+        );
     }
 }

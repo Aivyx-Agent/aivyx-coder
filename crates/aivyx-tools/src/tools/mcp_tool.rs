@@ -87,6 +87,7 @@ impl Tool for McpToolAdapter {
     ) -> Result<ToolOutput, ToolError> {
         self.client.ensure_started(&ctx.cwd, &ctx.confiner).await?;
         let (text, is_error) = self.client.call_tool(&self.tool_info.name, arguments).await?;
+        let text = super::web_fetch::head_truncate(&text, ctx.output_scrub().as_ref());
         if is_error {
             Ok(ToolOutput::Error(text))
         } else {

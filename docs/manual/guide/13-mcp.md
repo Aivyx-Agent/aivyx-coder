@@ -30,6 +30,9 @@ use.
   reads them freely through four tools: `list_mcp_resources`,
   `read_mcp_resource`, `list_mcp_prompts` and `get_mcp_prompt`.
 
+An answer longer than 50 KB is cut, and stopping the turn (Ctrl+C) stops the
+call and tells the server.
+
 On Linux, MCP servers run inside the sandbox like any command. A server
 that talks to a local daemon (docker, a database socket) needs
 `[sandbox] allow_unix_sockets = true`. `npx`-based servers often need

@@ -1,7 +1,7 @@
 mod protocol;
 mod transport;
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,8 +21,29 @@ struct Started {
     _group: Option<crate::process::ProcessGroup>,
     /// Ends the group's parent-death watcher when this session is dropped.
     _watch: Option<crate::process::ParentDeathGuard>,
-    opened_uris: HashSet<String>,
+    /// The files the server holds a copy of, with the text it was last sent.
+    opened: HashMap<String, (PathBuf, String)>,
     next_doc_version: i32,
+}
+
+impl Started {
+    /// `didOpen` the first time, `didChange` after that.
+    async fn send_text(&mut self, uri: &str, path: PathBuf, text: String) -> Result<(), ToolError> {
+        let version = self.next_doc_version;
+        self.next_doc_version += 1;
+        let (method, params) = if self.opened.contains_key(uri) {
+            ("textDocument/didChange", serde_json::json!({
+                "textDocument": { "uri": uri, "version": version },
+                "contentChanges": [{ "text": text }],
+            }))
+        } else {
+            ("textDocument/didOpen", serde_json::json!({
+                "textDocument": { "uri": uri, "languageId": "rust", "version": version, "text": text },
+            }))
+        };
+        self.opened.insert(uri.to_string(), (path, text));
+        self.connection.notify(method, params).await
+    }
 }
 
 /// Owns a lazily-spawned `rust-analyzer` subprocess (or, in tests, an
@@ -81,7 +102,7 @@ impl LspClient {
             child: None,
             _group: None,
             _watch: None,
-            opened_uris: HashSet::new(),
+            opened: HashMap::new(),
             next_doc_version: 1,
         });
     }
@@ -214,7 +235,7 @@ impl LspClient {
             child: Some(child),
             _group: Some(group),
             _watch: watch,
-            opened_uris: HashSet::new(),
+            opened: HashMap::new(),
             next_doc_version: 1,
         });
         Ok(())
@@ -317,25 +338,27 @@ impl LspClient {
 
         let mut guard = self.state.lock().await;
         let started = guard.as_mut().expect("ensure_started just succeeded");
-        let already_open = started.opened_uris.contains(uri);
-        let version = started.next_doc_version;
-        started.next_doc_version += 1;
 
-        if already_open {
-            let params = serde_json::json!({
-                "textDocument": { "uri": uri, "version": version },
-                "contentChanges": [{ "text": content }],
-            });
-            started.connection.notify("textDocument/didChange", params).await
-        } else {
-            started.opened_uris.insert(uri.to_string());
-            let params = serde_json::json!({
-                "textDocument": {
-                    "uri": uri, "languageId": "rust", "version": version, "text": content,
-                },
-            });
-            started.connection.notify("textDocument/didOpen", params).await
+        // The server takes its copy of an open file over the disk, so one
+        // asked about earlier and edited since has to be sent again too.
+        let others: Vec<(String, PathBuf)> = started
+            .opened
+            .iter()
+            .filter(|(other, _)| *other != uri)
+            .map(|(other, (path, _))| (other.clone(), path.clone()))
+            .collect();
+        for (other, path) in others {
+            match tokio::fs::read_to_string(&path).await {
+                Ok(text) if started.opened[&other].1 == text => {}
+                Ok(text) => started.send_text(&other, path, text).await?,
+                Err(_) => {
+                    started.opened.remove(&other);
+                    let params = serde_json::json!({ "textDocument": { "uri": other } });
+                    started.connection.notify("textDocument/didClose", params).await?;
+                }
+            }
         }
+        started.send_text(uri, abs_path.to_path_buf(), content).await
     }
 }
 
@@ -346,7 +369,9 @@ fn build_command(program: &str, cwd: &Path) -> tokio::process::Command {
 }
 
 fn path_to_uri(path: &Path) -> String {
-    format!("file://{}", path.display())
+    // Escapes what a URI can't hold as it is (a space, `#`, `%`, `é`).
+    reqwest::Url::from_file_path(path)
+        .map_or_else(|()| format!("file://{}", path.display()), String::from)
 }
 
 /// `timeout` bounds the `initialize` round trip the same way
@@ -412,27 +437,32 @@ async fn format_locations(
     if locations.is_empty() {
         return Ok(empty_message.to_string());
     }
-    let mut lines = Vec::with_capacity(locations.len());
-    for location in locations {
+    const MAX_SHOWN: usize = 200;
+    let mut lines = Vec::new();
+    let mut files: HashMap<PathBuf, Vec<String>> = HashMap::new();
+    for location in locations.iter().take(MAX_SHOWN) {
         let path = uri_to_path(&location.uri);
         let display_path = path.strip_prefix(cwd).unwrap_or(&path).display().to_string();
         let line_number = location.range.start.line + 1; // back to 1-indexed
-        let text = read_line(&path, location.range.start.line).await.unwrap_or_default();
+        if !files.contains_key(&path) {
+            let text = tokio::fs::read_to_string(&path).await.unwrap_or_default();
+            files.insert(path.clone(), text.lines().map(str::to_string).collect());
+        }
+        let line = files[&path].get(location.range.start.line as usize).map_or("", |l| l.trim());
+        let text = crate::bounded_read::clip_line(line, location.range.start.character as usize);
         lines.push(format!("{display_path}:{line_number}:{text}"));
+    }
+    if locations.len() > MAX_SHOWN {
+        lines.push(format!("... {} in all, showing the first {MAX_SHOWN}", locations.len()));
     }
     Ok(lines.join("\n"))
 }
 
 fn uri_to_path(uri: &str) -> std::path::PathBuf {
-    std::path::PathBuf::from(uri.strip_prefix("file://").unwrap_or(uri))
-}
-
-async fn read_line(path: &Path, zero_indexed_line: u32) -> Option<String> {
-    let content = tokio::fs::read_to_string(path).await.ok()?;
-    content
-        .lines()
-        .nth(zero_indexed_line as usize)
-        .map(|line| line.trim().to_string())
+    reqwest::Url::parse(uri)
+        .ok()
+        .and_then(|url| url.to_file_path().ok())
+        .unwrap_or_else(|| PathBuf::from(uri.strip_prefix("file://").unwrap_or(uri)))
 }
 
 #[cfg(test)]
@@ -937,5 +967,141 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    /// A client wired to a server that records every message and answers
+    /// each request with what `reply` makes of it.
+    async fn recording_client(
+        reply: impl Fn(&serde_json::Value) -> serde_json::Value + Send + 'static,
+    ) -> (LspClient, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        use tokio::io::AsyncWriteExt;
+        let client = LspClient::with_program("unused", Duration::from_secs(5));
+        let (client_reader, mut server_writer) = tokio::io::duplex(1 << 20);
+        let (server_reader, client_writer) = tokio::io::duplex(1 << 20);
+        client.wire_for_test(client_reader, client_writer).await;
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let mut reader = tokio::io::BufReader::new(server_reader);
+            while let Ok(Some(message)) = transport::read_one_message(&mut reader).await {
+                record.lock().unwrap().push(message.clone());
+                if let Some(id) = message.get("id") {
+                    let mut body = reply(&message);
+                    body["jsonrpc"] = "2.0".into();
+                    body["id"] = id.clone();
+                    let body = body.to_string();
+                    let framed = format!("Content-Length: {}\r\n\r\n{body}", body.len());
+                    server_writer.write_all(framed.as_bytes()).await.unwrap();
+                }
+            }
+        });
+        (client, seen)
+    }
+
+    #[tokio::test]
+    async fn a_path_with_a_space_or_a_hash_goes_and_comes_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        std::fs::write(cwd.join("my #1 é.rs"), "fn a() {}\n").unwrap();
+        let (client, seen) = recording_client(|m| {
+            serde_json::json!({ "result": [{
+                "uri": m["params"]["textDocument"]["uri"],
+                "range": { "start": { "line": 0, "character": 3 } },
+            }]})
+        })
+        .await;
+        let confiner: Arc<dyn ExecutionConfiner> = Arc::new(NoopConfiner);
+        let out = client.go_to_definition(&cwd, &confiner, "my #1 é.rs", 1, 4).await.unwrap();
+        assert_eq!(out, "my #1 é.rs:1:fn a() {}");
+        let uri = seen.lock().unwrap()[0]["params"]["textDocument"]["uri"].as_str().unwrap().to_string();
+        assert!(uri.ends_with("/my%20%231%20%C3%A9.rs"), "{uri}");
+    }
+
+    #[tokio::test]
+    async fn an_error_is_not_no_definition_and_a_passing_one_is_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "fn a() {}\n").unwrap();
+        let confiner: Arc<dyn ExecutionConfiner> = Arc::new(NoopConfiner);
+        let (client, _) =
+            recording_client(|_| serde_json::json!({ "error": { "code": -32603, "message": "it broke" } })).await;
+        let err = client.go_to_definition(dir.path(), &confiner, "a.rs", 1, 4).await.unwrap_err();
+        assert!(err.to_string().contains("it broke"), "{err}");
+        // -32801: the file changed while it was looking.
+        let tries = AtomicBool::new(false);
+        let (client, _) = recording_client(move |_| {
+            if tries.swap(true, Ordering::SeqCst) {
+                serde_json::json!({ "result": null })
+            } else {
+                serde_json::json!({ "error": { "code": -32801, "message": "content modified" } })
+            }
+        })
+        .await;
+        let out = client.go_to_definition(dir.path(), &confiner, "a.rs", 1, 4).await.unwrap();
+        assert_eq!(out, "no definition found");
+    }
+
+    /// The server trusts its copy of an opened file over the disk, so an
+    /// edit to one asked about earlier has to reach it too.
+    #[tokio::test]
+    async fn a_file_opened_earlier_is_brought_up_to_date() {
+        let dir = tempfile::tempdir().unwrap();
+        for f in ["a.rs", "b.rs", "gone.rs"] {
+            std::fs::write(dir.path().join(f), "fn a() {}\n").unwrap();
+        }
+        let confiner: Arc<dyn ExecutionConfiner> = Arc::new(NoopConfiner);
+        let (client, seen) = recording_client(|_| serde_json::json!({ "result": null })).await;
+        for f in ["a.rs", "gone.rs"] {
+            client.go_to_definition(dir.path(), &confiner, f, 1, 4).await.unwrap();
+        }
+        std::fs::write(dir.path().join("a.rs"), "fn renamed() {}\n").unwrap();
+        std::fs::remove_file(dir.path().join("gone.rs")).unwrap();
+        seen.lock().unwrap().clear();
+        client.go_to_definition(dir.path(), &confiner, "b.rs", 1, 4).await.unwrap();
+        let seen = seen.lock().unwrap();
+        let sent = |method: &str, file: &str| {
+            seen.iter().any(|m| {
+                m["method"] == method && m["params"]["textDocument"]["uri"].as_str().unwrap().ends_with(file)
+            })
+        };
+        assert!(sent("textDocument/didChange", "/a.rs"), "{seen:?}");
+        assert!(sent("textDocument/didClose", "/gone.rs") && sent("textDocument/didOpen", "/b.rs"), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn very_many_references_are_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "fn a() {}\n").unwrap();
+        let (client, _) = recording_client(|m| {
+            let one = serde_json::json!({
+                "uri": m["params"]["textDocument"]["uri"],
+                "range": { "start": { "line": 0, "character": 3 } },
+            });
+            serde_json::json!({ "result": vec![one; 1000] })
+        })
+        .await;
+        let confiner: Arc<dyn ExecutionConfiner> = Arc::new(NoopConfiner);
+        let out = client.find_references(dir.path(), &confiner, "a.rs", 1, 4).await.unwrap();
+        assert!(out.lines().count() <= 201, "{} lines", out.lines().count());
+        assert!(out.contains("1000"), "says how many there are");
+    }
+
+    /// Against the real rust-analyzer: a folder with a space, and an edit to
+    /// a file asked about earlier. Run with `--ignored`.
+    #[tokio::test]
+    #[ignore = "needs rust-analyzer"]
+    async fn the_real_server_follows_edits_in_a_folder_with_a_space() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("my project #1");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+        std::fs::write(root.join("src/a.rs"), "pub fn target() {}\n").unwrap();
+        std::fs::write(root.join("src/lib.rs"), "mod a;\npub fn go() {\n    a::target();\n}\n").unwrap();
+        let client = LspClient::new(Duration::from_secs(60));
+        let confiner: Arc<dyn ExecutionConfiner> = Arc::new(NoopConfiner);
+        let refs = client.find_references(&root, &confiner, "src/a.rs", 1, 8).await.unwrap();
+        assert!(refs.contains("src/lib.rs:3:a::target();"), "{refs}");
+        std::fs::write(root.join("src/a.rs"), "// moved\n// down\npub fn target() {}\n").unwrap();
+        let def = client.go_to_definition(&root, &confiner, "src/lib.rs", 3, 8).await.unwrap();
+        assert_eq!(def, "src/a.rs:3:pub fn target() {}");
     }
 }

@@ -497,6 +497,7 @@ dependencies = [
  "diffy",
  "futures",
  "globset",
+ "grep-matcher",
  "grep-regex",
  "grep-searcher",
  "html2text 0.6.0",

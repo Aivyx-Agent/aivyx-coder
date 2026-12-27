@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::bounded_read;
-use crate::path_resolve::{missing_leading_slash, resolve};
+use crate::path_resolve::{describe_link, is_link, missing_leading_slash, resolve_entry};
 use crate::{Tool, ToolError, ToolExecutionContext};
 
 #[derive(Deserialize, JsonSchema)]
@@ -103,8 +103,8 @@ impl Tool for MoveFileTool {
         Ok((
             ActionKind::Move,
             PermissionTarget::Move {
-                from: resolve(cwd, &args.from),
-                to: resolve(cwd, &args.to),
+                from: resolve_entry(cwd, &args.from),
+                to: resolve_entry(cwd, &args.to),
             },
         ))
     }
@@ -121,10 +121,10 @@ impl Tool for MoveFileTool {
         let args: MoveFileArgs = serde_json::from_value(arguments.clone())
             .map_err(|err| ToolError::InvalidArguments(err.to_string()))?;
 
-        let metadata = std::fs::metadata(from).map_err(|_| {
+        let metadata = std::fs::symlink_metadata(from).map_err(|_| {
             ToolError::ExecutionFailed(format!("{} does not exist", from.display()))
         })?;
-        if std::fs::metadata(to).is_ok() {
+        if std::fs::symlink_metadata(to).is_ok() {
             return Err(ToolError::ExecutionFailed(format!(
                 "{} already exists — move_file refuses to overwrite; delete it first if that's \
                  intended",
@@ -153,6 +153,8 @@ impl Tool for MoveFileTool {
                 to.display(),
                 directory_listing(from)
             )
+        } else if is_link(from) {
+            format!("Move {} to {}\n\n{}", from.display(), to.display(), describe_link(from))
         } else {
             match bounded_read::read_whole(from) {
                 Ok(content) => {
@@ -184,8 +186,8 @@ impl Tool for MoveFileTool {
     ) -> Result<ToolOutput, ToolError> {
         let args: MoveFileArgs = serde_json::from_value(arguments)
             .map_err(|err| ToolError::InvalidArguments(err.to_string()))?;
-        let from = resolve(&ctx.cwd, &args.from);
-        let to = resolve(&ctx.cwd, &args.to);
+        let from = resolve_entry(&ctx.cwd, &args.from);
+        let to = resolve_entry(&ctx.cwd, &args.to);
 
         // Re-checked here, not just in permission_request: narrows (does not
         // eliminate) the window between the user approving the move and this
@@ -200,6 +202,9 @@ impl Tool for MoveFileTool {
             )));
         }
 
+        if let Some(parent) = to.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
         tokio::fs::rename(&from, &to)
             .await
             .map_err(|err| map_rename_error(err, &from, &to))?;
@@ -678,5 +683,43 @@ mod tests {
             matches!(result, Err(ToolError::ExecutionFailed(_))),
             "a deny_paths entry hidden only by .gitignore (not a dotfile) must still block the move"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn moving_a_link_moves_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        std::fs::write(cwd.join("real.txt"), "stay\n").unwrap();
+        std::os::unix::fs::symlink("real.txt", cwd.join("link")).unwrap();
+        let args = json!({ "from": "link", "to": "link2" });
+        let tool = MoveFileTool::new(vec![]);
+        let request = tool.permission_request(&args, &cwd).unwrap();
+        assert_eq!(
+            request.target,
+            PermissionTarget::Move { from: cwd.join("link"), to: cwd.join("link2") }
+        );
+        tool.execute(args, &ctx(&cwd)).await.unwrap();
+        assert!(cwd.join("real.txt").exists());
+        assert_eq!(std::fs::read_link(cwd.join("link2")).unwrap(), Path::new("real.txt"));
+        // A dangling link in the way is something in the way.
+        std::os::unix::fs::symlink("nowhere", cwd.join("taken")).unwrap();
+        let err = tool
+            .permission_request(&json!({ "from": "real.txt", "to": "taken" }), &cwd)
+            .unwrap_err();
+        assert!(err.to_string().contains("already exists"), "{err}");
+    }
+
+    /// `write_file` makes missing folders; a model without a shell has no
+    /// other way to move a file into a new one.
+    #[tokio::test]
+    async fn a_move_makes_the_folder_it_moves_into() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "x\n").unwrap();
+        MoveFileTool::new(vec![])
+            .execute(json!({ "from": "a.rs", "to": "new/deep/a.rs" }), &ctx(dir.path()))
+            .await
+            .unwrap();
+        assert!(dir.path().join("new/deep/a.rs").exists());
     }
 }

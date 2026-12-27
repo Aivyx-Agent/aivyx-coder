@@ -1394,6 +1394,17 @@ impl PermissionSettings {
             }
         }
         let mut resolved = resolve_tilde_paths(&path_like);
+        // A denied path that is itself a link (`~/.ssh` kept elsewhere) is
+        // denied by its own name too: deleting or moving the link acts on
+        // it, and a real folder put in its place would not be covered.
+        if let Some(home) = directories::UserDirs::new().map(|dirs| dirs.home_dir().to_path_buf()) {
+            for raw in &path_like {
+                let named = raw.strip_prefix("~/").map_or_else(|| PathBuf::from(raw), |rest| home.join(rest));
+                if named.is_absolute() && !resolved.contains(&named) {
+                    resolved.push(named);
+                }
+            }
+        }
         resolved.extend(bare.into_iter().map(PathBuf::from));
         resolved
     }
@@ -3785,5 +3796,19 @@ program = "cargo"
         ] {
             assert!(denied.contains(&expected.to_string()), "{expected}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_denied_path_that_is_a_link_is_denied_by_both_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("vault")).unwrap();
+        std::os::unix::fs::symlink(root.join("vault"), root.join("keys")).unwrap();
+        let settings = PermissionSettings {
+            deny_paths: vec![root.join("keys").display().to_string()],
+            ..PermissionSettings::default()
+        };
+        assert_eq!(settings.resolved_deny_paths(), [root.join("vault"), root.join("keys")]);
     }
 }

@@ -1326,33 +1326,44 @@ pub(crate) async fn build_agent(
     // below, after this loop) can exclude them by their real registered
     // name — dynamically server-defined, so no static list would work.
     let mut mcp_bridged_tool_names: Vec<String> = Vec::new();
-    for server in settings.mcp.servers.clone() {
+    for (index, server) in settings.mcp.servers.clone().into_iter().enumerate() {
         let confiner = Arc::clone(&confiner);
         let cwd = cwd.clone();
         mcp_discovery.spawn(async move {
-            let client = Arc::new(McpClient::new(
-                server.name.clone(),
-                server.command.clone(),
-                server.args.clone(),
-                server.env.clone().into_iter().collect(),
-            ));
             let timeout = Duration::from_secs(server.timeout_secs);
+            let client = Arc::new(
+                McpClient::new(
+                    server.name.clone(),
+                    server.command.clone(),
+                    server.args.clone(),
+                    server.env.clone().into_iter().collect(),
+                )
+                .with_start_timeout(timeout),
+            );
             let outcome = tokio::time::timeout(timeout, async {
                 client.ensure_started(&cwd, &confiner).await?;
                 client.list_tools().await
             })
             .await;
-            (server.name, client, outcome)
+            (index, server.name, client, outcome)
         });
     }
 
     let mut mcp_clients: Vec<Arc<McpClient>> = Vec::new();
+    // Registered in the configured order, not in the order they came up:
+    // the tool list opens every prompt, and one that differs between runs
+    // makes the model server read the whole prompt again.
+    let mut discovered = Vec::new();
     while let Some(joined) = mcp_discovery.join_next().await {
+        discovered.push(joined);
+    }
+    discovered.sort_by_key(|joined| joined.as_ref().map_or(usize::MAX, |found| found.0));
+    for joined in discovered {
         // A `JoinError` here means the discovery task itself panicked —
         // treated the same as a connect/discover failure or timeout below:
         // log it and keep going. One broken server (even one whose
         // discovery code panics) must never crash the whole session.
-        let (server_name, client, outcome) = match joined {
+        let (_, server_name, client, outcome) = match joined {
             Ok(result) => result,
             Err(_) => {
                 tracing::warn!("an MCP server discovery task panicked — skipping");

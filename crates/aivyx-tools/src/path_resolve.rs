@@ -31,6 +31,28 @@ pub fn resolve(cwd: &Path, raw: &str) -> PathBuf {
     resolve_symlinks(&lexical)
 }
 
+/// `resolve`, except that a symlink named by the path itself stays the link:
+/// for deleting or moving, which act on the entry, not on what it points at.
+/// (Its folder is still resolved.)
+pub(crate) fn resolve_entry(cwd: &Path, raw: &str) -> PathBuf {
+    let lexical = resolve_lexical(cwd, raw);
+    match (lexical.parent(), lexical.file_name()) {
+        (Some(parent), Some(name)) if is_link(&lexical) => resolve_symlinks(parent).join(name),
+        _ => resolve_symlinks(&lexical),
+    }
+}
+
+/// Whether `path` itself is a symlink, dangling or not.
+pub(crate) fn is_link(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// What an approval says about the link at `path`.
+pub(crate) fn describe_link(path: &Path) -> String {
+    let target = std::fs::read_link(path).map(|t| t.display().to_string()).unwrap_or_default();
+    format!("{} is a link to {target}. Only the link changes; what it points at stays.", path.display())
+}
+
 /// The reason to refuse `raw` when it is the project's own absolute path
 /// without its leading `/` (`k/runs/app/src/x.rs` for a project at
 /// `/k/runs/app`): resolved against the project, it would make a copy of

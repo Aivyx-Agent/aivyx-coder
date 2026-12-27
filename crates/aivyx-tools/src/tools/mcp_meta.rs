@@ -76,7 +76,7 @@ impl Tool for ListMcpResourcesTool {
     async fn execute(
         &self,
         arguments: serde_json::Value,
-        _ctx: &ToolExecutionContext,
+        ctx: &ToolExecutionContext,
     ) -> Result<ToolOutput, ToolError> {
         let args: ServerFilterArgs = serde_json::from_value(arguments)
             .map_err(|err| ToolError::InvalidArguments(err.to_string()))?;
@@ -95,7 +95,18 @@ impl Tool for ListMcpResourcesTool {
 
         let mut lines = Vec::new();
         for client in targets {
-            let resources = client.list_resources().await?;
+            // One server that has none, or is down, doesn't hide the rest.
+            let listed = match client.ensure_started(&ctx.cwd, &ctx.confiner).await {
+                Ok(()) => client.list_resources().await,
+                Err(err) => Err(err),
+            };
+            let resources = match listed {
+                Ok(resources) => resources,
+                Err(err) => {
+                    lines.push(format!("{}: {err}", client.server_name()));
+                    continue;
+                }
+            };
             for resource in resources {
                 lines.push(format!(
                     "{} | {} | {} | {}",
@@ -109,7 +120,10 @@ impl Tool for ListMcpResourcesTool {
         if lines.is_empty() {
             Ok(ToolOutput::Ok("no MCP resources found".to_string()))
         } else {
-            Ok(ToolOutput::Ok(lines.join("\n")))
+            Ok(ToolOutput::Ok(super::web_fetch::head_truncate(
+                &lines.join("\n"),
+                ctx.output_scrub().as_ref(),
+            )))
         }
     }
 }
@@ -171,7 +185,7 @@ impl Tool for ReadMcpResourceTool {
     async fn execute(
         &self,
         arguments: serde_json::Value,
-        _ctx: &ToolExecutionContext,
+        ctx: &ToolExecutionContext,
     ) -> Result<ToolOutput, ToolError> {
         let args: ReadResourceArgs = serde_json::from_value(arguments)
             .map_err(|err| ToolError::InvalidArguments(err.to_string()))?;
@@ -181,8 +195,9 @@ impl Tool for ReadMcpResourceTool {
                 args.server
             )));
         };
+        client.ensure_started(&ctx.cwd, &ctx.confiner).await?;
         let text = client.read_resource(&args.uri).await?;
-        Ok(ToolOutput::Ok(text))
+        Ok(ToolOutput::Ok(super::web_fetch::head_truncate(&text, ctx.output_scrub().as_ref())))
     }
 }
 
@@ -235,7 +250,7 @@ impl Tool for ListMcpPromptsTool {
     async fn execute(
         &self,
         arguments: serde_json::Value,
-        _ctx: &ToolExecutionContext,
+        ctx: &ToolExecutionContext,
     ) -> Result<ToolOutput, ToolError> {
         let args: ServerFilterArgs = serde_json::from_value(arguments)
             .map_err(|err| ToolError::InvalidArguments(err.to_string()))?;
@@ -254,7 +269,18 @@ impl Tool for ListMcpPromptsTool {
 
         let mut lines = Vec::new();
         for client in targets {
-            let prompts = client.list_prompts().await?;
+            // One server that has none, or is down, doesn't hide the rest.
+            let listed = match client.ensure_started(&ctx.cwd, &ctx.confiner).await {
+                Ok(()) => client.list_prompts().await,
+                Err(err) => Err(err),
+            };
+            let prompts = match listed {
+                Ok(prompts) => prompts,
+                Err(err) => {
+                    lines.push(format!("{}: {err}", client.server_name()));
+                    continue;
+                }
+            };
             for prompt in prompts {
                 let arg_names: Vec<&str> =
                     prompt.arguments.iter().map(|a| a.name.as_str()).collect();
@@ -270,7 +296,10 @@ impl Tool for ListMcpPromptsTool {
         if lines.is_empty() {
             Ok(ToolOutput::Ok("no MCP prompts found".to_string()))
         } else {
-            Ok(ToolOutput::Ok(lines.join("\n")))
+            Ok(ToolOutput::Ok(super::web_fetch::head_truncate(
+                &lines.join("\n"),
+                ctx.output_scrub().as_ref(),
+            )))
         }
     }
 }
@@ -334,7 +363,7 @@ impl Tool for GetMcpPromptTool {
     async fn execute(
         &self,
         arguments: serde_json::Value,
-        _ctx: &ToolExecutionContext,
+        ctx: &ToolExecutionContext,
     ) -> Result<ToolOutput, ToolError> {
         let args: GetPromptArgs = serde_json::from_value(arguments)
             .map_err(|err| ToolError::InvalidArguments(err.to_string()))?;
@@ -344,8 +373,9 @@ impl Tool for GetMcpPromptTool {
                 args.server
             )));
         };
+        client.ensure_started(&ctx.cwd, &ctx.confiner).await?;
         let text = client.get_prompt(&args.name, args.arguments).await?;
-        Ok(ToolOutput::Ok(text))
+        Ok(ToolOutput::Ok(super::web_fetch::head_truncate(&text, ctx.output_scrub().as_ref())))
     }
 }
 
@@ -509,5 +539,47 @@ mod tests {
         assert!(!ReadMcpResourceTool::new(vec![]).mutates_outside_session());
         assert!(!ListMcpPromptsTool::new(vec![]).mutates_outside_session());
         assert!(!GetMcpPromptTool::new(vec![]).mutates_outside_session());
+    }
+
+    /// Most servers offer tools only, and answer the rest with an error.
+    #[tokio::test]
+    async fn a_server_without_resources_does_not_hide_the_others() {
+        let a = wired_client("a", |_| serde_json::json!({ "resources": "not a list", "prompts": 1 })).await;
+        let b = wired_client("b", |_| {
+            serde_json::json!({
+                "resources": [{ "uri": "file:///b.txt", "name": "b", "description": "d" }],
+                "prompts": [{ "name": "greet" }],
+            })
+        })
+        .await;
+        let clients = vec![a, b];
+        let ToolOutput::Ok(text) = ListMcpResourcesTool::new(clients.clone())
+            .execute(serde_json::json!({}), &ctx())
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(text.contains("file:///b.txt") && text.contains("a: "), "{text}");
+        let ToolOutput::Ok(text) =
+            ListMcpPromptsTool::new(clients).execute(serde_json::json!({}), &ctx()).await.unwrap()
+        else {
+            panic!()
+        };
+        assert!(text.contains("greet") && text.contains("a: "), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_huge_resource_is_cut() {
+        let client = wired_client("a", |_| {
+            serde_json::json!({ "contents": [{ "uri": "u", "text": "x".repeat(60_000) }] })
+        })
+        .await;
+        let out = ReadMcpResourceTool::new(vec![client])
+            .execute(serde_json::json!({ "server": "a", "uri": "u" }), &ctx())
+            .await
+            .unwrap();
+        let ToolOutput::Ok(text) = out else { panic!() };
+        assert!(text.len() < 52_000 && text.contains("truncated"), "{} bytes", text.len());
     }
 }

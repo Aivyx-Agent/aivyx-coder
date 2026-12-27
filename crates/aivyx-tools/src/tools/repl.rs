@@ -11,8 +11,6 @@ use aivyx_types::{ToolDefinition, ToolOutput};
 use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::Deserialize;
-use tokio::io::AsyncReadExt;
-use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::{Tool, ToolError, ToolExecutionContext};
@@ -77,17 +75,9 @@ pub struct ReplSession {
     /// every path that removes a session on purpose (`idle_watcher`,
     /// `repl_stop`, `repl_send`'s exit detection) reaps explicitly.
     group: crate::process::ProcessGroup,
-    /// The pty master — used for both writing input (`repl_send`) and
-    /// resizing (`resize`, Task 3). A `tokio::fs::File` wrapping a raw fd
-    /// gives async read/write via tokio's blocking-pool dispatch (fine
-    /// for this tool's modest I/O volume) while `AsRawFd` stays available
-    /// for the `ioctl(TIOCSWINSZ)` resize call. A separate fd, dup'd from
-    /// the same master, is handed to the background reader task in
-    /// `ReplStartTool::execute` — reading and writing happen from two
-    /// different tasks concurrently, so each needs its own `File` value;
-    /// duplicated fds on a character device like a pty share no file
-    /// offset to worry about (unlike a real file), so this is safe.
-    pty_master: tokio::fs::File,
+    /// The pty master: input is written to it, its size set on it, and the
+    /// background reader task of `ReplStartTool::execute` holds it too.
+    pty_master: Arc<crate::pty::PtyMaster>,
     /// Everything the pty master has produced, continuously appended to
     /// by the single background reader task spawned in
     /// `ReplStartTool::execute` — this is what makes polling a
@@ -135,7 +125,7 @@ impl ReplSession {
 /// across many `repl_send` calls) rather than one-shot-to-EOF, which is
 /// why this is a fresh implementation rather than a call to that function.
 fn spawn_output_reader(
-    mut reader: impl tokio::io::AsyncRead + Unpin + Send + 'static,
+    reader: Arc<crate::pty::PtyMaster>,
     output: Arc<std::sync::Mutex<VecDeque<u8>>>,
 ) {
     tokio::spawn(async move {
@@ -484,22 +474,17 @@ impl Tool for ReplStartTool {
             ToolError::ExecutionFailed(format!("failed to start `{}`: {err}", args.program))
         })?;
 
-        // The parent's own fd handling: one clone of the master for the
-        // continuous background reader, one for `ReplSession` itself
-        // (writes + resize). `slave` needs no further handling here —
-        // each of its three dup'd copies was consumed by a `Stdio::from`
-        // above, and std closes the parent's own copy of each after the
-        // corresponding dup2 into the child (the same mechanism already
-        // relied on for `Stdio::from(File)` elsewhere).
-        let reader_fd = master.try_clone().map_err(|err| {
-            ToolError::ExecutionFailed(format!("failed to duplicate the pty master fd: {err}"))
-        })?;
-        let reader_file = tokio::fs::File::from_std(std::fs::File::from(reader_fd));
-        let pty_master = tokio::fs::File::from_std(std::fs::File::from(master));
+        // `slave` needs no further handling here: each of its three dup'd
+        // copies was consumed by a `Stdio::from` above, and std closes the
+        // parent's own copy of each after the corresponding dup2 into the
+        // child.
+        let pty_master = Arc::new(crate::pty::PtyMaster::new(master).map_err(|err| {
+            ToolError::ExecutionFailed(format!("failed to set up the pty: {err}"))
+        })?);
 
         let output: Arc<std::sync::Mutex<VecDeque<u8>>> =
             Arc::new(std::sync::Mutex::new(VecDeque::new()));
-        spawn_output_reader(reader_file, Arc::clone(&output));
+        spawn_output_reader(Arc::clone(&pty_master), Arc::clone(&output));
 
         // Store the session BEFORE the quiet-window wait below (not
         // after): the idle watcher spawned right after this checks the
@@ -683,7 +668,25 @@ impl Tool for ReplSendTool {
         if let Some(input) = args.input.as_deref().filter(|s| !s.is_empty()) {
             let mut line = input.to_string();
             line.push('\n');
-            if session.pty_master.write_all(line.as_bytes()).await.is_err() {
+            let mut written = 0;
+            let sent = tokio::select! {
+                sent = tokio::time::timeout(
+                    self.max_wait,
+                    session.pty_master.write_all(line.as_bytes(), &mut written),
+                ) => sent,
+                _ = ctx.cancellation.cancelled() => {
+                    return Err(ToolError::ExecutionFailed("sending input was cancelled".to_string()));
+                }
+            };
+            let Ok(sent) = sent else {
+                let output = drain_output(&session.output, ctx.output_scrub().as_ref());
+                return Ok(ToolOutput::Error(format!(
+                    "the process is not reading its input: only {written} of {} bytes were taken. \
+                     Wait for it with an empty repl_send, or stop it with repl_stop.\n{output}",
+                    line.len()
+                )));
+            };
+            if sent.is_err() {
                 // Most likely a broken pipe in the narrow window since the
                 // try_wait() check above — the process exited right then.
                 let final_output = drain_output(&session.output, ctx.output_scrub().as_ref());
@@ -1056,7 +1059,7 @@ mod tests {
         }
         let child = command.spawn().unwrap();
         let pid = child.id().unwrap() as i32;
-        let pty_master = tokio::fs::File::from_std(std::fs::File::from(master));
+        let pty_master = Arc::new(crate::pty::PtyMaster::new(master).unwrap());
 
         let session = ReplSession {
             group: crate::process::ProcessGroup::of(&child),
@@ -1542,8 +1545,7 @@ mod tests {
         {
             let mut guard = session.lock().await;
             let s = guard.as_mut().unwrap();
-            use tokio::io::AsyncWriteExt;
-            s.pty_master.write_all(b"quit\n").await.unwrap();
+            s.pty_master.write_all(b"quit\n", &mut 0).await.unwrap();
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
 
@@ -1626,5 +1628,30 @@ mod tests {
         assert_eq!(preview(serde_json::json!({ "input": "rm x" })).as_deref(), Some("rm x"));
         assert_eq!(preview(serde_json::json!({ "input": "" })), None);
         assert_eq!(preview(serde_json::json!({})), None);
+    }
+
+    /// A program that doesn't read its input fills the terminal's buffer; a
+    /// write then waits for it. The call must still end, and Ctrl+C work.
+    #[tokio::test]
+    async fn input_nobody_reads_does_not_hang_the_call() {
+        let (quiet, _, idle) = short_timing();
+        let session = new_shared_repl_session();
+        ReplStartTool::new(Arc::clone(&session), quiet, Duration::from_millis(300), idle)
+            .execute(serde_json::json!({ "program": "sleep", "args": ["60"] }), &ctx())
+            .await
+            .unwrap();
+        let send = ReplSendTool::new(Arc::clone(&session), quiet, Duration::from_millis(500), None);
+        let much = "x\n".repeat(200_000);
+        let out = tokio::time::timeout(
+            Duration::from_secs(8),
+            send.execute(serde_json::json!({ "input": much }), &ctx()),
+        )
+        .await;
+        let timed_out = out.is_err();
+        let text = out.map(|r| format!("{r:?}")).unwrap_or_default();
+        // Kill it, so the writing thread lets go.
+        *session.lock().await = None;
+        assert!(!timed_out, "the call hung");
+        assert!(text.contains("is not reading"), "{text}");
     }
 }

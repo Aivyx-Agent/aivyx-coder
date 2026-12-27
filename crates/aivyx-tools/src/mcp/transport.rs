@@ -8,23 +8,20 @@
 //! `Content-Length` header block: one complete JSON-RPC message per line,
 //! newline-terminated, no header.
 
-use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{Mutex, oneshot};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
 
 use crate::ToolError;
-
-type PendingMap = Arc<Mutex<HashMap<i64, oneshot::Sender<Value>>>>;
+use crate::rpc::{Outbox, Pending};
 
 pub(crate) struct McpConnection {
-    writer: Mutex<Box<dyn AsyncWrite + Unpin + Send>>,
-    pending: PendingMap,
+    outbox: Outbox,
+    pending: Pending,
     next_id: AtomicI64,
     reader_task: tokio::task::JoinHandle<()>,
+    writer_task: tokio::task::JoinHandle<()>,
 }
 
 impl McpConnection {
@@ -32,14 +29,15 @@ impl McpConnection {
         reader: impl AsyncRead + Unpin + Send + 'static,
         writer: impl AsyncWrite + Unpin + Send + 'static,
     ) -> Self {
-        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
-        let pending_for_task = pending.clone();
-        let reader_task = tokio::spawn(read_loop(reader, pending_for_task));
+        let pending = Pending::new();
+        let (outbox, writer_task) = Outbox::spawn(writer, pending.clone());
+        let reader_task = tokio::spawn(read_loop(reader, pending.clone(), outbox.clone()));
         Self {
-            writer: Mutex::new(Box::new(writer)),
+            outbox,
             pending,
             next_id: AtomicI64::new(1),
             reader_task,
+            writer_task,
         }
     }
 
@@ -48,25 +46,26 @@ impl McpConnection {
     /// framing error, so this is the liveness signal callers use to decide
     /// whether to respawn.
     pub(crate) fn is_dead(&self) -> bool {
-        self.reader_task.is_finished()
+        self.reader_task.is_finished() || self.writer_task.is_finished()
     }
 
     pub(crate) async fn request(&self, method: &str, params: Value) -> Result<Value, ToolError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(id, tx);
-
+        let closed = || {
+            ToolError::ExecutionFailed("MCP server closed the connection before responding".to_string())
+        };
+        let rx = self.pending.register(id).ok_or_else(closed)?;
+        // Dropped before the reply (a timeout, Ctrl+C): the server is told,
+        // so that it can stop too. Never for `initialize`, per the protocol.
+        let _waiting = Waiting { connection: self, id, announce: method != "initialize" };
         let message = serde_json::json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": method,
             "params": params,
         });
-        if let Err(err) = write_framed(&mut *self.writer.lock().await, &message).await {
-            self.pending.lock().await.remove(&id);
-            return Err(ToolError::ExecutionFailed(format!(
-                "failed to write MCP request: {err}"
-            )));
+        if !self.outbox.send(framed(&message)) {
+            return Err(closed());
         }
 
         match rx.await {
@@ -90,9 +89,7 @@ impl McpConnection {
                 }
                 None => Ok(value.get("result").cloned().unwrap_or(Value::Null)),
             },
-            Err(_) => Err(ToolError::ExecutionFailed(
-                "MCP server closed the connection before responding".to_string(),
-            )),
+            Err(_) => Err(closed()),
         }
     }
 
@@ -102,60 +99,81 @@ impl McpConnection {
             "method": method,
             "params": params,
         });
-        write_framed(&mut *self.writer.lock().await, &message)
-            .await
-            .map_err(|err| {
-                ToolError::ExecutionFailed(format!("failed to write MCP notification: {err}"))
-            })
+        if self.outbox.send(framed(&message)) {
+            Ok(())
+        } else {
+            Err(ToolError::ExecutionFailed("failed to write MCP notification: the server is gone".to_string()))
+        }
+    }
+}
+
+/// One request waiting for its reply (see `request`).
+struct Waiting<'a> {
+    connection: &'a McpConnection,
+    id: i64,
+    announce: bool,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        if self.connection.pending.remove(self.id) && self.announce {
+            self.connection.outbox.send(framed(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": { "requestId": self.id, "reason": "the user stopped it" },
+            })));
+        }
     }
 }
 
 impl Drop for McpConnection {
     fn drop(&mut self) {
         self.reader_task.abort();
+        self.writer_task.abort();
     }
 }
 
-async fn write_framed(
-    writer: &mut (impl AsyncWrite + Unpin + ?Sized),
-    message: &Value,
-) -> std::io::Result<()> {
+fn framed(message: &Value) -> Vec<u8> {
     let mut body = serde_json::to_vec(message).expect("Value always serializes");
     body.push(b'\n');
-    writer.write_all(&body).await?;
-    writer.flush().await
+    body
 }
 
-async fn read_loop(reader: impl AsyncRead + Unpin, pending: PendingMap) {
+async fn read_loop(reader: impl AsyncRead + Unpin, pending: Pending, outbox: Outbox) {
     let mut reader = BufReader::new(reader);
     loop {
         match read_one_message(&mut reader).await {
             Ok(Some(value)) => {
-                // Only a genuine *response* (has "result" or "error", no
-                // "method") resolves a pending sender. A server
-                // notification (has "method", no "id") — e.g.
-                // `notifications/message` or
-                // `notifications/resources/list_changed` — is
-                // intentionally left unanswered: this project re-lists
-                // resources/prompts on demand rather than subscribing to
-                // change notifications (see the design's Non-Goals).
-                let is_response = value.get("method").is_none()
-                    && (value.get("result").is_some() || value.get("error").is_some());
-                if is_response
+                // A server's own request has a "method" and an "id" of its own
+                // numbering. A ping is answered; anything else is refused by
+                // the code for a method we don't have (we announce no
+                // capabilities), so that the server isn't left waiting. A
+                // notification ("method", no "id") needs no answer: resources
+                // and prompts are listed again on demand.
+                if value.get("method").is_some() {
+                    if let Some(id) = value.get("id").filter(|id| !id.is_null()) {
+                        let mut reply = serde_json::json!({ "jsonrpc": "2.0", "id": id });
+                        if value["method"] == "ping" {
+                            reply["result"] = serde_json::json!({});
+                        } else {
+                            reply["error"] = serde_json::json!({ "code": -32601, "message": "Method not found" });
+                        }
+                        outbox.send(framed(&reply));
+                    }
+                } else if (value.get("result").is_some() || value.get("error").is_some())
                     && let Some(id) = value.get("id").and_then(Value::as_i64)
-                    && let Some(tx) = pending.lock().await.remove(&id)
                 {
-                    // Send the whole raw envelope (not just `result`) so
-                    // `request()` can distinguish a genuine `"error"`
-                    // response from a successful-but-empty `"result"` —
-                    // both used to collapse to `Value::Null` here.
-                    let _ = tx.send(value);
+                    // The whole envelope, so that `request` can tell an error
+                    // from an empty result.
+                    pending.resolve(id, value);
                 }
             }
             Ok(None) => break, // EOF: child exited or pipe closed
-            Err(_) => break,   // malformed framing: treat as dead, matching EOF
+            Err(_) => break,   // too long, or not readable: as good as gone
         }
     }
+    // Nothing will answer now: whoever waits is told.
+    pending.close();
 }
 
 /// The largest message accepted from a server: a line that never ends
@@ -176,8 +194,8 @@ where
     use tokio::io::AsyncReadExt;
 
     loop {
-        let mut line = String::new();
-        let n = (&mut *reader).take(limit + 1).read_line(&mut line).await?;
+        let mut line = Vec::new();
+        let n = (&mut *reader).take(limit + 1).read_until(b'\n', &mut line).await?;
         if n as u64 > limit {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -187,21 +205,19 @@ where
         if n == 0 {
             return Ok(None); // EOF before a full line
         }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
-            // Tolerate a stray blank line between messages rather than
-            // failing the whole connection over cosmetic whitespace.
-            continue;
+        // Anything but a message is skipped: a blank line, or a server (or
+        // the `npx` that starts it) printing a word of its own.
+        match serde_json::from_slice::<Value>(&line) {
+            Ok(value) if value.is_object() => return Ok(Some(value)),
+            _ => tracing::debug!("skipped a line from an MCP server that is no message"),
         }
-        let value: Value = serde_json::from_str(trimmed)
-            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-        return Ok(Some(value));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncWriteExt;
 
     #[tokio::test]
     async fn a_message_over_the_limit_is_refused_not_buffered() {
@@ -324,5 +340,67 @@ mod tests {
         let received = read_task.await.unwrap();
         assert_eq!(received["method"], "notifications/initialized");
         assert!(received.get("id").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_server_that_dies_fails_the_call_that_waits() {
+        let (client_reader, server_writer) = tokio::io::duplex(4096);
+        let (mut server_reader, client_writer) = tokio::io::duplex(4096);
+        let connection = McpConnection::new(client_reader, client_writer);
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let _ = server_reader.read(&mut [0u8; 1024]).await;
+            drop(server_writer);
+        });
+        let within = std::time::Duration::from_secs(3);
+        let err = tokio::time::timeout(within, connection.request("tools/call", Value::Null))
+            .await
+            .expect("the call hung")
+            .unwrap_err();
+        assert!(err.to_string().contains("closed the connection"), "{err}");
+        // And one made after that.
+        assert!(tokio::time::timeout(within, connection.request("x", Value::Null)).await.expect("hung").is_err());
+    }
+
+    /// The protocol lets a server ping the client, and ask for things; one
+    /// that waits for the answer would stall or hang up.
+    #[tokio::test]
+    async fn a_servers_own_requests_are_answered_and_a_stray_line_is_skipped() {
+        let (client_reader, mut server_writer) = tokio::io::duplex(4096);
+        let (server_reader, client_writer) = tokio::io::duplex(4096);
+        let _connection = McpConnection::new(client_reader, client_writer);
+        server_writer
+            .write_all(b"Server listening...\n{\"jsonrpc\":\"2.0\",\"id\":\"p1\",\"method\":\"ping\"}\n{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"roots/list\"}\n")
+            .await
+            .unwrap();
+        let mut reader = BufReader::new(server_reader);
+        let within = std::time::Duration::from_secs(3);
+        let mut next = async || {
+            tokio::time::timeout(within, read_one_message(&mut reader)).await.expect("no answer").unwrap().unwrap()
+        };
+        let ping = next().await;
+        assert_eq!((&ping["id"], &ping["result"]), (&serde_json::json!("p1"), &serde_json::json!({})));
+        let roots = next().await;
+        assert_eq!((&roots["id"], &roots["error"]["code"]), (&serde_json::json!(7), &serde_json::json!(-32601)));
+    }
+
+    /// A call the user stops is told to the server, which can stop too.
+    #[tokio::test]
+    async fn a_dropped_call_is_cancelled_at_the_server() {
+        let (client_reader, _server_writer) = tokio::io::duplex(4096);
+        let (server_reader, client_writer) = tokio::io::duplex(4096);
+        let connection = McpConnection::new(client_reader, client_writer);
+        let short = std::time::Duration::from_millis(100);
+        assert!(tokio::time::timeout(short, connection.request("tools/call", Value::Null)).await.is_err());
+        let mut reader = BufReader::new(server_reader);
+        let call = read_one_message(&mut reader).await.unwrap().unwrap();
+        let cancel = tokio::time::timeout(std::time::Duration::from_secs(3), read_one_message(&mut reader))
+            .await
+            .expect("nothing sent")
+            .unwrap()
+            .unwrap();
+        assert_eq!(cancel["method"], "notifications/cancelled");
+        assert_eq!(cancel["params"]["requestId"], call["id"]);
+        assert!(!connection.pending.remove(1), "still waiting");
     }
 }

@@ -53,6 +53,8 @@ fn apply_edit(
         ));
     }
 
+    let old_string = &*bounded_read::with_line_ends_of(old, old_string);
+    let new_string = &*bounded_read::with_line_ends_of(old, new_string);
     let match_count = old.matches(old_string).count();
     if match_count == 0 {
         return Err(ToolError::InvalidArguments(nearest_miss_message(
@@ -347,5 +349,20 @@ mod tests {
         let diff = request.diff.expect("expected diff content");
         assert_eq!(diff.old_content, "fn foo() {}\n");
         assert_eq!(diff.new_content, "fn foo() -> i32 { 42 }\n");
+    }
+
+    /// `read_file` shows a Windows file's lines and a model answers with
+    /// plain newlines; without this the edit could never match, and the
+    /// error quoted the very text the model had sent.
+    #[test]
+    fn an_edit_with_plain_newlines_matches_a_windows_file_and_keeps_its_line_ends() {
+        let old = "fn a() {\r\n    1\r\n}\r\n";
+        let new = apply_edit(old, "fn a() {\n    1\n", "fn a() {\n    2\n    3\n", false).unwrap();
+        assert_eq!(new, "fn a() {\r\n    2\r\n    3\r\n}\r\n");
+        // One line needs no help matching, but its replacement does.
+        let new = apply_edit(old, "    1", "    2\n    3", false).unwrap();
+        assert_eq!(new, "fn a() {\r\n    2\r\n    3\r\n}\r\n");
+        // Mixed line ends are left alone.
+        assert_eq!(apply_edit("a\r\nb\nc\n", "b\nc", "d\ne", false).unwrap(), "a\r\nd\ne\n");
     }
 }
