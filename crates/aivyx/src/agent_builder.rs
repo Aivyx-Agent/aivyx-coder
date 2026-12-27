@@ -1501,25 +1501,20 @@ pub(crate) async fn build_agent(
     // sub-agent alike. Only with the real sandbox: unconfined, those tests
     // failing is a real failure.
     let sandbox_failures = {
-        let (list, rejected) =
+        let (list, _) =
             aivyx_core::SandboxFailures::new(&settings.verification.sandbox_failures);
-        if !rejected.is_empty() {
-            tracing::warn!(
-                ?rejected,
-                "verification.sandbox_failures: ignoring blank entries and a bare `*` (it \
-                 would excuse every failure)"
-            );
-        }
-        if aivyx_sandbox::has_sandbox() || list.is_empty() {
-            list
-        } else {
-            tracing::warn!(
-                "verification.sandbox_failures is ignored: this build runs commands without \
-                 the sandbox"
-            );
-            aivyx_core::SandboxFailures::default()
-        }
+        if aivyx_sandbox::has_sandbox() { list } else { aivyx_core::SandboxFailures::default() }
     };
+    let command_names: Vec<String> = command_specs.iter().map(|spec| spec.name.clone()).collect();
+    for notice in verification_notices(
+        &settings.verification,
+        verification_command.as_deref(),
+        &command_names,
+        aivyx_sandbox::has_sandbox(),
+    ) {
+        tracing::warn!("{notice}");
+        let _ = events_tx.send(aivyx_core::AgentEvent::Warning(notice));
+    }
     // Computed once and reused for both the `delegate_task` sub-agent
     // (below) and the top-level `agent.set_broker_mode` call further down
     // — both must agree on whether this process is talking to
@@ -2127,9 +2122,8 @@ pub(crate) async fn build_agent(
     // Enforced verification (ROADMAP.md Phase 12 Part B): configuring the
     // command alone is the opt-in, no separate enable flag. The name must
     // match an `allowed_commands` entry (the same trust tier `run_command`
-    // itself uses) — warn loudly rather than silently doing nothing if it
-    // doesn't, since a typo here would otherwise look like the feature is
-    // enabled but never actually verify anything.
+    // itself uses); `verification_notices` above told the user if it
+    // doesn't.
     if let Some((command, max_retries)) = &verification {
         agent.set_verification(command.clone(), *max_retries);
 
@@ -2142,28 +2136,11 @@ pub(crate) async fn build_agent(
         // disable verification entirely — it falls back to always
         // running the full command, exactly as if scoped_command had
         // never been set.
-        if let Some(scoped_name) = &settings.verification.scoped_command {
-            match command_specs.iter().find(|spec| &spec.name == scoped_name) {
-                Some(spec) => {
-                    agent.set_scoped_verification(spec.clone(), Arc::clone(&confiner));
-                }
-                None => {
-                    tracing::warn!(
-                        scoped_command = %scoped_name,
-                        "verification.scoped_command does not match any \
-                         [[permissions.allowed_commands]] entry name — scoped verification is \
-                         unavailable this session (falling back to always running the full \
-                         command)"
-                    );
-                }
-            }
+        if let Some(scoped_name) = &settings.verification.scoped_command
+            && let Some(spec) = command_specs.iter().find(|spec| &spec.name == scoped_name)
+        {
+            agent.set_scoped_verification(spec.clone(), Arc::clone(&confiner));
         }
-    } else if let Some(command) = &verification_command {
-        tracing::warn!(
-            command = %command,
-            "verification.command does not match any [[permissions.allowed_commands]] \
-             entry name — enforced verification is disabled until this is fixed"
-        );
     }
 
     agent.set_sandbox_failures(sandbox_failures);
@@ -2239,6 +2216,47 @@ pub(crate) async fn build_agent(
         mission_plan,
         specialist_session_pool,
     })
+}
+
+/// What stops the `[verification]` settings from doing what they say, for
+/// the transcript: a check that silently never runs looks like one that
+/// passes. `command` is the session's verification command, `allowed` the
+/// `allowed_commands` names.
+fn verification_notices(
+    v: &aivyx_config::VerificationSettings,
+    command: Option<&str>,
+    allowed: &[String],
+    has_sandbox: bool,
+) -> Vec<String> {
+    let known = |name: &str| allowed.iter().any(|a| a == name);
+    let mut out = Vec::new();
+    if let Some(name) = command.filter(|name| !known(name)) {
+        out.push(format!(
+            "[verification] command = \"{name}\" matches no [[permissions.allowed_commands]] \
+             name, so edits are not verified."
+        ));
+    } else if let Some(name) = v.scoped_command.as_deref().filter(|name| command.is_some() && !known(name)) {
+        out.push(format!(
+            "[verification] scoped_command = \"{name}\" matches no \
+             [[permissions.allowed_commands]] name, so the full command always runs."
+        ));
+    }
+    let (list, rejected) = aivyx_core::SandboxFailures::new(&v.sandbox_failures);
+    if !rejected.is_empty() {
+        out.push(
+            "[verification] sandbox_failures: blank entries and a bare `*` are ignored (`*` would \
+             excuse every failure)."
+                .to_string(),
+        );
+    }
+    if !has_sandbox && !list.is_empty() {
+        out.push(
+            "[verification] sandbox_failures is ignored: this build runs commands without the \
+             sandbox."
+                .to_string(),
+        );
+    }
+    out
 }
 
 /// Builds the HTTP client used to probe llama-server's `/props` endpoint
@@ -3438,5 +3456,18 @@ tool_allowlist = []
             timeout_secs: None,
             env: Default::default(),
         }
+    }
+
+    #[test]
+    fn a_verification_that_cannot_run_is_told_to_the_user() {
+        let mut v = aivyx_config::VerificationSettings::default();
+        let names = ["test".to_string()];
+        assert!(verification_notices(&v, Some("test"), &names, true).is_empty());
+        v.scoped_command = Some("tset-scoped".into());
+        v.sandbox_failures = vec!["*".into()];
+        let notices = verification_notices(&v, Some("tset"), &names, true).join("\n");
+        assert!(notices.contains("\"tset\"") && notices.contains("sandbox_failures"), "{notices}");
+        let notices = verification_notices(&v, Some("test"), &names, true).join("\n");
+        assert!(notices.contains("tset-scoped"), "{notices}");
     }
 }

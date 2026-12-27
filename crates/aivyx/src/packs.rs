@@ -248,6 +248,19 @@ pub fn check_coder_part_lenient(dir: &Path) -> Result<CoderPartSummary, Vec<Stri
 pub fn check_coder_part_split(
     dir: &Path,
 ) -> Result<CoderPartSummary, (Vec<String>, Vec<String>)> {
+    // File names and TOML errors in these come from the pack.
+    let safe = |list: Vec<String>| -> Vec<String> {
+        list.iter().map(|p| p.lines().map(shown).collect::<Vec<_>>().join("\n")).collect()
+    };
+    check_coder_part_raw(dir)
+        .map(|mut s| {
+            s.warnings = safe(std::mem::take(&mut s.warnings));
+            s
+        })
+        .map_err(|(problems, warnings)| (safe(problems), safe(warnings)))
+}
+
+fn check_coder_part_raw(dir: &Path) -> Result<CoderPartSummary, (Vec<String>, Vec<String>)> {
     let text = std::fs::read_to_string(dir.join("manifest.toml"))
         .map_err(|e| (vec![format!("can't read manifest.toml: {e}")], Vec::new()))?;
     let manifest = match Manifest::parse(&text).map_err(|e| (vec![e.to_string()], Vec::new()))? {
@@ -455,15 +468,45 @@ pub fn install(packs: &PacksDir, file: &Path, trusted: &[String]) -> Result<Inst
             return Err(e);
         }
     };
-    // One version per pack: drop the others, then move the new one in.
-    for entry in std::fs::read_dir(&home).map_err(|e| e.to_string())?.flatten() {
-        if entry.path() != tmp {
-            let _ = std::fs::remove_dir_all(entry.path());
+    let dir = swap_in(&home, &tmp, &manifest.version).inspect_err(|_| {
+        let _ = std::fs::remove_dir_all(&tmp);
+    })?;
+    Ok(Installed { name: manifest.name.clone(), version: manifest.version.clone(), dir, manifest, warnings })
+}
+
+/// Moves the `staged` folder in as `home/<version>` and drops every other
+/// version. The old ones are only set aside until the new one is in place,
+/// so a failure leaves the pack as it was.
+fn swap_in(home: &Path, staged: &Path, version: &str) -> Result<PathBuf, String> {
+    let mut aside = Vec::new();
+    let mut leftovers = Vec::new();
+    for entry in std::fs::read_dir(home).map_err(|e| e.to_string())?.flatten() {
+        let path = entry.path();
+        if path == staged {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            leftovers.push(path);
+        } else {
+            aside.push((home.join(format!(".old-{}-{name}", std::process::id())), path));
         }
     }
-    let dir = home.join(&manifest.version);
-    std::fs::rename(&tmp, &dir).map_err(|e| format!("move into {}: {e}", dir.display()))?;
-    Ok(Installed { name: manifest.name.clone(), version: manifest.version.clone(), dir, manifest, warnings })
+    let dir = home.join(version);
+    let moved = aside
+        .iter()
+        .try_for_each(|(old, path)| std::fs::rename(path, old))
+        .and_then(|()| std::fs::rename(staged, &dir));
+    if let Err(e) = moved {
+        for (old, path) in &aside {
+            let _ = std::fs::rename(old, path);
+        }
+        return Err(format!("move into {}: {e}", dir.display()));
+    }
+    for path in aside.into_iter().map(|(old, _)| old).chain(leftovers) {
+        let _ = std::fs::remove_dir_all(path);
+    }
+    Ok(dir)
 }
 
 /// Delete an installed pack (every version) and switch it off everywhere.
@@ -472,12 +515,12 @@ pub fn remove(packs: &PacksDir, name: &str) -> Result<(), String> {
     if packs.find(name).is_none() || !home.is_dir() {
         return Err(format!("pack `{name}` isn't installed — see `aivyx-coder pack list`"));
     }
+    let mut state = ActiveState::load(packs)?;
     std::fs::remove_dir_all(&home).map_err(|e| format!("remove {}: {e}", home.display()))?;
-    let mut state = ActiveState::load(packs);
     let before = state.uses.len();
     state.uses.retain(|u| u.pack != name);
     if state.uses.len() != before {
-        state.save(packs).map_err(|e| format!("save packs/active.toml: {e}"))?;
+        state.save(packs)?;
     }
     Ok(())
 }
@@ -596,37 +639,23 @@ impl ActiveState {
         packs.0.join("active.toml")
     }
 
-    /// Missing → empty; unreadable → empty, with a warning in the log.
-    pub fn load(packs: &PacksDir) -> Self {
-        match std::fs::read_to_string(Self::path(packs)) {
-            Ok(text) => toml::from_str(&text).unwrap_or_else(|e| {
-                tracing::warn!("ignoring unreadable packs/active.toml: {e}");
-                ActiveState::default()
-            }),
-            Err(_) => ActiveState::default(),
+    /// Missing → empty. One that can't be read is an error, so it is never
+    /// mistaken for an empty one and written over: it holds what the user
+    /// approved for every project.
+    pub fn load(packs: &PacksDir) -> Result<Self, String> {
+        let path = Self::path(packs);
+        let cant = |why: String| format!("can't read {}: {why} \u{2014} fix or delete it", path.display());
+        match std::fs::read_to_string(&path) {
+            Ok(text) => toml::from_str(&text).map_err(|e| cant(aivyx_config::toml_problem(&text, &e))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ActiveState::default()),
+            Err(e) => Err(cant(e.to_string())),
         }
     }
 
-    /// Owner-only, like `config.toml`: created with that mode (no window at
-    /// the umask's default), and a file left from before is tightened too.
-    pub fn save(&self, packs: &PacksDir) -> std::io::Result<()> {
-        use std::io::Write;
-        std::fs::create_dir_all(&packs.0)?;
-        let text = toml::to_string_pretty(self).map_err(std::io::Error::other)?;
-        let path = Self::path(packs);
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            options.mode(0o600);
-            let mut file = options.open(&path)?;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-            file.write_all(text.as_bytes())?;
-        }
-        #[cfg(not(unix))]
-        options.open(&path)?.write_all(text.as_bytes())?;
-        Ok(())
+    /// Owner-only, like `config.toml`, and whole or not at all.
+    pub fn save(&self, packs: &PacksDir) -> Result<(), String> {
+        let text = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
+        crate::locked_file::write_private(&Self::path(packs), text.as_bytes())
     }
 
     /// The pack for `cwd`: this project's own wins over the global one.
@@ -673,10 +702,10 @@ pub fn use_pack(
         None => (None, None),
     };
     let new_use = Use { scope: scope.clone(), pack: name.to_string(), mcp, settings, declined };
-    let mut state = ActiveState::load(packs);
+    let mut state = ActiveState::load(packs)?;
     state.uses.retain(|u| u.scope != scope);
     state.uses.push(new_use.clone());
-    state.save(packs).map_err(|e| format!("save packs/active.toml: {e}"))?;
+    state.save(packs)?;
     Ok(new_use)
 }
 
@@ -721,13 +750,13 @@ pub async fn secrets_note_for(
 
 /// Switch off whatever `scope` uses. `false` = nothing was on there.
 pub fn off(packs: &PacksDir, scope: &str) -> Result<bool, String> {
-    let mut state = ActiveState::load(packs);
+    let mut state = ActiveState::load(packs)?;
     let before = state.uses.len();
     state.uses.retain(|u| u.scope != scope);
     if state.uses.len() == before {
         return Ok(false);
     }
-    state.save(packs).map_err(|e| format!("save packs/active.toml: {e}"))?;
+    state.save(packs)?;
     Ok(true)
 }
 
@@ -752,26 +781,39 @@ pub struct PackLayer {
     pub notices: Vec<String>,
 }
 
-/// The pack in use for `cwd`, if any, as a layer (or a notice-only layer
-/// when the pack in use isn't installed any more).
-pub fn resolve_layer(packs: &PacksDir, cwd: &Path) -> Option<PackLayer> {
-    let state = ActiveState::load(packs);
-    let used = state.for_project(cwd)?;
-    let Some(installed) = packs.find(&used.pack) else {
-        return Some(PackLayer {
-            name: used.pack.clone(),
+impl PackLayer {
+    /// A layer that changes nothing and says why.
+    fn notice_only(name: &str, notice: String) -> Self {
+        PackLayer {
+            name: name.to_string(),
             version: String::new(),
             agents_file: PathBuf::new(),
             skills_dir: None,
             roster: None,
             mcp_servers: Vec::new(),
             verification: None,
-            notices: vec![format!(
+            notices: vec![notice],
+        }
+    }
+}
+
+/// The pack in use for `cwd`, if any, as a layer (or a notice-only layer
+/// when the pack in use isn't installed any more).
+pub fn resolve_layer(packs: &PacksDir, cwd: &Path) -> Option<PackLayer> {
+    let state = match ActiveState::load(packs) {
+        Ok(state) => state,
+        Err(e) => return Some(PackLayer::notice_only("", format!("No pack is in use: {e}."))),
+    };
+    let used = state.for_project(cwd)?;
+    let Some(installed) = packs.find(&used.pack) else {
+        return Some(PackLayer::notice_only(
+            &used.pack,
+            format!(
                 "Pack {} is in use here but isn't installed any more — run \
                  'aivyx-coder pack off' (or install it again).",
                 used.pack
-            )],
-        });
+            ),
+        ));
     };
     let coder = installed.manifest.coder.as_ref()?;
     let mut notices = vec![format!("Using pack {} v{} here.", installed.name, installed.version)];
@@ -953,9 +995,12 @@ pub fn render_list(packs: &PacksDir, cwd: &Path) -> String {
     if installed.is_empty() {
         return "No packs installed. Install one with `aivyx-coder pack install <file>`.\n".into();
     }
-    let state = ActiveState::load(packs);
     let here = project_scope(cwd);
     let mut out = String::new();
+    let state = ActiveState::load(packs).unwrap_or_else(|e| {
+        out.push_str(&format!("warning: {e}\n"));
+        ActiveState::default()
+    });
     for p in installed {
         let wheres: Vec<String> = state
             .uses
@@ -994,7 +1039,7 @@ pub fn command_line(server: &McpServerConfig) -> String {
 /// format characters (bidi overrides, zero-width) escaped, so a pack can't
 /// hide or reorder part of what the user approves (`ESC [2K` erasing a
 /// line, a carriage return overwriting one). The pack crate's own helper.
-fn shown(text: &str) -> String {
+pub fn shown(text: &str) -> String {
     aivyx_pack::describe::shown(text)
 }
 
@@ -1435,7 +1480,7 @@ Then `read_fil` it, and `read_fil` again.
         assert!(remove(&packs, "business-manager").is_err());
     }
 
-    fn installed_packs(tag: &str) -> PacksDir {
+    pub(crate) fn installed_packs(tag: &str) -> PacksDir {
         let packs = PacksDir::at(tmp(&format!("{tag}-root")));
         let (bundle, key) = signed(&good_pack(tag));
         install(&packs, &bundle, &[key]).unwrap();
@@ -1450,7 +1495,7 @@ Then `read_fil` it, and `read_fil` again.
         let used = use_pack(&packs, "business-manager", scope, &mut |_| true, &mut |_| true).unwrap();
         assert_eq!(used.mcp.len(), 1);
         assert_eq!(used.mcp[0].command, "mcp-files");
-        let state = ActiveState::load(&packs);
+        let state = ActiveState::load(&packs).unwrap();
         assert_eq!(state.for_project(&project), Some(&used));
         assert!(render_list(&packs, &project).contains("business-manager v0.1.0 — in use: this project"));
         #[cfg(unix)]
@@ -1475,7 +1520,7 @@ Then `read_fil` it, and `read_fil` again.
         let other = tmp("precedence-other");
         use_pack(&packs, "business-manager", GLOBAL.into(), &mut |_| false, &mut |_| false).unwrap();
         use_pack(&packs, "business-manager", project_scope(&project), &mut |_| true, &mut |_| true).unwrap();
-        let state = ActiveState::load(&packs);
+        let state = ActiveState::load(&packs).unwrap();
         assert_eq!(state.for_project(&project).unwrap().mcp.len(), 1);
         assert_eq!(state.for_project(&other).unwrap().scope, GLOBAL);
     }
@@ -1488,7 +1533,7 @@ Then `read_fil` it, and `read_fil` again.
         use_pack(&packs, "business-manager", project_scope(&project), &mut |_| false, &mut |_| false).unwrap();
         assert!(off(&packs, &project_scope(&project)).unwrap());
         assert!(!off(&packs, &project_scope(&project)).unwrap(), "already off");
-        assert_eq!(ActiveState::load(&packs).for_project(&project).unwrap().scope, GLOBAL);
+        assert_eq!(ActiveState::load(&packs).unwrap().for_project(&project).unwrap().scope, GLOBAL);
     }
 
     #[test]
@@ -1503,7 +1548,7 @@ Then `read_fil` it, and `read_fil` again.
         let packs = installed_packs("remove-off");
         use_pack(&packs, "business-manager", GLOBAL.into(), &mut |_| false, &mut |_| false).unwrap();
         remove(&packs, "business-manager").unwrap();
-        assert!(ActiveState::load(&packs).uses.is_empty());
+        assert!(ActiveState::load(&packs).unwrap().uses.is_empty());
     }
 
     #[test]
@@ -1542,7 +1587,7 @@ Then `read_fil` it, and `read_fil` again.
         let packs = installed_packs("changed");
         let project = tmp("changed-project");
         use_pack(&packs, "business-manager", project_scope(&project), &mut |_| true, &mut |_| true).unwrap();
-        let mut state = ActiveState::load(&packs);
+        let mut state = ActiveState::load(&packs).unwrap();
         state.uses[0].mcp[0].args = vec!["--root".into(), "/".into()];
         state.save(&packs).unwrap();
         let layer = resolve_layer(&packs, &project).unwrap();
@@ -1746,7 +1791,7 @@ Then `read_fil` it, and `read_fil` again.
         .unwrap();
         assert_eq!(asked, vec!["runs: cargo test", "final check: cargo fmt --check"]);
         assert_eq!(used.settings.as_ref().unwrap().command.as_deref(), Some("cargo test"));
-        assert_eq!(ActiveState::load(&packs).uses[0].settings, used.settings);
+        assert_eq!(ActiveState::load(&packs).unwrap().uses[0].settings, used.settings);
         let layer = resolve_layer(&packs, &tmp("settings-use-project")).unwrap();
         assert_eq!(layer.verification, used.settings);
     }
@@ -1762,7 +1807,7 @@ Then `read_fil` it, and `read_fil` again.
         let layer = resolve_layer(&packs, &project).unwrap();
         assert!(layer.verification.is_none());
         assert_eq!(layer.notices.len(), 1, "a decline is remembered: {:?}", layer.notices);
-        assert_eq!(ActiveState::load(&packs).uses[0].declined.as_ref().unwrap().command.as_deref(), Some("cargo test"));
+        assert_eq!(ActiveState::load(&packs).unwrap().uses[0].declined.as_ref().unwrap().command.as_deref(), Some("cargo test"));
 
         // The pack changes its commands: they were never reviewed.
         let dir = packs.find("business-manager").unwrap().dir;
@@ -1779,7 +1824,7 @@ Then `read_fil` it, and `read_fil` again.
         let packs = PacksDir::at(tmp("old-active"));
         std::fs::create_dir_all(packs.root()).unwrap();
         std::fs::write(packs.root().join("active.toml"), "[[use]]\nscope = \"*\"\npack = \"p\"\n").unwrap();
-        let state = ActiveState::load(&packs);
+        let state = ActiveState::load(&packs).unwrap();
         assert_eq!(state.uses.len(), 1);
         assert!(state.uses[0].settings.is_none() && state.uses[0].declined.is_none());
     }
@@ -2001,5 +2046,52 @@ mod audit_probes {
         for c in ['\u{202E}', '\u{200B}'] {
             assert!(!text.contains(c), "consent text carries U+{:04X} raw: {text:?}", c as u32);
         }
+    }
+
+    use super::tests::{good_pack, installed_packs, tmp};
+
+    #[test]
+    fn a_damaged_active_file_is_kept_and_reported() {
+        let packs = installed_packs("active-damaged");
+        let project = tmp("active-damaged-project");
+        let file = packs.root().join("active.toml");
+        std::fs::write(&file, "[[use]]\nscope = \"/other\" oops\n").unwrap();
+        let before = std::fs::read(&file).unwrap();
+        for result in [
+            use_pack(&packs, "business-manager", GLOBAL.into(), &mut |_| true, &mut |_| true).map(|_| ()),
+            off(&packs, GLOBAL).map(|_| ()),
+            remove(&packs, "business-manager"),
+        ] {
+            let err = result.unwrap_err();
+            assert!(err.contains("active.toml") && err.contains("line 2"), "{err}");
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        assert!(packs.find("business-manager").is_some(), "nothing was removed");
+        let layer = resolve_layer(&packs, &project).expect("a layer with a notice");
+        assert!(layer.notices.iter().any(|n| n.contains("active.toml")), "{:?}", layer.notices);
+        assert!(layer.mcp_servers.is_empty() && layer.verification.is_none());
+    }
+
+    #[test]
+    fn an_install_that_fails_at_the_end_keeps_the_old_version() {
+        let packs = installed_packs("swap");
+        let home = packs.root().join("business-manager");
+        let staged = home.join(".tmp-staged");
+        // The staged folder is missing, so the last step fails.
+        let err = swap_in(&home, &staged, "0.2.0").unwrap_err();
+        assert!(err.contains("0.2.0"), "{err}");
+        assert_eq!(packs.find("business-manager").unwrap().version, "0.1.0");
+    }
+
+    #[test]
+    fn a_problem_in_a_pack_cannot_move_the_terminal() {
+        let dir = good_pack("escape");
+        let bad = dir.join("coder/skills/x\u{1b}[2K\rok");
+        std::fs::create_dir_all(&bad).unwrap();
+        std::fs::write(bad.join("SKILL.md"), "no frontmatter").unwrap();
+        let (problems, _) = check_coder_part_split(&dir).unwrap_err();
+        let shown = problems.join("\n");
+        assert!(shown.contains("doesn't parse"), "{shown:?}");
+        assert!(!shown.contains(['\u{1b}', '\r']), "{shown:?}");
     }
 }

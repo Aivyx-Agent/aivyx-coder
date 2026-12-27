@@ -7,8 +7,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 mod deprecated;
+mod toml_problem;
 mod unknown_keys;
 pub use deprecated::{DEPRECATED_KEYS, Deprecation, LOCAL_ENDPOINT_KINDS};
+pub use toml_problem::toml_problem;
 pub use unknown_keys::{UnknownKey, parse_reporting};
 
 /// The config a build only uses with a non-default Cargo feature
@@ -54,10 +56,12 @@ pub enum ConfigError {
         path: PathBuf,
         source: std::io::Error,
     },
-    #[error("failed to parse config file at {path}: {source}")]
+    /// `problem` is [`toml_problem`]'s text, never the TOML error itself:
+    /// that one quotes the line, which can hold an `api_key`.
+    #[error("failed to parse config file at {path}: {problem}")]
     Parse {
         path: PathBuf,
-        source: toml::de::Error,
+        problem: String,
     },
     #[error("failed to serialize default config: {0}")]
     Serialize(#[from] toml::ser::Error),
@@ -1061,7 +1065,8 @@ pub struct BackendSettings {
     /// `$XDG_CONFIG_HOME/aivyx/models.toml` (default
     /// `~/.config/aivyx/models.toml`, on every platform).
     ///
-    /// Unset, the entry is looked up by `model`.
+    /// Unset, the entry is looked up by `model`. `--model` with another
+    /// model ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_entry: Option<String>,
     /// `reasoning_effort` resolved through the model registry at load;
@@ -1146,7 +1151,18 @@ impl BackendSettings {
     /// The key to send: `api_key` if set, else the one read from
     /// `api_key_file`.
     pub fn effective_api_key(&self) -> Option<String> {
-        self.api_key.clone().or_else(|| self.api_key_from_file.clone())
+        self.plain_api_key().map(str::to_string).or_else(|| self.api_key_from_file.clone())
+    }
+
+    /// `api_key`, unless it is blank (an empty one is no key).
+    fn plain_api_key(&self) -> Option<&str> {
+        self.api_key.as_deref().filter(|key| !key.trim().is_empty())
+    }
+
+    /// `api_key_file` with `~` expanded and links followed.
+    fn resolved_api_key_file(&self) -> Option<PathBuf> {
+        let raw = self.api_key_file.as_ref()?.to_string_lossy().into_owned();
+        Some(resolve_tilde_paths(std::slice::from_ref(&raw)).pop().unwrap_or_else(|| PathBuf::from(raw)))
     }
 }
 
@@ -1250,6 +1266,10 @@ fn default_deny_paths() -> Vec<String> {
         // gate entirely; a later memory_read (auto-allowed) would
         // then return the planted content.
         "~/.local/state/aivyx-coder".to_string(),
+        // Aivyx PA's settings (bot tokens) and data (its vault, its
+        // conversations). Its projects are never in there.
+        "~/.config/aivyx-pa".to_string(),
+        "~/.local/share/aivyx-pa".to_string(),
         "~/.gnupg".to_string(),
         "~/.netrc".to_string(),
         "~/.docker/config.json".to_string(),
@@ -1374,25 +1394,16 @@ impl PermissionSettings {
     /// pattern to whatever the process's actual launch directory happens
     /// to contain instead. Path-like entries that can't be expanded (no
     /// home directory found) are skipped rather than left unresolved and
-    /// silently wrong. A bare entry that isn't valid glob syntax (e.g. a
-    /// typo like `a[`) is warned about via `tracing::warn!` but still
-    /// passed through unchanged — the warning is purely additive
-    /// visibility, not a behavior change.
+    /// silently wrong. A relative one (`secrets/prod`) is under the
+    /// current directory, whether it exists yet or not. A bare entry that
+    /// isn't valid glob syntax (a typo like `a[`) is passed through
+    /// unchanged; [`Self::path_notes`] tells the user about it.
     pub fn resolved_deny_paths(&self) -> Vec<PathBuf> {
         let (bare, path_like): (Vec<String>, Vec<String>) = self
             .deny_paths
             .iter()
             .cloned()
             .partition(|raw| !raw.starts_with('~') && !raw.contains('/'));
-        for pattern in &bare {
-            if let Err(err) = globset::Glob::new(pattern) {
-                tracing::warn!(
-                    entry = %pattern,
-                    error = %err,
-                    "malformed basename-glob deny_paths entry; it will never match anything until fixed"
-                );
-            }
-        }
         let mut resolved = resolve_tilde_paths(&path_like);
         // A denied path that is itself a link (`~/.ssh` kept elsewhere) is
         // denied by its own name too: deleting or moving the link acts on
@@ -1409,16 +1420,41 @@ impl PermissionSettings {
         resolved
     }
 
+    /// One line per `deny_paths` or `read_only_paths` entry that protects
+    /// nothing as written, for `load_notes`.
+    fn path_notes(&self) -> Vec<String> {
+        let mut notes = Vec::new();
+        for (key, entries) in
+            [("deny_paths", &self.deny_paths), ("read_only_paths", &self.read_only_paths)]
+        {
+            for entry in entries {
+                let why = if entry.starts_with('~') && entry != "~" && !entry.starts_with("~/") {
+                    "another user's `~` isn't supported; write the full path"
+                } else if entry.contains('/') && entry.contains(['*', '?']) {
+                    "a pattern matches file names only, so it can't have a folder in it; name the \
+                     folder, or use the pattern without one (`*.key`)"
+                } else if !entry.contains('/') && globset::Glob::new(entry).is_err() {
+                    "it isn't a valid pattern"
+                } else {
+                    continue;
+                };
+                notes.push(format!("[permissions] {key} entry `{entry}` protects nothing: {why}"));
+            }
+        }
+        notes
+    }
+
     /// `read_only_paths` resolved for a project rooted at `root`: `~`
     /// expanded, other relative entries joined to `root`, glob entries
-    /// left bare (a file-name pattern, as in `deny_paths`).
+    /// left bare (a file-name pattern, as in `deny_paths`). An entry with
+    /// a `/` is a path, even with a `[` in it (`app/[id]/page.tsx`).
     pub fn resolved_read_only_paths(&self, root: &Path) -> Vec<PathBuf> {
         self.read_only_paths
             .iter()
             .flat_map(|raw| {
                 if raw.starts_with('~') {
                     resolve_tilde_paths(std::slice::from_ref(raw))
-                } else if raw.contains(['*', '?', '[']) {
+                } else if !raw.contains('/') && raw.contains(['*', '?', '[']) {
                     vec![PathBuf::from(raw)]
                 } else {
                     vec![root.join(raw)]
@@ -1449,6 +1485,9 @@ impl Settings {
     fn deny_paths_with_app_dirs(&self, app_dirs: Option<(PathBuf, PathBuf)>) -> Vec<PathBuf> {
         let mut paths = self.permissions.resolved_deny_paths();
         paths.push(self.kvcache.resolved_store_path());
+        // By its own name too, when it is a link.
+        let key_file = self.backend.api_key_file.clone().filter(|p| p.is_absolute());
+        paths.extend(self.backend.resolved_api_key_file().into_iter().chain(key_file));
         if let Some((config, state)) = app_dirs {
             for dir in [config, state] {
                 if !paths.contains(&dir) {
@@ -1494,6 +1533,21 @@ pub struct FieldNotesProject {
 }
 
 impl FieldNotesSettings {
+    /// One line per entry whose `path` names no place (see `targets_for`).
+    fn path_notes(&self) -> Vec<String> {
+        self.projects
+            .iter()
+            .filter(|p| !p.path.starts_with('~') && !Path::new(&p.path).is_absolute())
+            .map(|p| {
+                format!(
+                    "[[field_notes.projects]] path `{}` is relative, so it grants nothing; write \
+                     the full path, or start it with `~/`",
+                    p.path
+                )
+            })
+            .collect()
+    }
+
     /// Targets granted to a session rooted at `cwd` (canonicalised by the
     /// caller), deduplicated and sorted.
     pub fn targets_for(&self, cwd: &Path) -> Vec<String> {
@@ -1550,7 +1604,9 @@ fn resolve_tilde_paths(raw_paths: &[String]) -> Vec<PathBuf> {
                 );
                 None
             } else {
-                Some(PathBuf::from(raw))
+                // Absolute even when it doesn't exist yet: tools compare
+                // absolute paths, which a relative one never matches.
+                Some(std::path::absolute(raw).unwrap_or_else(|_| PathBuf::from(raw)))
             };
             expanded.map(|path| resolve_symlinks(&path))
         })
@@ -1610,7 +1666,7 @@ impl Settings {
     pub fn load() -> Result<Self, ConfigError> {
         let path = Self::config_path()?;
 
-        if !path.exists() {
+        if !config_exists(&path)? {
             // Header only: no defaults pinned, so later default changes
             // reach this user.
             Self::write_minimal_if_absent_at(&path, None)?;
@@ -1622,17 +1678,17 @@ impl Settings {
             source,
         })?;
         Self::parse_and_report(&raw)
-            .map_err(|source| ConfigError::Parse { path, source })?
+            .map_err(|e| ConfigError::Parse { path, problem: toml_problem(&raw, &e) })?
             .with_model_registry()
     }
 
     /// Read `[backend] api_key_file` when `api_key` is unset. Idempotent;
     /// the key lands in `api_key_from_file`, never in `api_key`.
     pub fn read_api_key_file(&mut self) -> Result<(), ConfigError> {
-        if self.backend.api_key.is_some() {
+        if self.backend.plain_api_key().is_some() {
             return Ok(());
         }
-        if let Some(path) = self.backend.api_key_file.clone() {
+        if let Some(path) = self.backend.resolved_api_key_file() {
             let text = fs::read_to_string(&path)
                 .map_err(|source| ConfigError::Read { path: path.clone(), source })?;
             let key = text.trim();
@@ -1745,6 +1801,8 @@ impl Settings {
             .iter()
             .map(ToString::to_string)
             .chain(deprecated.iter().map(ToString::to_string))
+            .chain(settings.permissions.path_notes())
+            .chain(settings.field_notes.path_notes())
             .collect();
         Ok(settings)
     }
@@ -1825,16 +1883,16 @@ impl Settings {
     /// XDG config path — same split as `write_to`/`write_if_absent_at`
     /// below.
     fn load_existing_at(path: &Path) -> Result<Option<Self>, ConfigError> {
-        if !path.exists() {
+        if !config_exists(path)? {
             return Ok(None);
         }
         let raw = fs::read_to_string(path).map_err(|source| ConfigError::Read {
             path: path.to_path_buf(),
             source,
         })?;
-        let settings = Self::parse_and_report(&raw).map_err(|source| ConfigError::Parse {
+        let settings = Self::parse_and_report(&raw).map_err(|e| ConfigError::Parse {
             path: path.to_path_buf(),
-            source,
+            problem: toml_problem(&raw, &e),
         })?;
         Ok(Some(settings.with_model_registry()?))
     }
@@ -1865,6 +1923,12 @@ impl Settings {
     fn write_to(&self, path: &Path) -> Result<(), ConfigError> {
         write_config_text(path, &toml::to_string_pretty(self)?)
     }
+}
+
+/// Whether there is a config at `path`. A place that can't be looked into
+/// is an error, not a missing config: that would start with the defaults.
+fn config_exists(path: &Path) -> Result<bool, ConfigError> {
+    path.try_exists().map_err(|source| ConfigError::Read { path: path.to_path_buf(), source })
 }
 
 /// Header of every config file this program writes.
@@ -2016,8 +2080,9 @@ impl Settings {
         if let Some(base_url) = base_url {
             self.backend.base_url = base_url;
         }
-        if let Some(model) = model {
+        if let Some(model) = model.filter(|m| *m != self.backend.model) {
             self.backend.model = model;
+            self.backend.model_entry = None;
         }
         Ok(())
     }
@@ -2045,6 +2110,8 @@ impl Settings {
             format!("model `{}` takes no reasoning_effort setting;", self.backend.model),
         ];
         self.backend.model = model;
+        // It named the registry entry of the model just replaced.
+        self.backend.model_entry = None;
         if self.backend.resolved_reasoning_effort.is_some() {
             self.load_notes.retain(|n| !stale.iter().any(|s| n.starts_with(s.as_str())));
             self.apply_model_registry(registry).map_err(ConfigError::ModelRegistry)?;
@@ -3810,5 +3877,143 @@ program = "cargo"
             ..PermissionSettings::default()
         };
         assert_eq!(settings.resolved_deny_paths(), [root.join("vault"), root.join("keys")]);
+    }
+
+    #[test]
+    fn a_broken_config_is_reported_without_quoting_its_values() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = d.path().join("config.toml");
+        for (text, key) in [
+            ("[backend]\nmodel = \"m\"\napi_key = \"sk-very-secret\n", "api_key"),
+            ("[backend]\napi_key = \"sk-very-secret\" x\n", "line 2"),
+            ("[[mcp.servers]]\nname = \"a\"\ncommand = \"b\"\nenv = \"TOKEN=sk-very-secret\"\n", "env"),
+        ] {
+            std::fs::write(&cfg, text).unwrap();
+            let err = anyhow_like(&Settings::load_existing_at(&cfg).unwrap_err());
+            assert!(!err.contains("very-secret"), "{err}");
+            assert!(err.contains("line "), "says where: {err}");
+            assert!(err.contains(key), "{err}");
+        }
+    }
+
+    /// The error and every cause under it, as `anyhow` prints them.
+    fn anyhow_like(err: &dyn std::error::Error) -> String {
+        let mut out = format!("{err} {err:?}");
+        let mut cause = err.source();
+        while let Some(c) = cause {
+            out.push_str(&format!("\n{c}"));
+            cause = c.source();
+        }
+        out
+    }
+
+    #[test]
+    fn a_relative_denied_folder_is_under_the_current_folder_even_before_it_exists() {
+        let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let settings = PermissionSettings {
+            deny_paths: vec!["not-here-yet/".into(), "not/here/yet".into(), "./nor-this".into()],
+            ..PermissionSettings::default()
+        };
+        let resolved = settings.resolved_deny_paths();
+        for expected in ["not-here-yet", "not/here/yet", "nor-this"] {
+            assert!(resolved.contains(&cwd.join(expected)), "{expected}: {resolved:?}");
+        }
+        assert!(resolved.iter().all(|p| p.is_absolute()), "{resolved:?}");
+    }
+
+    #[test]
+    fn protected_paths_that_can_never_match_are_noted() {
+        let s = Settings::parse_with_notes(
+            "[permissions]\ndeny_paths = [\"config/*.key\", \"~root/x\", \"a[\", \"*.ok\", \"/fine\"]\n\
+             read_only_paths = [\"data/*.csv\", \"*.csv\", \"data\"]\n",
+        )
+        .unwrap();
+        let notes = s.load_notes.join("\n");
+        for entry in ["config/*.key", "~root/x", "`a[`", "data/*.csv"] {
+            assert!(notes.contains(entry), "{entry}: {notes}");
+        }
+        assert_eq!(s.load_notes.len(), 4, "{notes}");
+    }
+
+    #[test]
+    fn a_read_only_path_with_brackets_in_a_folder_name_is_a_path() {
+        let s: Settings =
+            toml::from_str("[permissions]\nread_only_paths = [\"app/[id]/page.tsx\"]").unwrap();
+        assert_eq!(
+            s.permissions.resolved_read_only_paths(Path::new("/w")),
+            [PathBuf::from("/w/app/[id]/page.tsx")]
+        );
+    }
+
+    #[test]
+    fn a_relative_field_notes_path_is_noted() {
+        let s = Settings::parse_with_notes(
+            "[[field_notes.projects]]\npath = \"./app\"\ntargets = [\"t\"]\n",
+        )
+        .unwrap();
+        assert!(s.load_notes.iter().any(|n| n.contains("./app")), "{:?}", s.load_notes);
+    }
+
+    #[test]
+    fn the_api_key_file_expands_a_tilde() {
+        let mut s =
+            Settings::parse_and_report("[backend]\napi_key_file = \"~/definitely-not-here-k\"\n")
+                .unwrap();
+        let home = directories::UserDirs::new().unwrap().home_dir().canonicalize().unwrap();
+        let err = s.read_api_key_file().unwrap_err().to_string();
+        assert!(err.contains(&home.join("definitely-not-here-k").display().to_string()), "{err}");
+    }
+
+    #[test]
+    fn the_api_key_file_is_a_denied_path() {
+        let d = tempfile::tempdir().unwrap();
+        let key = d.path().canonicalize().unwrap().join("strata-token");
+        std::fs::write(&key, "k").unwrap();
+        let mut s = Settings::default();
+        s.backend.api_key_file = Some(key.clone());
+        assert!(s.effective_deny_paths().contains(&key));
+    }
+
+    #[test]
+    fn an_empty_api_key_is_no_key() {
+        let d = tempfile::tempdir().unwrap();
+        let key = d.path().join("k");
+        std::fs::write(&key, "from-file").unwrap();
+        let mut s = Settings::default();
+        s.backend.api_key = Some(" ".into());
+        assert_eq!(s.backend.effective_api_key(), None);
+        s.backend.api_key_file = Some(key);
+        s.read_api_key_file().unwrap();
+        assert_eq!(s.backend.effective_api_key().as_deref(), Some("from-file"));
+    }
+
+    #[test]
+    fn a_model_override_drops_the_other_models_registry_entry() {
+        let registry = aivyx_models::Registry::builtin();
+        let mut s = Settings::default();
+        s.backend.model = "my-alias".into();
+        s.backend.model_entry = Some("qwen4-35b-a3b-ud-q4_k_xl".into());
+        s.apply_model_registry(&registry).unwrap();
+        s.apply_overrides_with(None, Some("another-model".into()), &registry).unwrap();
+        assert_eq!(s.backend.model_entry, None);
+    }
+
+    #[test]
+    fn the_default_deny_paths_cover_aivyx_pa() {
+        let denied = PermissionSettings::default().deny_paths;
+        for dir in ["~/.config/aivyx-pa", "~/.local/share/aivyx-pa"] {
+            assert!(denied.contains(&dir.to_string()), "{dir}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_config_that_cannot_be_looked_up_is_an_error_not_a_missing_one() {
+        // A link to itself fails for every user, root too.
+        let d = tempfile::tempdir().unwrap();
+        let folder = d.path().join("loop");
+        std::os::unix::fs::symlink(&folder, &folder).unwrap();
+        let err = Settings::load_existing_at(&folder.join("config.toml"));
+        assert!(matches!(err, Err(ConfigError::Read { .. })), "{err:?}");
     }
 }

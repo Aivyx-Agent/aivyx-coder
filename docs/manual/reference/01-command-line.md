@@ -35,7 +35,8 @@ with each other), and `--auto` can't be combined with `--plan` or
 Run the setup wizard instead of the agent: it finds the local model server
 that's running, lists its models, checks the one you pick really answers,
 and writes `~/.config/aivyx-coder/config.toml`. If a config already exists
-it asks before replacing it, keeping the old one as `config.toml.bak`.
+it asks before replacing it, keeping the old one as `config.toml.bak`. The
+old one stays in use until you have answered everything.
 Editors that use aivyx-coder over ACP also launch this for their
 "terminal" sign-in step. See
 [Install and first run](../guide/02-install-and-first-run.md).
@@ -48,7 +49,8 @@ e.g. `--base-url http://localhost:11434/v1`.
 ### `--model`
 
 Use this model for this session instead of `[backend] model`, e.g.
-`--model qwen3-coder:30b`.
+`--model qwen3-coder:30b`. `[backend] model_entry` belongs to the configured
+model, so another model ignores it.
 
 ### `--edit-format`
 

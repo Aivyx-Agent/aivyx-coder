@@ -57,10 +57,10 @@ pub enum PlaybookAction {
 pub async fn run(cli: &crate::Cli, action: &PlaybookAction) -> anyhow::Result<()> {
     let library = PlaybookLibrary::current();
     match action {
-        PlaybookAction::List => print!("{}", render_list(&library.list())),
+        PlaybookAction::List => crate::print_out(&render_list(&library.list()))?,
         PlaybookAction::Show { name } => {
             let text = library.text(name).map_err(|e| anyhow::anyhow!(neutralise_text(&e)))?;
-            println!("{}", neutralise_text(&text));
+            crate::print_out(&format!("{}\n", neutralise_text(&text)))?;
         }
         PlaybookAction::Check { name } => {
             let pb = library.load(name).map_err(|e| anyhow::anyhow!(neutralise_text(&e)))?;
@@ -72,7 +72,7 @@ pub async fn run(cli: &crate::Cli, action: &PlaybookAction) -> anyhow::Result<()
             let mut settings = aivyx_config::Settings::load_existing()?.unwrap_or_default();
             crate::apply_pack_layer(&mut settings);
             let warnings = crate::playbooks::warnings(&pb, &settings.permissions.allowed_commands);
-            print!("{}", render_check(name, &problems, &warnings));
+            crate::print_out(&render_check(name, &problems, &warnings))?;
             if !problems.is_empty() {
                 anyhow::bail!("{} has problems", neutralise_line(name));
             }
@@ -83,7 +83,7 @@ pub async fn run(cli: &crate::Cli, action: &PlaybookAction) -> anyhow::Result<()
                 (None, Some(from), Some(to)) => FreezeRange::Span { from: *from, to: *to },
                 _ => anyhow::bail!("freeze takes either --last N or both --from I and --to J"),
             };
-            print!("{}", freeze(&library, session, range, out).await.map_err(|e| anyhow::anyhow!(e))?);
+            crate::print_out(&freeze(&library, session, range, out).await.map_err(|e| anyhow::anyhow!(e))?)?;
         }
         PlaybookAction::Run { name, params: pairs, yes } => {
             let params = params(pairs).map_err(|e| anyhow::anyhow!(e))?;
@@ -219,7 +219,8 @@ async fn run_playbook(
     crate::spawn_exit_signal_handler(None);
     let pack = crate::apply_pack_layer(&mut settings);
     let _tracing_guard = crate::init_tracing()?;
-    let prompter: Arc<dyn PermissionPrompter> = Arc::new(TerminalPrompter { yes });
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let prompter: Arc<dyn PermissionPrompter> = Arc::new(TerminalPrompter { yes, cancel: cancel.clone() });
     let mut built = crate::agent_builder::build_agent(cli, &settings, prompter, pack.as_ref()).await?;
     // Only warnings matter here (no sandbox on this build, checkpoints
     // refused); the rest is about the model, which a run doesn't use.
@@ -231,7 +232,6 @@ async fn run_playbook(
             }
         }
     });
-    let cancel = tokio_util::sync::CancellationToken::new();
     let on_signal = cancel.clone();
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
@@ -245,8 +245,8 @@ async fn run_playbook(
     // point would make `playbook run` hang here.
     drop(built.agent);
     let _ = printer.await;
-    println!("{}", neutralise_text(&result.text));
     aivyx_tools::kill_all_process_groups();
+    crate::print_out(&format!("{}\n", neutralise_text(&result.text)))?;
     if !result.succeeded {
         anyhow::bail!("playbook {} did not succeed", neutralise_line(name));
     }
@@ -255,9 +255,11 @@ async fn run_playbook(
 
 /// Asks at the terminal (stderr, then a line from stdin). With no terminal
 /// the answer is no. `yes` approves a playbook's plan without asking; a
-/// step that must ask on its own still asks.
+/// step that must ask on its own still asks. `cancel` (Ctrl+C) answers an
+/// open question with no.
 struct TerminalPrompter {
     yes: bool,
+    cancel: tokio_util::sync::CancellationToken,
 }
 
 #[async_trait::async_trait]
@@ -273,14 +275,21 @@ impl PermissionPrompter for TerminalPrompter {
             eprintln!("Denied: no terminal to ask.");
             return UserResponse::Deny(Some("no one could be asked (no terminal)".into()));
         }
-        let answer = tokio::task::spawn_blocking(|| {
+        let read = tokio::task::spawn_blocking(|| {
             use std::io::Write;
             eprint!("Allow? [y/N] ");
             let _ = std::io::stderr().flush();
             let mut line = String::new();
             std::io::stdin().read_line(&mut line).map(|_| line)
-        })
-        .await;
+        });
+        // The thread reading the line can't be stopped; `main` doesn't wait
+        // for it.
+        let answer = tokio::select! {
+            answer = read => answer,
+            () = self.cancel.cancelled() => {
+                return UserResponse::Deny(Some("cancelled with Ctrl+C".into()));
+            }
+        };
         match answer {
             Ok(Ok(line)) if matches!(line.trim(), "y" | "Y" | "yes") => UserResponse::Allow,
             _ => UserResponse::Deny(None),

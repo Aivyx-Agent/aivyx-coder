@@ -471,8 +471,7 @@ pub(crate) async fn run(action: NotesAction) -> anyhow::Result<()> {
     };
     match execute(&store, &scrubber, action, &mut ask, &read_import).await {
         Ok(text) => {
-            print!("{text}");
-            Ok(())
+            crate::print_out(&text)
         }
         Err(message) => anyhow::bail!(message),
     }

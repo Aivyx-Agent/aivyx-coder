@@ -13,6 +13,11 @@
 - `git_branch` switching to a name that is a file threw that file's changes away. It only switches branches now.
 - `delete_file` and `move_file` on a link act on the link, not on the file it points at, and the approval says it is a link. A denied path that is itself a link is denied under its own name too.
 - The report of a `/playbook run` is scanned for prompt injection before the model gets it, like other tool output.
+- A `config.toml` that doesn't parse is reported by line, column and key. The error used to quote the line, so a broken `api_key` or MCP `env` line put the secret on the screen, in the log or in the editor.
+- A `deny_paths` entry like `secrets/` or `secrets/prod` protected nothing when the folder didn't exist at the start. It does now. Entries in `deny_paths` and `read_only_paths` that can't match anything (`config/*.key`, `~someone/x`, a broken pattern) are named in a note at the start.
+- Aivyx PA's settings and data folders are denied by default, and so is the file `[backend] api_key_file` names.
+- A secret changed while the OS keyring was unavailable is the one used afterwards. The old value used to come back with the keyring.
+- `pack check` and `pack inspect` show control characters in a pack's file names and errors as escapes.
 
 ### Fixed
 
@@ -39,6 +44,15 @@
 - Long error output is shortened like other output when the conversation gets too long, and shortened output isn't cut again each time.
 - `/commit` and `/council` leave out reasoning when only its end tag comes through, and a commit of thousands of files no longer overfills the drafting prompt.
 - A specialist session brought back after a restart shows up as open again, and its specialist gets the rule about not changing the task's inputs that the others get.
+- Leaving `--setup` early (Ctrl+C, a closed terminal) no longer loses the config: the old one is moved aside only once every question is answered, and comes back if the new one can't be written.
+- A damaged `packs/active.toml` is reported and left alone. It read as empty, and the next `pack use` wrote over what you had approved for your other projects. A pack update that fails at the last step keeps the installed version.
+- Ctrl+C at the approval question of `aivyx-coder playbook run` stops it. It used to hang until Enter.
+- An editor session that ends early (no config yet, a config error) no longer leaves an `aivyx-coder-run-…` folder in the temp directory.
+- `aivyx-coder pack list | head`, and the other listing commands, no longer crash when the reader stops early.
+- A `[verification]` command that names no allowed command says so at the start. It was only in the log, so edits looked verified when they weren't.
+- `--model` ignores a `[backend] model_entry` meant for the configured model, `api_key_file` accepts `~`, and a blank `api_key` counts as none.
+- A `read_only_paths` entry with brackets in a folder name (`app/[id]/page.tsx`) is taken as a path.
+- A config folder that can't be read is an error instead of "no config yet". A relative `[[field_notes.projects]]` path, which grants nothing, is noted.
 
 ## [2.6.0] - 2026-12-26
 

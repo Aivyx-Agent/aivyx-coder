@@ -168,9 +168,30 @@ pub async fn run() -> anyhow::Result<()> {
     run_then(AfterSetup::Exit).await
 }
 
+/// Writes the new config with `write`, first moving the one at `config` to
+/// its backup when the user chose to replace it. Called with the answers
+/// already in, so leaving the wizard early loses nothing; a write that
+/// fails puts the old config back.
+fn replace_config(
+    config: &std::path::Path,
+    replace: bool,
+    write: impl FnOnce(&std::path::Path) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let backup = backup_path(config);
+    if replace {
+        std::fs::rename(config, &backup)?;
+    }
+    write(config).inspect_err(|_| {
+        if replace {
+            let _ = std::fs::rename(&backup, config);
+        }
+    })
+}
+
 pub(crate) async fn run_then(after: AfterSetup) -> anyhow::Result<()> {
     let config_path = Settings::config_path()?;
-    if config_path.exists() {
+    let replacing = config_path.exists();
+    if replacing {
         let backup = backup_path(&config_path);
         let replace = dialoguer::Confirm::new()
             .with_prompt(format!(
@@ -186,8 +207,6 @@ pub(crate) async fn run_then(after: AfterSetup) -> anyhow::Result<()> {
             );
             return Ok(());
         }
-        std::fs::rename(&config_path, &backup)?;
-        println!("Moved the old config to {}.", backup.display());
     }
 
     let (answers, served) = loop {
@@ -246,8 +265,14 @@ pub(crate) async fn run_then(after: AfterSetup) -> anyhow::Result<()> {
 
     // Only what was chosen is written; every other setting stays at the
     // built-in default, so later default changes reach this user.
-    let written = Settings::write_minimal_if_absent(Some(&backend))?;
-    println!("Wrote {}", written.display());
+    replace_config(&config_path, replacing, |path| {
+        Settings::write_minimal_if_absent_at(path, Some(&backend))?;
+        Ok(())
+    })?;
+    if replacing {
+        println!("Moved the old config to {}.", backup_path(&config_path).display());
+    }
+    println!("Wrote {}", config_path.display());
 
     if std::env::var("AIVYX_CODER_ACP_TERMINAL_AUTH").is_ok() {
         println!("Setup complete -- reconnecting...");
@@ -616,5 +641,20 @@ mod tests {
             default_base_url(BackendChoice::GenericOpenAiCompatible),
             "http://localhost:8080/v1"
         );
+    }
+
+    #[test]
+    fn a_failed_write_puts_the_old_config_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, "old").unwrap();
+        let backup = backup_path(&config);
+        let err = replace_config(&config, true, |_| anyhow::bail!("disk full")).unwrap_err();
+        assert!(err.to_string().contains("disk full"));
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), "old");
+
+        replace_config(&config, true, |p| Ok(std::fs::write(p, "new")?)).unwrap();
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "old");
     }
 }

@@ -25,6 +25,7 @@ this does **not** protect against is in
 Built in, and always merged with any `deny_paths` you add:
 
 `~/.ssh`, `~/.aws`, `~/.config/aivyx-coder`, `~/.local/state/aivyx-coder`,
+`~/.config/aivyx-pa`, `~/.local/share/aivyx-pa`,
 `~/.gnupg`, `~/.netrc`, `~/.docker/config.json`, `~/.kube/config`,
 `~/.npmrc`, `~/.pypirc`, `~/.config/gcloud`, `~/.azure`,
 `~/.cargo/credentials.toml`, `~/.cargo/credentials`, `~/.config/gh`,
@@ -39,6 +40,7 @@ browser, mail and messenger profiles (`~/.mozilla`, `~/.thunderbird`,
 secrets); and anywhere in a project:
 `.env`, `.env.*`, `id_rsa`, `id_ed25519`, `id_ecdsa`, `id_dsa`,
 `id_ed25519_sk`, `id_ecdsa_sk`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.kdbx`.
+The file `[backend] api_key_file` names is denied too.
 
 ## 1. `deny_paths` — a hard block
 
@@ -52,6 +54,11 @@ entry with **no path separator** (e.g. `.env`, `*.pem`) is instead a
 not just one fixed absolute location — useful for a project-local secret
 file that recurs across every project directory the agent might be
 pointed at, which a fixed absolute path can't express.
+
+A relative entry with a `/` (`secrets/prod`) is under the folder aivyx-coder
+runs in, whether it exists yet or not. A pattern can't have a folder in it:
+`config/*.key` protects nothing, and a note at the start says so for this
+and any other `deny_paths` or `read_only_paths` entry that can't match.
 
 A `deny_paths` list in `config.toml` is **merged** with the built-in
 defaults, never a replacement for them: the deserializer unions your

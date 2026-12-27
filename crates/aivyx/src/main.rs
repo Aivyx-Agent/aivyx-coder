@@ -324,7 +324,7 @@ fn apply_pack_layer(settings: &mut Settings) -> Option<packs::PackLayer> {
 fn ask_mcp_consent(server: &aivyx_config::McpServerConfig) -> bool {
     use std::io::{BufRead, IsTerminal, Write};
     if !std::io::stdin().is_terminal() {
-        println!("MCP server {} left off (no terminal to ask).", server.name);
+        println!("MCP server {} left off (no terminal to ask).", packs::shown(&server.name));
         return false;
     }
     print!(
@@ -355,6 +355,20 @@ fn ask_settings_consent(v: &aivyx_pack::PackVerification, allowed: &[aivyx_confi
     let mut line = String::new();
     let _ = std::io::stdin().lock().read_line(&mut line);
     matches!(line.trim(), "y" | "Y" | "yes")
+}
+
+/// Prints `text` for a command whose output may be piped. A reader that
+/// stopped early (`| head`) is not an error; output that can't be written
+/// (a full disk) is.
+pub(crate) fn print_out(text: &str) -> anyhow::Result<()> {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
+            Err(anyhow::anyhow!("can't write the output: {e}"))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Config notes for a path that builds no agent (so nothing shows them in
@@ -470,14 +484,14 @@ async fn run_pack(action: PackAction) -> anyhow::Result<()> {
                 println!("No pack was in use there.");
             }
         }
-        PackAction::List => print!("{}", packs::render_list(&packs, &std::env::current_dir()?)),
+        PackAction::List => print_out(&packs::render_list(&packs, &std::env::current_dir()?))?,
         PackAction::Remove { name } => {
             packs::remove(&packs, &name).map_err(anyhow::Error::msg)?;
             println!("Removed pack {name}.");
         }
         PackAction::Check { dir } => {
             let result = packs::check_coder_part(&dir);
-            print!("{}", packs::render_check(&result));
+            print_out(&packs::render_check(&result))?;
             if result.is_err() {
                 anyhow::bail!("the pack has problems (see above)");
             }
@@ -485,13 +499,13 @@ async fn run_pack(action: PackAction) -> anyhow::Result<()> {
         PackAction::Inspect { file, allow_untrusted } => {
             let bundle = aivyx_pack::read_bundle(&file)?;
             match aivyx_pack::verify_bundle(&bundle, &trusted()?) {
-                Ok(_) => println!("signature: VERIFIED (trusted publisher)"),
+                Ok(_) => print_out("signature: VERIFIED (trusted publisher)\n")?,
                 Err(e @ aivyx_pack::PackError::UntrustedPublisher { .. }) if allow_untrusted => {
-                    println!("signature: NOT TRUSTED — {e}");
+                    print_out(&format!("signature: NOT TRUSTED — {e}\n"))?;
                 }
                 Err(e) => return Err(e.into()),
             }
-            print!("{}", packs::render_inspect(&bundle.payload).map_err(anyhow::Error::msg)?);
+            print_out(&packs::render_inspect(&bundle.payload).map_err(anyhow::Error::msg)?)?;
         }
     }
     Ok(())
@@ -509,6 +523,7 @@ async fn run_pack(action: PackAction) -> anyhow::Result<()> {
 /// still written; a second one exits at once. `SIGINT` is only caught then:
 /// in the TUI, Ctrl+C is a key, not a signal.
 fn spawn_exit_signal_handler(run_stop: Option<CancellationToken>) {
+    use std::io::Write;
     use tokio::signal::unix::{SignalKind, signal};
     let (Ok(mut terminate), Ok(mut hangup)) =
         (signal(SignalKind::terminate()), signal(SignalKind::hangup()))
@@ -537,7 +552,9 @@ fn spawn_exit_signal_handler(run_stop: Option<CancellationToken>) {
                 && let Some(stop) = run_stop.as_ref().filter(|stop| !stop.is_cancelled())
             {
                 stop.cancel();
-                eprintln!("stopping (send the signal again to exit now)");
+                // Not `eprintln!`: it panics when the terminal is gone, and
+                // a second signal would then find nobody listening.
+                let _ = writeln!(std::io::stderr(), "stopping (send the signal again to exit now)");
                 continue;
             }
             aivyx_tools::kill_all_process_groups();
@@ -606,24 +623,32 @@ fn main() -> anyhow::Result<()> {
     if headless || cli.acp {
         use_private_temp_dir();
     }
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?
-        .block_on(main_async(cli, headless))
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let result = runtime.block_on(main_async(cli, headless));
+    // Bounded: dropping the runtime waits for blocking work, and a question
+    // left open at the terminal (Ctrl+C at `Allow? [y/N]`) waits for Enter.
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    result
 }
 
 async fn main_async(cli: Cli, headless: bool) -> anyhow::Result<()> {
+    use std::io::Write;
     match run_main(cli, headless).await {
         // Exit status 1 is reserved for "goal achieved, a check failed", so a
         // headless error (config, setup, ...) prints the way anyhow would and
         // exits 3 -- "an error".
         Err(err) if headless => {
-            eprintln!("Error: {err:?}");
+            let _ = writeln!(std::io::stderr(), "Error: {err:?}");
             aivyx_tools::kill_all_process_groups();
             remove_headless_temp_dir();
             std::process::exit(3);
         }
-        result => result,
+        // Every other way out, `--acp`'s early ones included.
+        result => {
+            aivyx_tools::kill_all_process_groups();
+            remove_headless_temp_dir();
+            result
+        }
     }
 }
 
@@ -739,10 +764,8 @@ async fn run_main(cli: Cli, headless: bool) -> anyhow::Result<()> {
         let result = aivyx_acp::run(aivyx_acp::AcpSessionConfig { build })
             .await
             .map_err(|e| anyhow::anyhow!(e.to_string()));
-        // The editor closed the connection: whatever a command left running
-        // goes with it, and the run's private temp directory is removed.
-        aivyx_tools::kill_all_process_groups();
-        remove_headless_temp_dir();
+        // The editor closed the connection: `main_async` ends whatever a
+        // command left running and removes the private temp directory.
         return result;
     }
 

@@ -299,16 +299,16 @@ impl Inner {
     }
 
     fn get_value(&self, name: &str) -> Result<Option<String>, StoreError> {
-        if self.mode() == Mode::Keyring {
-            if let Some(v) = self.keyring.get(name)? {
-                return Ok(Some(v));
-            }
-            // Saved while no keyring was available: still usable.
-            if !self.vault_path.exists() {
-                return Ok(None);
-            }
+        let mode = self.mode();
+        // The vault first: saving to the keyring drops the vault's copy, so
+        // one that is there was saved later, while no keyring was available.
+        if let Some(v) = read_vault(&self.vault_path)?.0.remove(name) {
+            return Ok(Some(v));
         }
-        Ok(read_vault(&self.vault_path)?.0.remove(name))
+        match mode {
+            Mode::Keyring => self.keyring.get(name),
+            Mode::File => Ok(None),
+        }
     }
 
     fn delete_value(&self, name: &str) -> Result<(), StoreError> {
@@ -680,5 +680,18 @@ mod tests {
         assert_eq!(forced_mode(Some("keyring")), None);
         assert_eq!(forced_mode(Some("")), None);
         assert_eq!(forced_mode(None), None);
+    }
+
+    #[tokio::test]
+    async fn a_value_changed_while_the_keyring_was_away_is_the_one_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, state) = (dir.path().join("cfg"), dir.path().join("state"));
+        let value = |v: &str| SecretValue::new(v.into()).unwrap();
+        let kr = CoderSecretStore::with_mode(&cfg, &state, Mode::Keyring, Box::new(StubKeyring::default()));
+        kr.set("k", value("old-value"), bind_to("t")).await.unwrap();
+        // The keyring is unreachable this time: the new value goes to the file.
+        let files = CoderSecretStore::file_only(&cfg, &state);
+        files.set("k", value("new-value"), bind_to("t")).await.unwrap();
+        assert_eq!(kr.get("k").await.unwrap().unwrap().1.expose(), "new-value");
     }
 }

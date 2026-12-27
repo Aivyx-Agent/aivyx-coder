@@ -228,8 +228,7 @@ pub(crate) async fn run(action: SecretAction) -> anyhow::Result<()> {
     }
     match out {
         Ok(text) => {
-            print!("{text}");
-            Ok(())
+            crate::print_out(&text)
         }
         Err(message) => anyhow::bail!(message),
     }
