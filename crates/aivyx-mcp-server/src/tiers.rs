@@ -54,22 +54,28 @@ impl AccessLevel {
         self.rank() <= ceiling.rank()
     }
 
-    /// Names of every tool excluded from `mcp_registry` (Task 2) to reach
-    /// this tier -- i.e. everything ranked strictly above it, plus (at
-    /// every tier) the always-excluded set from the plan's Global
-    /// Constraints.
-    pub fn excluded_tool_names(&self) -> Vec<&'static str> {
-        const EDIT_ONLY: &[&str] = &["write_file", "edit_file", "delete_file", "move_file", "patch_file"];
-        const EXECUTE_ONLY: &[&str] = &[
-            "run_command", "run_shell", "git_commit", "git_branch", "git_push", "git_pr",
-            "memory_write", "memory_forget", "remember_preference",
-            "web_fetch", "web_search", "generate_svg",
+    /// Whether a session at this level gets the tool `name`. A list of what
+    /// is allowed, so a tool nobody sorted into a level is in none. Not in
+    /// it either: commands, git writes and saving memory, which the gate
+    /// refuses in every session because nobody is there to approve them
+    /// (docs/manual/guide/13-mcp.md).
+    pub fn allows(&self, name: &str) -> bool {
+        const PLAN: &[&str] = &[
+            "read_file", "grep", "glob", "git_read", "go_to_definition", "find_references",
+            "set_tasks", "memory_read", "load_skill",
         ];
-        match self {
-            Self::Plan => [EDIT_ONLY, EXECUTE_ONLY].concat(),
-            Self::Edit => EXECUTE_ONLY.to_vec(),
-            Self::Execute => Vec::new(),
-        }
+        const EDIT: &[&str] = &["write_file", "edit_file", "delete_file", "move_file", "patch_file"];
+        // Reach a service outside the session (the web, a model server).
+        const EXECUTE: &[&str] = &[
+            "web_fetch", "web_search", "generate_svg", "generate_image", "upscale_image",
+            "generate_3d",
+        ];
+        let lists: &[&[&str]] = match self {
+            Self::Plan => &[PLAN],
+            Self::Edit => &[PLAN, EDIT],
+            Self::Execute => &[PLAN, EDIT, EXECUTE],
+        };
+        lists.iter().any(|list| list.contains(&name))
     }
 }
 
@@ -115,114 +121,13 @@ mod tests {
     }
 
     #[test]
-    fn plan_excludes_both_edit_only_and_execute_only_tools() {
-        let excluded = AccessLevel::Plan.excluded_tool_names();
-        assert!(excluded.contains(&"write_file"));
-        assert!(excluded.contains(&"run_command"));
-        assert!(excluded.contains(&"web_fetch"));
-        assert!(excluded.contains(&"web_search"));
-        assert!(excluded.contains(&"generate_svg"));
-        assert_eq!(excluded.len(), 5 + 12);
-    }
-
-    #[test]
-    fn edit_excludes_only_execute_only_tools() {
-        let excluded = AccessLevel::Edit.excluded_tool_names();
-        assert!(!excluded.contains(&"write_file"), "edit tier must include write_file");
-        assert!(excluded.contains(&"run_command"));
-        assert!(excluded.contains(&"web_fetch"), "network tools require at minimum the execute tier");
-        assert!(excluded.contains(&"web_search"));
-        assert!(
-            excluded.contains(&"generate_svg"),
-            "generate_svg reaches outside the local session (ActionKind::Network) same as \
-             web_fetch/web_search, so it requires at minimum the execute tier too"
-        );
-        assert_eq!(excluded.len(), 12);
-    }
-
-    #[test]
-    fn execute_excludes_nothing_tier_specific() {
-        assert!(AccessLevel::Execute.excluded_tool_names().is_empty());
-    }
-
-    /// The 17 names in `EDIT_ONLY`/`EXECUTE_ONLY` are string literals, not
-    /// derived from any real `Tool::name()` -- a future rename in
-    /// `aivyx-tools` would silently widen whichever tier used to exclude
-    /// the renamed tool, with no test failure (`ToolRegistry::exclude`
-    /// is a documented no-op for an unregistered name). This test
-    /// constructs every real tool the two lists name and asserts each
-    /// string is exactly that tool's own `Tool::name()`, so a rename
-    /// breaks this test loudly instead of silently widening a tier.
-    #[test]
-    fn every_excluded_tool_name_matches_a_real_registered_tool() {
-        use aivyx_tools::{
-            DeleteFileTool, EditFileTool, GenerateSvgTool, GitBranchTool, GitCommitTool, GitPrTool,
-            GitPushTool, MemoryForgetTool, MemoryWriteTool, MoveFileTool, PatchFileTool,
-            RememberPreferenceTool, RunCommandTool, RunShellTool, WebFetchTool, WebSearchTool,
-            WriteFileTool,
-        };
-        use aivyx_tools::Tool as _;
-        use aivyx_vision_svg::{TextCompleter, TextCompleterError};
-        use std::sync::Arc;
-
-        // Minimal fake -- only needed so GenerateSvgTool::new has a
-        // TextCompleter to hold; never actually called (this test checks
-        // Tool::name() only, mirroring the other tools constructed here
-        // with equally-inert placeholder arguments).
-        struct FakeCompleter;
-        #[async_trait::async_trait]
-        impl TextCompleter for FakeCompleter {
-            async fn complete(&self, _prompt: &str) -> Result<String, TextCompleterError> {
-                unreachable!("not called by this test")
-            }
-        }
-
-        let real_names: Vec<String> = vec![
-            WriteFileTool.name().to_string(),
-            EditFileTool.name().to_string(),
-            DeleteFileTool.name().to_string(),
-            MoveFileTool::new(vec![]).name().to_string(),
-            PatchFileTool.name().to_string(),
-            RunCommandTool::new(vec![]).name().to_string(),
-            RunShellTool.name().to_string(),
-            GitCommitTool::new(vec![]).name().to_string(),
-            GitBranchTool::new().name().to_string(),
-            GitPushTool::new().name().to_string(),
-            GitPrTool::new().name().to_string(),
-            MemoryWriteTool::new(Arc::new(aivyx_recall::InMemoryRecall::new()))
-                .name()
-                .to_string(),
-            MemoryForgetTool::new(Arc::new(aivyx_recall::InMemoryRecall::new()))
-                .name()
-                .to_string(),
-            RememberPreferenceTool::new(std::path::PathBuf::from("/irrelevant"))
-                .name()
-                .to_string(),
-            WebFetchTool::new(5, false).name().to_string(),
-            WebSearchTool::new(None, 10, 5).name().to_string(),
-            GenerateSvgTool::new(Arc::new(FakeCompleter) as Arc<dyn TextCompleter>)
-                .name()
-                .to_string(),
-        ];
-
-        // Both directions: every excluded-list entry is a real tool name
-        // (a rename in aivyx-tools would break this), and the real-tool
-        // set above has exactly the 17 names this file's own two lists
-        // expect (a tool added to one of those consts without a matching
-        // real tool here would also break this).
-        let excluded = AccessLevel::Plan.excluded_tool_names();
-        assert_eq!(excluded.len(), 17);
-        for name in &excluded {
-            assert!(
-                real_names.iter().any(|n| n == name),
-                "{name:?} is listed as excluded but no real tool constructed here has that name \
-                 -- either the list is stale or this test's own tool set needs updating"
-            );
-        }
-        assert_eq!(
-            real_names.len(),
-            excluded.len(),
-            "this test's own real-tool set and the excluded lists have drifted apart in size"
-        );
+    fn each_level_adds_to_the_one_below() {
+        let allowed = |name: &str| AccessLevel::ALL.map(|level| level.allows(name));
+        assert_eq!(allowed("read_file"), [true, true, true]);
+        assert_eq!(allowed("write_file"), [false, true, true]);
+        assert_eq!(allowed("web_fetch"), [false, false, true]);
+        assert_eq!(allowed("generate_image"), [false, false, true]);
+        assert_eq!(allowed("run_shell"), [false, false, false], "refused by the gate anyway");
+        assert_eq!(allowed("a_tool_added_later"), [false, false, false]);
     }
 }

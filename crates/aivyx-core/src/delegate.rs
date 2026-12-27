@@ -368,11 +368,9 @@ impl Tool for DelegateTaskTool {
         let cap_hit = paused && !is_injection_tainted();
         let injection_hit = paused && is_injection_tainted();
 
-        // Captured before `drop(sub_agent)` below, since it reads the
-        // sub-agent's own history -- see `Agent::last_assistant_text`'s
-        // doc comment for why `accumulated` (TextDelta-only) can come up
-        // empty even though the sub-agent did answer.
-        let last_assistant_text = sub_agent.last_assistant_text();
+        // Taken before `drop(sub_agent)` below: `accumulated` has no reply that
+        // was only reasoning (`Agent::answer_tail`).
+        let answer_tail = sub_agent.answer_tail();
 
         // Dropping the sub-agent drops its `sub_tx` (the only remaining
         // sender), closing the channel so `forward_task`'s `recv()` loop
@@ -383,14 +381,10 @@ impl Tool for DelegateTaskTool {
         match result {
             Err(err) => Ok(ToolOutput::Error(format!("sub-agent failed: {err}"))),
             Ok(()) => {
-                let mut text = Arc::try_unwrap(accumulated)
+                let text = Arc::try_unwrap(accumulated)
                     .map(|m| m.into_inner().unwrap())
                     .unwrap_or_default();
-                if text.trim().is_empty()
-                    && let Some(fallback) = last_assistant_text
-                {
-                    text = fallback;
-                }
+                let mut text = answer_tail.complete(text);
                 if injection_hit {
                     text.push_str(INJECTION_CUTOFF_NOTICE);
                 } else if ctx.cancellation.is_cancelled() {
@@ -595,6 +589,37 @@ mod tests {
 
         assert!(
             matches!(&output, ToolOutput::Ok(text) if text == "the auth module uses JWTs"),
+            "unexpected output: {output:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reasoning_only_answer_is_not_lost_behind_earlier_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let mock: Arc<dyn LlmBackend> = Arc::new(MockBackend::new(vec![
+            vec![
+                StreamEvent::TextDelta("Let me look.".to_string()),
+                StreamEvent::ToolCallComplete(ToolCall {
+                    id: ToolCallId("c".to_string()),
+                    name: "nonexistent_tool".to_string(),
+                    arguments: serde_json::json!({}),
+                    source: ToolCallSource::Native,
+                }),
+                StreamEvent::Done { finish_reason: FinishReason::ToolCalls },
+            ],
+            vec![
+                StreamEvent::ReasoningDelta("the auth module uses JWTs".to_string()),
+                StreamEvent::Done { finish_reason: FinishReason::Stop },
+            ],
+        ]));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let tool = DelegateTaskTool::new(base_config(mock, tx, ToolRegistry::new(), 10));
+
+        let output =
+            tool.execute(delegate_call("explain the auth module"), &exec_ctx(dir.path())).await.unwrap();
+
+        assert!(
+            matches!(&output, ToolOutput::Ok(text) if text == "Let me look.\n\nthe auth module uses JWTs"),
             "unexpected output: {output:?}"
         );
     }

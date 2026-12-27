@@ -24,7 +24,7 @@ pub mod test_detect;
 pub mod undo;
 pub mod wiki;
 
-pub use agent::{AUTONOMOUS_HIDDEN_TOOLS, Agent, AgentConfig, AgentError, AgentEvent, EditFormat};
+pub use agent::{AUTONOMOUS_HIDDEN_TOOLS, Agent, AgentConfig, AgentError, AgentEvent, AnswerTail, EditFormat};
 
 /// Part of every system prompt: the main agent's, a `delegate_task`
 /// sub-agent's and a specialist's. In the build tests a model edited a

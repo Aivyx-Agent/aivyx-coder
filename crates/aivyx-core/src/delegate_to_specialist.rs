@@ -387,11 +387,9 @@ impl Tool for DelegateToSpecialistTool {
         let cap_hit = paused && !is_injection_tainted();
         let injection_hit = paused && is_injection_tainted();
 
-        // Captured before `drop(specialist)` below -- see `delegate.rs`'s
-        // identical `last_assistant_text` capture for why `accumulated`
-        // (TextDelta-only) can come up empty even though the specialist
-        // did answer (a reasoning-only final reply).
-        let last_assistant_text = specialist.last_assistant_text();
+        // Taken before `drop(specialist)` below: `accumulated` has no reply that
+        // was only reasoning (`Agent::answer_tail`).
+        let answer_tail = specialist.answer_tail();
 
         // Dropping the specialist drops its `sub_tx` (the only remaining
         // sender), closing the channel so `forward_task`'s `recv()` loop
@@ -402,14 +400,10 @@ impl Tool for DelegateToSpecialistTool {
         match result {
             Err(err) => Ok(ToolOutput::Error(format!("sub-agent failed: {err}"))),
             Ok(()) => {
-                let mut text = Arc::try_unwrap(accumulated)
+                let text = Arc::try_unwrap(accumulated)
                     .map(|m| m.into_inner().unwrap())
                     .unwrap_or_default();
-                if text.trim().is_empty()
-                    && let Some(fallback) = last_assistant_text
-                {
-                    text = fallback;
-                }
+                let mut text = answer_tail.complete(text);
                 if injection_hit {
                     text.push_str(INJECTION_CUTOFF_NOTICE);
                 } else if ctx.cancellation.is_cancelled() {

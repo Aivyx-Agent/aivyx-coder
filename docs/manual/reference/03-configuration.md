@@ -378,7 +378,7 @@ Running aivyx-coder as an MCP server (`--mcp-server`). Refuses to start until `m
 |---|---|---|---|
 | `max_access_level` | string |  | "plan" \| "edit" \| "execute" — the ceiling. A `code` call requesting a level above this is rejected, never silently downgraded. |
 | `session_ttl_secs` | integer |  | An idle MCP session (no `code_reply` call) is evicted after this long. |
-| `max_concurrent_sessions` | integer |  | Bounded in-memory session map; the oldest idle session is evicted if a new session would exceed this. |
+| `max_concurrent_sessions` | integer |  | Sessions kept at once, running and idle together. A new one closes the session idle longest; when all are running it is refused. |
 | `max_iterations` | integer |  | A single `code` or `code_reply` call's own round-trip budget — mirrors `[sub_agent].max_iterations`'s shape exactly (an outer "continue" loop, not `AgentConfig.max_tool_iterations`). |
 
 ### `[editor_approval]`

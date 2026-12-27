@@ -20,6 +20,8 @@
 - `pack check` and `pack inspect` show control characters in a pack's file names and errors as escapes.
 - Approvals in an editor show the whole command, the preview and an MCP tool's arguments as they are written. The editor read them as Markdown, which can hide text, or got only a title. They also say when something leaves this machine, when the request follows text that looked like a prompt injection, and when a change adds invisible characters.
 - The list of changed files printed when you quit shows control characters in file names as escapes. A name chosen by the model could send commands to your terminal.
+- `--mcp-server`: sessions could change files under `read_only_paths`. The setting never reached them.
+- `--mcp-server`: the image and 3D tools were offered from `edit` on. They need `execute` now, like the other tools that reach a service, and a tool that isn't sorted into a level is in none.
 
 ### Fixed
 
@@ -80,6 +82,13 @@
 - Editors: a prompt stopped while it waited behind another is no longer sent to the model.
 - Editors: a mistake in `config.toml` is shown in the thread, and a new thread picks up the fix. aivyx-coder used to exit, or needed the editor restarted.
 - Editors: text you attach is passed on, with a note when it is cut. A paused reply says how to go on, a delegated agent's words are no longer mixed into the reply, and tool results are shown as they are, not as Markdown.
+- `--mcp-server`: the `Changed: …` line names every file the call changed. It named only those of the last round trip.
+- `--mcp-server`: a call that fails half-way says what it had already changed, and a failed `code` call keeps its session so the work can be carried on.
+- An answer the model gave only in its thinking is no longer lost when it had said something earlier in the task. This goes for `--mcp-server`, sub-agents and specialists.
+- `--mcp-server`: `max_concurrent_sessions` counts sessions that are running. Any number could run at once.
+- `--mcp-server` no longer starts your own MCP servers, which its sessions can't use, and reports a missing or wrong `max_access_level` before it does any work.
+- `--mcp-server`: sessions aren't offered commands, git writes and saving memory, which were always refused, and are told what their level allows. They were told to ask you to approve a plan and that checks run by themselves.
+- `--mcp-server`: an empty task is refused, a cancelled call leaves no session behind, and the tool's schema lists the access levels.
 
 ## [2.6.0] - 2026-12-26
 

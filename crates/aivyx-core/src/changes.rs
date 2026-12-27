@@ -3,7 +3,7 @@
 pub const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 pub const COMMIT_DRAFT_PROMPT: &str = "Write a git commit message for this diff: a subject line of at most 72 characters in the imperative mood, then optionally a blank line and a short body. Reply with the message only.";
 pub const DIFF_LINE_CAP: usize = 5_000;
-const SUMMARY_CAP: usize = 5;
+pub const SUMMARY_CAP: usize = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChangeStatus {
@@ -51,13 +51,14 @@ pub fn parse_numstat(numstat: &str, name_status: &str) -> Vec<FileChange> {
         .collect()
 }
 
-pub fn summary_line(changes: &[FileChange]) -> Option<String> {
+/// `Changed: …` naming at most `cap` files, or `None` for no changes.
+pub fn summary_line(changes: &[FileChange], cap: usize) -> Option<String> {
     if changes.is_empty() {
         return None;
     }
     let mut parts: Vec<String> = changes
         .iter()
-        .take(SUMMARY_CAP)
+        .take(cap)
         .map(|c| match (&c.status, c.added, c.removed) {
             (ChangeStatus::Removed, _, _) => format!("{} (removed)", c.path),
             (_, None, _) | (_, _, None) => format!("{} (binary)", c.path),
@@ -65,8 +66,8 @@ pub fn summary_line(changes: &[FileChange]) -> Option<String> {
             (ChangeStatus::Modified, Some(a), Some(r)) => format!("{} (+{a} −{r})", c.path),
         })
         .collect();
-    if changes.len() > SUMMARY_CAP {
-        parts.push(format!("and {} more", changes.len() - SUMMARY_CAP));
+    if changes.len() > cap {
+        parts.push(format!("and {} more", changes.len() - cap));
     }
     Some(format!("Changed: {}", parts.join(" · ")))
 }
@@ -148,19 +149,19 @@ mod tests {
     #[test]
     fn summary_line_formats_and_caps() {
         let c = |p: &str, a: Option<u32>, r: Option<u32>, s: ChangeStatus| FileChange { path: p.into(), added: a, removed: r, status: s };
-        assert_eq!(summary_line(&[]), None);
+        assert_eq!(summary_line(&[], SUMMARY_CAP), None);
         assert_eq!(
             summary_line(&[
                 c("stats.py", Some(3), Some(1), ChangeStatus::Modified),
                 c("test_stats.py", Some(12), Some(0), ChangeStatus::Added),
                 c("old.txt", Some(0), Some(4), ChangeStatus::Removed),
                 c("logo.png", None, None, ChangeStatus::Modified),
-            ]).unwrap(),
+            ], SUMMARY_CAP).unwrap(),
             "Changed: stats.py (+3 −1) · test_stats.py (+12, new) · old.txt (removed) · logo.png (binary)"
         );
         let many: Vec<FileChange> = (0..8).map(|i| c(&format!("f{i}"), Some(1), Some(0), ChangeStatus::Modified)).collect();
         assert_eq!(
-            summary_line(&many).unwrap(),
+            summary_line(&many, SUMMARY_CAP).unwrap(),
             "Changed: f0 (+1 −0) · f1 (+1 −0) · f2 (+1 −0) · f3 (+1 −0) · f4 (+1 −0) · and 3 more"
         );
     }

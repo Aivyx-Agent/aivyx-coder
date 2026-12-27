@@ -804,7 +804,7 @@ async fn run_main(cli: Cli, headless: bool) -> anyhow::Result<()> {
     // none of which should run just to immediately bail on a flag
     // combination `cli` alone already rules out). Split from the rest of
     // this frontend's own setup below, which genuinely needs `settings`.
-    if cli.mcp_server {
+    let mcp_max_access_level = if cli.mcp_server {
         if cli.plan {
             anyhow::bail!("--mcp-server and --plan cannot be used together");
         }
@@ -814,20 +814,6 @@ async fn run_main(cli: Cli, headless: bool) -> anyhow::Result<()> {
         if cli.resume.is_some() {
             anyhow::bail!("--mcp-server and --resume cannot be used together");
         }
-    }
-
-    let (tui_prompter, tui_permission_rx) = aivyx_tui::permission_channel();
-    let prompter: Arc<dyn PermissionPrompter> = if headless {
-        Arc::new(crate::headless::NoHumanPrompter)
-    } else {
-        Arc::new(tui_prompter)
-    };
-    let mut built = notes_on_build_error(
-        crate::agent_builder::build_agent(&cli, &settings, prompter, pack.as_ref()).await,
-        &settings,
-    )?;
-
-    if cli.mcp_server {
         // Nothing reads the build's events here, and stdout carries the
         // protocol: the notes go to stderr.
         print_config_notes(&settings);
@@ -844,7 +830,25 @@ async fn run_main(cli: Cli, headless: bool) -> anyhow::Result<()> {
             settings.mcp_server.session_ttl_secs,
             settings.mcp_server.max_concurrent_sessions,
         )?;
+        // No session gets the user's own MCP servers, so none is started.
+        settings.mcp.servers.clear();
+        Some(max_access_level)
+    } else {
+        None
+    };
 
+    let (tui_prompter, tui_permission_rx) = aivyx_tui::permission_channel();
+    let prompter: Arc<dyn PermissionPrompter> = if headless {
+        Arc::new(crate::headless::NoHumanPrompter)
+    } else {
+        Arc::new(tui_prompter)
+    };
+    let mut built = notes_on_build_error(
+        crate::agent_builder::build_agent(&cli, &settings, prompter, pack.as_ref()).await,
+        &settings,
+    )?;
+
+    if let Some(max_access_level) = mcp_max_access_level {
         let edit_format = match cli.edit_format.as_deref() {
             Some("native") => aivyx_core::EditFormat::Native,
             Some("prompted") => aivyx_core::EditFormat::Prompted,
@@ -862,6 +866,7 @@ async fn run_main(cli: Cli, headless: bool) -> anyhow::Result<()> {
                 kv_cache_handles: built.kv_cache_handles,
                 base_registry: built.mcp_registry,
                 deny_paths: built.deny_paths,
+                read_only_paths: settings.permissions.resolved_read_only_paths(&built.cwd),
                 cwd: built.cwd,
                 context_tokens: built.context_tokens,
                 edit_format,

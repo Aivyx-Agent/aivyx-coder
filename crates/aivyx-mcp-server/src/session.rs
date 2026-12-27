@@ -19,7 +19,7 @@ use crate::tiers::AccessLevel;
 
 /// Auto-resolves any request from a tool already in this session's own
 /// tier-filtered registry -- belt-and-braces with the registry exclusion
-/// itself (Task 2's `mcp_registry` + `AccessLevel::excluded_tool_names`):
+/// itself (Task 2's `mcp_registry` + `AccessLevel::allows`):
 /// even if the model somehow invents a call to an excluded tool's name,
 /// `ToolExecutor::dispatch` fails with "unknown tool" before this prompter
 /// is ever reached (the tool isn't in the registry at all), and for any
@@ -70,6 +70,8 @@ pub struct SessionConfig {
     /// session's own tier-filtered registry is cloned and excluded from.
     pub base_registry: ToolRegistry,
     pub deny_paths: Vec<std::path::PathBuf>,
+    /// `[permissions] read_only_paths`, resolved.
+    pub read_only_paths: Vec<std::path::PathBuf>,
     pub cwd: std::path::PathBuf,
     pub context_tokens: u32,
     pub edit_format: EditFormat,
@@ -101,12 +103,34 @@ work the caller sees directly.";
 /// Filters `base` down to exactly `level`'s tier -- the one line that
 /// actually enforces tier boundaries. Extracted so it's independently
 /// testable against a realistic registry (see the module tests), not
-/// just provable-in-isolation via `AccessLevel::excluded_tool_names`'s
+/// just provable-in-isolation via `AccessLevel::allows`'s
 /// own tests in `tiers.rs`.
 fn tier_registry(base: &ToolRegistry, level: AccessLevel) -> ToolRegistry {
     let mut registry = base.clone();
-    registry.exclude(&level.excluded_tool_names());
+    let names: Vec<String> = base.definitions().into_iter().map(|d| d.name).collect();
+    let refused: Vec<&str> =
+        names.iter().map(String::as_str).filter(|name| !level.allows(name)).collect();
+    registry.exclude(&refused);
     registry
+}
+
+/// What the session's model is told about its level, in place of the notes
+/// written for a person at the terminal (`Agent::set_unattended_note`).
+fn level_note(level: AccessLevel) -> &'static str {
+    match level {
+        AccessLevel::Plan => "This session is read-only: tools that change files or run commands \
+            are withheld, so never claim to have changed anything. Nobody is there to answer a \
+            question or approve a plan: put all of what you found, or the whole plan, in your \
+            final answer.",
+        AccessLevel::Edit => "Your changes to files inside the project directory are approved \
+            automatically; nobody is there to answer a question. You can't run commands or tests, \
+            or write to git: never claim to have, and say in your final answer what should be run \
+            to check your work.",
+        AccessLevel::Execute => "Your changes to files inside the project directory and your use \
+            of the web are approved automatically; nobody is there to answer a question. You \
+            can't run commands or tests, or write to git: never claim to have, and say in your \
+            final answer what should be run to check your work.",
+    }
 }
 
 /// Builds a fresh, isolated `Agent` for one MCP session at `level` --
@@ -171,7 +195,8 @@ pub async fn build_session_agent(
             config.cwd.clone(),
             false, // no editor-approval integration for this frontend
         )
-        .with_injection_taint(injection_taint.clone()),
+        .with_injection_taint(injection_taint.clone())
+        .with_read_only_paths(config.read_only_paths.clone()),
     );
 
     let mut executor = ToolExecutor::new(registry, Arc::clone(&gate), Arc::clone(&config.confiner));
@@ -233,6 +258,7 @@ pub async fn build_session_agent(
     // this, this session's own `Agent` would keep `Agent::new`'s built-in
     // default instead of the user's own configured `[git] ignore` list.
     agent.set_generated_ignore(config.generated_ignore.clone());
+    agent.set_unattended_note(level_note(level));
     agent
 }
 
@@ -262,19 +288,11 @@ pub async fn build_session_agent(
 /// mutating trust on the next call -- the taint must keep denying
 /// Write/Delete/Move/Command-class calls for the rest of the session, not
 /// just for the remainder of this one call.
-/// The text a `code`/`code_reply` caller gets: what streamed, else the
-/// agent's kept answer (`fallback`), then the `Changed: …` line if any.
-fn compose_result(streamed: String, fallback: Option<String>, changed: Option<String>) -> String {
-    let mut out = if streamed.trim().is_empty() { fallback.unwrap_or(streamed) } else { streamed };
-    if let Some(changed) = changed {
-        if !out.is_empty() {
-            out.push_str("\n\n");
-        }
-        out.push_str(&changed);
-    }
-    out
-}
-
+///
+/// The text is what each round said, a blank line between them, then the
+/// notice if any, then one `Changed: …` line for the whole call. It is
+/// returned for a failed turn too: work done before the failure is still
+/// there.
 pub async fn run_bounded_turn(
     agent: &mut Agent,
     events_rx: &mut mpsc::UnboundedReceiver<AgentEvent>,
@@ -283,14 +301,16 @@ pub async fn run_bounded_turn(
     max_iterations: u32,
     cancellation: CancellationToken,
 ) -> (Result<(), aivyx_core::AgentError>, String) {
-    let mut accumulated = String::new();
-    // The turn-end `Changed: …` summary (an `Info` event), passed on to the
-    // caller, who otherwise can't tell what the session touched.
-    let mut changed: Option<String> = None;
-    let mut take = |event: &AgentEvent| match event {
-        AgentEvent::TextDelta(text) => accumulated.push_str(text),
-        AgentEvent::Info(line) if line.starts_with("Changed: ") => changed = Some(line.clone()),
-        _ => {}
+    // One entry per round trip.
+    let mut said: Vec<String> = Vec::new();
+    let mut round = String::new();
+    // The snapshots before the first and after the last round that changed
+    // files. Every round is a turn to the agent, with its own summary.
+    let mut changed: Option<(String, String)> = None;
+    let take = |event: AgentEvent, round: &mut String| {
+        if let AgentEvent::TextDelta(text) = event {
+            round.push_str(&text);
+        }
     };
     let max_iterations = max_iterations.max(1);
 
@@ -299,13 +319,14 @@ pub async fn run_bounded_turn(
     let mut iterations_used = 0u32;
     while let Some(turn_input) = next_input.take() {
         iterations_used += 1;
+        let marked = agent.undo_ledger().marks.last().cloned();
         result = {
             let run = agent.run_turn(turn_input, cwd, cancellation.clone());
             tokio::pin!(run);
             loop {
                 tokio::select! {
                     r = &mut run => break r,
-                    Some(event) = events_rx.recv() => take(&event),
+                    Some(event) = events_rx.recv() => take(event, &mut round),
                 }
             }
         };
@@ -314,7 +335,15 @@ pub async fn run_bounded_turn(
         // before select! polled the channel again) before deciding
         // whether to continue.
         while let Ok(event) = events_rx.try_recv() {
-            take(&event);
+            take(event, &mut round);
+        }
+        said.push(std::mem::take(&mut round));
+        if let Some(mark) = agent.undo_ledger().marks.last()
+            && marked.as_ref() != Some(mark)
+            && let Some(after) = &mark.after_oid
+        {
+            let first = changed.take().map_or_else(|| mark.before_oid.clone(), |(first, _)| first);
+            changed = Some((first, after.clone()));
         }
         if result.is_ok()
             && agent.last_turn_paused()
@@ -336,12 +365,12 @@ pub async fn run_bounded_turn(
     {
         agent.summarize_progress(&cancellation).await;
         while let Ok(event) = events_rx.try_recv() {
-            take(&event);
+            take(event, &mut round);
         }
     }
-    // A reasoning-only final answer is never streamed as text; the agent
-    // keeps it as the answer (`last_assistant_text`).
-    let mut accumulated = compose_result(accumulated, agent.last_assistant_text(), changed);
+    said.push(round);
+    said.retain(|text| !text.trim().is_empty());
+    let mut accumulated = agent.answer_tail().complete(said.join("\n\n"));
 
     if cancelled {
         accumulated.push_str(
@@ -358,7 +387,15 @@ pub async fn run_bounded_turn(
             "\n\n(session stopped: reached its iteration budget before finishing -- the above is its best-effort partial result.)",
         );
     }
-    (result, accumulated)
+    if let Some((before, after)) = &changed
+        && let Some(line) = agent.change_summary(cwd, before, after).await
+    {
+        if !accumulated.is_empty() {
+            accumulated.push_str("\n\n");
+        }
+        accumulated.push_str(&line);
+    }
+    (result, accumulated.trim_start().to_string())
 }
 
 #[cfg(test)]
@@ -456,6 +493,7 @@ mod tests {
             kv_cache_handles: None,
             base_registry,
             deny_paths: Vec::new(),
+            read_only_paths: Vec::new(),
             cwd: std::env::temp_dir(),
             context_tokens: 8192,
             edit_format: EditFormat::Native,
@@ -621,8 +659,8 @@ mod tests {
             "execute must include write_file"
         );
         assert!(
-            execute_names.contains(&"run_shell".to_string()),
-            "execute must include run_shell"
+            !execute_names.contains(&"run_shell".to_string()),
+            "nobody can approve a command, so none is offered"
         );
     }
 
@@ -722,15 +760,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mcp_execute_session_denies_run_shell_the_same_way_cli_autonomous_mode_does() {
-        // Regression test for the finding that `build_session_agent`
-        // hardcoded `AutonomousMode::new()` (always inactive): with a real,
-        // active `AutonomousMode`, `ConfirmationGate::check`'s autonomous
-        // branch denies any `PermissionTarget::Command` that isn't
-        // pre-approved (this session config passes none), matching
-        // `AUTONOMOUS_HIDDEN_TOOLS`'s effect for the CLI's own `--auto`
-        // mode -- `run_shell` must never auto-resolve to Allow just because
-        // it's in the Execute tier's registry.
+    async fn a_command_the_model_invents_is_not_run() {
         let cwd = unique_temp_dir("run-shell-cwd");
         let mut cfg = config(full_registry());
         cfg.cwd = cwd.clone();
@@ -746,19 +776,16 @@ mod tests {
             result.is_ok(),
             "a denied tool call must not surface as an AgentError"
         );
-        let denied = events.iter().any(|event| {
+        let ran = events.iter().any(|event| {
             matches!(
                 event,
                 AgentEvent::ToolResult(aivyx_types::ToolResult {
-                    output: aivyx_types::ToolOutput::Denied(_),
+                    output: aivyx_types::ToolOutput::Ok(_),
                     ..
                 })
             )
         });
-        assert!(
-            denied,
-            "run_shell must be denied at Execute tier once AutonomousMode is really active, got: {events:?}"
-        );
+        assert!(!ran, "{events:?}");
     }
 
     #[tokio::test]
@@ -910,16 +937,6 @@ mod tests {
         .await;
         assert!(result.is_ok());
         assert!(text.contains("The answer is 42."), "{text:?}");
-    }
-
-    #[test]
-    fn compose_result_adds_the_changed_files_line() {
-        assert_eq!(
-            compose_result("Fixed it.".into(), None, Some("Changed: calc.py (+1 −1)".into())),
-            "Fixed it.\n\nChanged: calc.py (+1 −1)"
-        );
-        assert_eq!(compose_result(String::new(), Some("from thinking".into()), None), "from thinking");
-        assert_eq!(compose_result("streamed".into(), Some("ignored".into()), None), "streamed");
     }
 
     #[tokio::test]

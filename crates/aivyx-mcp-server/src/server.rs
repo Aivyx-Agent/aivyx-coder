@@ -13,7 +13,7 @@ use rmcp::model::{
 };
 use rmcp::{ErrorData as McpError, ServerHandler, ServiceExt, tool, tool_handler, tool_router};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::session::{SessionConfig, build_session_agent, run_bounded_turn};
@@ -41,12 +41,15 @@ struct StoredSession {
 
 /// Bounded, TTL-evicted in-memory session map -- the whole of "cleanup"
 /// for v1 (Global Constraints: no `close_session` tool). `evict_stale`
-/// and `evict_oldest_if_full` are separated from insertion so each is
+/// and `begin` are separated from insertion so each is
 /// independently testable.
 struct SessionMap {
     sessions: HashMap<String, StoredSession>,
     ttl: Duration,
     max_concurrent: usize,
+    /// One permit per session answering a call right now; those are not in
+    /// `sessions`, but count towards `max_concurrent` as well.
+    running: Arc<Semaphore>,
 }
 
 impl SessionMap {
@@ -55,6 +58,7 @@ impl SessionMap {
             sessions: HashMap::new(),
             ttl,
             max_concurrent,
+            running: Arc::new(Semaphore::new(max_concurrent)),
         }
     }
 
@@ -66,21 +70,19 @@ impl SessionMap {
         self.sessions.retain(|_, s| s.last_active.elapsed() < ttl);
     }
 
-    /// If inserting one more session would exceed `max_concurrent`,
-    /// evicts whichever current session has been idle longest. No-op if
-    /// there's already room.
-    fn evict_oldest_if_full(&mut self) {
-        if self.sessions.len() < self.max_concurrent {
-            return;
+    /// Makes room for a call: a permit to hold while its session runs, or
+    /// `None` when as many as allowed already do. Closes the sessions idle
+    /// longest when idle and running ones together would be too many.
+    fn begin(&mut self) -> Option<OwnedSemaphorePermit> {
+        self.evict_stale();
+        let permit = Arc::clone(&self.running).try_acquire_owned().ok()?;
+        let running = self.max_concurrent - self.running.available_permits();
+        while self.sessions.len() + running > self.max_concurrent {
+            let oldest = self.sessions.iter().min_by_key(|(_, s)| s.last_active);
+            let Some(id) = oldest.map(|(id, _)| id.clone()) else { break };
+            self.sessions.remove(&id);
         }
-        if let Some(oldest_id) = self
-            .sessions
-            .iter()
-            .min_by_key(|(_, s)| s.last_active)
-            .map(|(id, _)| id.clone())
-        {
-            self.sessions.remove(&oldest_id);
-        }
+        Some(permit)
     }
 
     fn insert(
@@ -162,6 +164,7 @@ mod session_map_tests {
             kv_cache_handles: None,
             base_registry: ToolRegistry::new(),
             deny_paths: Vec::new(),
+            read_only_paths: Vec::new(),
             cwd: std::env::temp_dir(),
             context_tokens: 8192,
             edit_format: aivyx_core::EditFormat::Native,
@@ -174,21 +177,20 @@ mod session_map_tests {
     }
 
     #[tokio::test]
-    async fn evict_oldest_if_full_removes_the_least_recently_active_session() {
+    async fn running_and_idle_sessions_share_one_limit() {
         let mut map = SessionMap::new(Duration::from_secs(3600), 2);
-        let (a, a_rx) = fake_session().await;
-        map.insert("a".to_string(), a, a_rx);
-        tokio::time::sleep(Duration::from_millis(5)).await;
-        let (b, b_rx) = fake_session().await;
-        map.insert("b".to_string(), b, b_rx);
-
-        map.evict_oldest_if_full(); // len == max_concurrent (2) -- evicts "a" before the 3rd insert
-        let (c, c_rx) = fake_session().await;
-        map.insert("c".to_string(), c, c_rx);
-
-        assert!(map.take("a").is_none(), "a was the oldest, must be evicted");
-        assert!(map.take("b").is_some());
-        assert!(map.take("c").is_some());
+        for id in ["a", "b"] {
+            let (agent, rx) = fake_session().await;
+            map.insert(id.to_string(), agent, rx);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let first = map.begin().expect("room once the oldest idle one is closed");
+        assert_eq!(map.sessions.keys().collect::<Vec<_>>(), ["b"]);
+        let _second = map.begin().expect("room for a second");
+        assert!(map.sessions.is_empty());
+        assert!(map.begin().is_none(), "two are running");
+        drop(first);
+        assert!(map.begin().is_some());
     }
 
     #[tokio::test]
@@ -252,8 +254,9 @@ pub struct CodeParams {
     /// A complete, self-contained description of the task -- the session
     /// starts with no context beyond this text.
     pub task: String,
-    /// "plan" | "edit" | "execute". Rejected if it exceeds this server's
-    /// configured ceiling.
+    /// "plan": read and search only. "edit": also change files. "execute":
+    /// also use the web. Refused above the level this server allows.
+    #[schemars(extend("enum" = ["plan", "edit", "execute"]))]
     pub access_level: String,
 }
 
@@ -282,9 +285,26 @@ fn caller_error(detail: impl Into<String>) -> McpError {
 
 /// A turn that failed (e.g. the model server is down) is a tool result
 /// marked as an error, so the calling model sees why, rather than a
-/// protocol error.
-fn turn_failed(error: impl std::fmt::Display) -> CallToolResult {
-    CallToolResult::error(vec![ContentBlock::text(format!("the session's turn failed: {error}"))])
+/// protocol error. `done` is what the session said and changed before;
+/// `session` is there to carry on with.
+fn turn_failed(error: impl std::fmt::Display, done: &str, session: Option<&str>) -> CallToolResult {
+    let mut text = format!("the session's turn failed: {error}");
+    if !done.is_empty() {
+        text.push_str(&format!("\n\nBefore that:\n{done}"));
+    }
+    if let Some(id) = session {
+        text.push_str(&format!("\n\nTo carry on, call code_reply with session_id {id}"));
+    }
+    CallToolResult::error(vec![ContentBlock::text(text)])
+}
+
+/// `value`, unless it is blank: a blank message would only make the model
+/// guess.
+fn not_blank(value: String, name: &str) -> Result<String, McpError> {
+    if value.trim().is_empty() {
+        return Err(caller_error(format!("{name} is empty")));
+    }
+    Ok(value)
 }
 
 #[derive(Clone)]
@@ -313,8 +333,8 @@ impl AivyxCoderMcpServer {
 
     #[tool(
         description = "Delegate a bounded coding task to aivyx-coder. access_level is \
-        \"plan\" (read-only), \"edit\" (file writes, no shell), or \"execute\" (full tool \
-        access, still sandboxed) -- rejected if it exceeds this server's configured ceiling. \
+        \"plan\" (read and search), \"edit\" (also change files), or \"execute\" (also use the \
+        web); no level runs commands or tests, so check the work yourself. \
         Returns a session_id for use with code_reply, plus the session's final answer."
     )]
     async fn code(
@@ -325,40 +345,47 @@ impl AivyxCoderMcpServer {
         let level = AccessLevel::parse(&params.access_level).map_err(caller_error)?;
         if !level.at_most(&self.max_access_level) {
             return Err(caller_error(format!(
-                "access_level {:?} exceeds this server's configured ceiling",
-                params.access_level
+                "access_level {:?} is above this server's configured ceiling, {:?}",
+                params.access_level,
+                self.max_access_level.as_str()
             )));
         }
+        let task = not_blank(params.task, "task")?;
+        let Some(permit) = self.sessions.lock().await.begin() else {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                "{} sessions are already running, the most this server allows; try again when \
+                 one has answered",
+                self.sessions.lock().await.max_concurrent
+            ))]));
+        };
 
         let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut agent = build_session_agent(&self.session_config, level, events_tx).await;
         let (result, text) = run_bounded_turn(
             &mut agent,
             &mut events_rx,
-            params.task,
+            task,
             &self.session_config.cwd,
             self.max_iterations,
-            cancellation,
+            cancellation.clone(),
         )
         .await;
-        // Intentional asymmetry with code_reply below: a turn failure here
-        // discards `agent` (and any partial `text`) entirely -- no
-        // session_id has been minted yet, so there is no session identity
-        // to preserve. A transient backend failure on a brand-new session
-        // loses everything and the caller must retry `code` from scratch.
-        // code_reply's own turn failure, by contrast, still put_backs the
-        // session (see below) because by then a real session_id already
-        // exists for the caller to retry against.
-        if let Err(e) = result {
-            return Ok(turn_failed(e));
-        }
-
+        // Kept unless nobody could use it: the answer to a cancelled call,
+        // and the id in it, never reach the client, and a session that
+        // failed before it did anything is no better than a new one (many
+        // of those would push out sessions still in use).
+        let keep = !cancellation.is_cancelled() && (result.is_ok() || !text.is_empty());
         let session_id = uuid::Uuid::new_v4().to_string();
         {
             let mut sessions = self.sessions.lock().await;
-            sessions.evict_stale();
-            sessions.evict_oldest_if_full();
-            sessions.insert(session_id.clone(), agent, events_rx);
+            if keep {
+                sessions.insert(session_id.clone(), agent, events_rx);
+            }
+            // Idle from here on; counted once at every moment.
+            drop(permit);
+        }
+        if let Err(e) = result {
+            return Ok(turn_failed(e, &text, keep.then_some(session_id.as_str())));
         }
 
         let content = ContentBlock::json(CodeOutcome {
@@ -378,16 +405,19 @@ impl AivyxCoderMcpServer {
         Parameters(params): Parameters<CodeReplyParams>,
         cancellation: CancellationToken,
     ) -> Result<CallToolResult, McpError> {
-        let mut session = {
+        let message = not_blank(params.message, "message")?;
+        let (mut session, permit) = {
             let mut sessions = self.sessions.lock().await;
             sessions.evict_stale();
-            sessions.take(&params.session_id).ok_or_else(|| {
+            let session = sessions.take(&params.session_id).ok_or_else(|| {
                 caller_error(format!(
-                    "no session {:?} -- it may have expired (idle past the configured TTL) or \
-                     is already processing another request",
+                    "no session {:?} -- it was idle too long, was closed to make room for a \
+                     newer one, or is answering another message right now",
                     params.session_id
                 ))
-            })?
+            })?;
+            // It was idle, so it has its place among the running ones.
+            (session, sessions.begin())
         }; // lock released here -- the turn below runs with no lock held
 
         // Reuses the SAME events_rx `code` first created (stored alongside
@@ -398,27 +428,23 @@ impl AivyxCoderMcpServer {
         let (result, text) = run_bounded_turn(
             &mut session.agent,
             &mut session.events_rx,
-            params.message,
+            message,
             &self.session_config.cwd,
             self.max_iterations,
             cancellation,
         )
         .await;
 
-        // Unlike code above, this session is put back regardless of the
-        // turn's outcome -- session_id already exists and was handed to
-        // the caller by a prior code/code_reply call, so a transient
-        // backend failure here should leave that identity retryable
-        // rather than silently deleting the conversation. See the
-        // matching comment on code's own turn-error path for the
-        // reasoning on why that path behaves differently.
+        // Put back whatever the outcome: the caller has the id, and a model
+        // server that failed once may be back.
         {
             let mut sessions = self.sessions.lock().await;
             sessions.put_back(params.session_id.clone(), session);
+            drop(permit);
         }
 
         if let Err(e) = result {
-            return Ok(turn_failed(e));
+            return Ok(turn_failed(e, &text, Some(&params.session_id)));
         }
         let content = ContentBlock::json(CodeOutcome {
             session_id: params.session_id,
@@ -451,7 +477,11 @@ impl ServerHandler for AivyxCoderMcpServer {
                 "aivyx-coder",
                 env!("CARGO_PKG_VERSION"),
             ))
-            .with_instructions("Delegate bounded coding tasks to aivyx-coder via code/code_reply.")
+            .with_instructions(format!(
+                "Delegate bounded coding tasks to aivyx-coder via code/code_reply. The highest \
+                 access_level allowed here is {:?}.",
+                self.max_access_level.as_str()
+            ))
     }
 }
 
@@ -520,6 +550,7 @@ mod tests {
             kv_cache_handles: None,
             base_registry: ToolRegistry::new(),
             deny_paths: Vec::new(),
+            read_only_paths: Vec::new(),
             cwd: std::env::temp_dir(),
             context_tokens: 8192,
             edit_format: aivyx_core::EditFormat::Native,
@@ -617,5 +648,15 @@ mod tests {
             .await;
         let err = outcome.expect_err("an unknown session is the caller's mistake");
         assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS, "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_code_call_leaves_no_session_behind() {
+        let server = server_with_ceiling(AccessLevel::Plan);
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let params = CodeParams { task: "start".into(), access_level: "plan".into() };
+        server.code(Parameters(params), cancelled).await.unwrap();
+        assert!(server.sessions.lock().await.sessions.is_empty());
     }
 }

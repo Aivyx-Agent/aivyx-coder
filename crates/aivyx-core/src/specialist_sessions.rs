@@ -537,17 +537,8 @@ async fn run_bounded_exchange(
     match result {
         Err(err) => ToolOutput::Error(format!("specialist turn failed: {err}")),
         Ok(()) => {
-            let mut text = drained;
-            if text.trim().is_empty()
-                && let Some(fallback) = agent.last_assistant_text()
-            {
-                // `accumulated` is TextDelta-only -- a reasoning-only final
-                // reply never produces one, even though `agent`'s own
-                // history does have an answer (see `delegate.rs`'s
-                // identical fallback and `Agent::last_assistant_text`'s
-                // doc comment).
-                text = fallback;
-            }
+            // `accumulated` has no reply that was only reasoning.
+            let mut text = agent.answer_tail().complete(drained);
             if injection_hit {
                 text.push_str(INJECTION_CUTOFF_NOTICE);
             } else if ctx.cancellation.is_cancelled() {

@@ -179,6 +179,28 @@ pub const AUTONOMOUS_HIDDEN_TOOLS: &[&str] = &[
     "repl_stop",
 ];
 
+/// See `Agent::answer_tail`.
+pub struct AnswerTail {
+    last: Option<String>,
+    unstreamed: bool,
+}
+
+impl AnswerTail {
+    /// `streamed` with a final reply that was only reasoning added: that
+    /// never streams a `TextDelta`, also when earlier rounds did.
+    pub fn complete(self, mut streamed: String) -> String {
+        match self.last {
+            Some(last) if streamed.trim().is_empty() => last,
+            Some(last) if self.unstreamed => {
+                streamed.push_str("\n\n");
+                streamed.push_str(&last);
+                streamed
+            }
+            _ => streamed,
+        }
+    }
+}
+
 /// Appended to the system prompt while autonomous mode is active.
 const AUTONOMOUS_PROMPT: &str = "You are running unattended (autonomous mode): no human will \
 approve your actions. Edits inside the project directory are automatically approved — do not \
@@ -378,6 +400,11 @@ pub struct Agent {
     /// `last_turn_paused` is set either way, and the injection pause is
     /// always emitted.
     announce_cap_pause: bool,
+    /// The latest reply was only reasoning, kept in history as the answer
+    /// but never streamed as text (`answer_tail`).
+    answered_in_thinking: bool,
+    /// `set_unattended_note`.
+    unattended_note: Option<String>,
     /// The autonomous run's goal (`set_autonomous_goal`), restated in the
     /// system prompt once compaction has dropped the turn that carried it —
     /// an unattended run has no user to ask to restate it.
@@ -660,6 +687,8 @@ impl Agent {
             last_turn_paused: false,
             summarize_on_pause: false,
             announce_cap_pause: true,
+            answered_in_thinking: false,
+            unattended_note: None,
             autonomous_goal: None,
             budget_too_small_reported: false,
             dropped_requests: Vec::new(),
@@ -764,6 +793,13 @@ impl Agent {
             .find(|m| m.role == Role::Assistant)?
             .text_content();
         if text.is_empty() { None } else { Some(text) }
+    }
+
+    /// What a caller that collected the turn's `TextDelta`s still needs for
+    /// the whole answer. Taken from the agent, so the text can be completed
+    /// after it is gone.
+    pub fn answer_tail(&self) -> AnswerTail {
+        AnswerTail { last: self.last_assistant_text(), unstreamed: self.answered_in_thinking }
     }
 
     /// Returns a clone of this agent's shared `InjectionTaint` handle — a
@@ -1297,6 +1333,14 @@ impl Agent {
     /// See the `announce_cap_pause` field.
     pub fn set_announce_cap_pause(&mut self, enabled: bool) {
         self.announce_cap_pause = enabled;
+    }
+
+    /// What to tell the model about its mode in place of the plan-mode and
+    /// autonomous-mode notes. Those speak of a user who approves the plan and
+    /// of automatic verification; a session another program drives has
+    /// neither.
+    pub fn set_unattended_note(&mut self, note: impl Into<String>) {
+        self.unattended_note = Some(note.into());
     }
 
     /// Tags this agent's main-loop calls as `task` (e.g. a specialist's
@@ -2208,7 +2252,7 @@ impl Agent {
         }
         if self.plan_mode.active() {
             system.push_str("\n\n");
-            system.push_str(PLAN_MODE_PROMPT);
+            system.push_str(self.unattended_note.as_deref().unwrap_or(PLAN_MODE_PROMPT));
         } else if self.edit_format == EditFormat::Prompted {
             // Not taught during plan mode — the plan note already forbids
             // modifications, and teaching an edit syntax at the same time
@@ -2244,9 +2288,18 @@ impl Agent {
             system.push_str("\n\n");
             system.push_str(&line);
         }
-        if self.autonomous_mode.active() {
-            system.push_str("\n\n");
-            system.push_str(AUTONOMOUS_PROMPT);
+        match &self.unattended_note {
+            // Said above.
+            Some(_) if self.plan_mode.active() => {}
+            Some(note) => {
+                system.push_str("\n\n");
+                system.push_str(note);
+            }
+            None if self.autonomous_mode.active() => {
+                system.push_str("\n\n");
+                system.push_str(AUTONOMOUS_PROMPT);
+            }
+            None => {}
         }
         if let Some(text) = &self.agents_files_text {
             system.push_str("\n\n");
@@ -2937,6 +2990,7 @@ impl Agent {
             self.emit(AgentEvent::TurnComplete);
             return Ok(());
         }
+        self.answered_in_thinking = false;
         let turn_before = self.undo_snapshot("turn-start").await;
         let turn_preview = crate::undo::text_preview(&user_input);
         if self.first_user_text.is_none() {
@@ -3028,9 +3082,16 @@ impl Agent {
         let Some(changes) = self.changes_between(cwd, before_oid, after_oid).await else {
             return;
         };
-        if let Some(line) = crate::changes::summary_line(&changes) {
+        if let Some(line) = crate::changes::summary_line(&changes, crate::changes::SUMMARY_CAP) {
             self.info(line);
         }
+    }
+
+    /// The `Changed: …` line between two snapshots of `undo_ledger`, for a
+    /// caller that runs several turns and reports them as one. Names up to
+    /// 50 files: its reader is a program.
+    pub async fn change_summary(&self, cwd: &Path, before_oid: &str, after_oid: &str) -> Option<String> {
+        crate::changes::summary_line(&self.changes_between(cwd, before_oid, after_oid).await?, 50)
     }
 
     /// The files that differ between two snapshot commits, leaving out
@@ -3817,12 +3878,14 @@ impl Agent {
             // turn actually ends emit a pending notice. The history push
             // just below stays unconditional either way.
             let mut empty_response_notice: Option<&'static str> = None;
+            self.answered_in_thinking = false;
             if assistant_content.is_empty() {
                 let reasoning_trimmed = reasoning_text.trim();
                 if reasoning_trimmed.is_empty() {
                     empty_response_notice = Some("The model ended its turn without replying.");
                 } else {
                     assistant_content.push(ContentBlock::Text(reasoning_trimmed.to_string()));
+                    self.answered_in_thinking = true;
                     empty_response_notice =
                         Some("(The model replied only in its thinking.)");
                 }

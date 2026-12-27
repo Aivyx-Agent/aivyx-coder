@@ -272,8 +272,8 @@ pub struct McpServerSettings {
     /// An idle MCP session (no `code_reply` call) is evicted after this
     /// long.
     pub session_ttl_secs: u64,
-    /// Bounded in-memory session map; the oldest idle session is evicted
-    /// if a new session would exceed this.
+    /// Sessions kept at once, running and idle together. A new one closes
+    /// the session idle longest; when all are running it is refused.
     pub max_concurrent_sessions: u32,
     /// A single `code` or `code_reply` call's own round-trip budget —
     /// mirrors `[sub_agent].max_iterations`'s shape exactly (an outer
