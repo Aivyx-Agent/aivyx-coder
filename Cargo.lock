@@ -110,7 +110,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-acp"
-version = "2.7.0"
+version = "2.7.1"
 dependencies = [
  "agent-client-protocol",
  "aivyx-core",
@@ -136,7 +136,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-coder"
-version = "2.7.0"
+version = "2.7.1"
 dependencies = [
  "agent-client-protocol",
  "aivyx-acp",
@@ -192,7 +192,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-config"
-version = "2.7.0"
+version = "2.7.1"
 dependencies = [
  "aivyx-models",
  "aivyx-route",
@@ -222,7 +222,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-core"
-version = "2.7.0"
+version = "2.7.1"
 dependencies = [
  "aivyx-fieldnotes",
  "aivyx-kvcache",
@@ -297,7 +297,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-llm"
-version = "2.7.0"
+version = "2.7.1"
 dependencies = [
  "aivyx-modelserver",
  "aivyx-route",
@@ -318,7 +318,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-mcp-server"
-version = "2.7.0"
+version = "2.7.1"
 dependencies = [
  "aivyx-core",
  "aivyx-kvcache",
@@ -421,7 +421,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-repomap"
-version = "2.7.0"
+version = "2.7.1"
 dependencies = [
  "globset",
  "ignore",
@@ -451,7 +451,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-sandbox"
-version = "2.7.0"
+version = "2.7.1"
 dependencies = [
  "aivyx-confine",
  "aivyx-injection-guard",
@@ -494,7 +494,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-team"
-version = "2.7.0"
+version = "2.7.1"
 dependencies = [
  "serde",
  "thiserror 2.0.18",
@@ -503,7 +503,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-tools"
-version = "2.7.0"
+version = "2.7.1"
 dependencies = [
  "aivyx-checkpoint",
  "aivyx-fieldnotes",
@@ -544,7 +544,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-tui"
-version = "2.7.0"
+version = "2.7.1"
 dependencies = [
  "aivyx-core",
  "aivyx-line",
@@ -566,7 +566,7 @@ dependencies = [
 
 [[package]]
 name = "aivyx-types"
-version = "2.7.0"
+version = "2.7.1"
 dependencies = [
  "serde",
  "serde_json",
