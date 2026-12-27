@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2.6.1] - 2026-12-27
+
 ### Security
 
 - `read_file`, which asks nobody, could read `~/.git-credentials`, OS keyrings, password stores, browser, mail and messenger profiles, and several token files. They are denied by default now, as they already were to commands; so are more kinds of key file (`id_ecdsa`, `*.p12`, `*.kdbx` and others).
