@@ -105,6 +105,8 @@ provider-mistral-rs-metal = ["aivyx-llm/provider-mistral-rs-metal"]
 provider-mistral-rs-accelerate = ["aivyx-llm/provider-mistral-rs-accelerate"]
 
 [dev-dependencies]
+# Writes the configuration and tools pages of the manual (reference_pages.rs).
+aivyx-refdoc = { workspace = true }
 agent-client-protocol = "2.0.0"
 tempfile = "3.27.0"
 # Asserts which endpoint receives `[backend] api_key` (routing.rs tests).

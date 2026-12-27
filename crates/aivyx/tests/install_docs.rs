@@ -58,3 +58,86 @@ fn the_registry_entry_points_into_the_archives_cargo_dist_builds() {
         );
     }
 }
+
+/// The rules of the registry's `agent.schema.json` (read 2026-09-21) for an
+/// entry that ships binaries and has no preview channel. `Err` says what the
+/// registry would refuse.
+fn registry_accepts(entry: &serde_json::Value) -> Result<(), String> {
+    let text = |v: &serde_json::Value, key: &str| -> Result<String, String> {
+        v[key].as_str().map(String::from).ok_or(format!("`{key}` is missing or not text"))
+    };
+    let only = |v: &serde_json::Value, what: &str, allowed: &[&str]| -> Result<(), String> {
+        let fields = v.as_object().filter(|o| !o.is_empty()).ok_or(format!("`{what}` is empty or no object"))?;
+        match fields.keys().find(|k| !allowed.contains(&k.as_str())) {
+            Some(key) => Err(format!("`{what}` can't have `{key}`")),
+            None => Ok(()),
+        }
+    };
+    text(entry, "name")?;
+    text(entry, "description")?;
+    text(entry, "license_url")?;
+    let id = text(entry, "id")?;
+    if !id.starts_with(|c: char| c.is_ascii_lowercase())
+        || !id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
+        return Err(format!("id `{id}`"));
+    }
+    let version = text(entry, "version")?;
+    let parts: Vec<_> = version.split('.').collect();
+    if parts.len() != 3 || !parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())) {
+        return Err(format!("version `{version}`"));
+    }
+    if entry.get("icon").is_some() {
+        return Err("`icon`: the registry sets it from icon.svg".into());
+    }
+    only(&entry["distribution"], "distribution", &["binary", "npx", "uvx"])?;
+    let platforms = [
+        "darwin-aarch64",
+        "darwin-x86_64",
+        "linux-aarch64",
+        "linux-x86_64",
+        "windows-aarch64",
+        "windows-x86_64",
+    ];
+    let binary = &entry["distribution"]["binary"];
+    only(binary, "binary", &platforms)?;
+    for (platform, target) in binary.as_object().into_iter().flatten() {
+        only(target, platform, &["archive", "sha256", "cmd", "args", "env"])?;
+        text(target, "cmd")?;
+        // An entry that names a "latest" archive changes under its checksum.
+        if text(target, "archive")?.contains("/latest/") {
+            return Err(format!("{platform}: the archive is a \"latest\" link"));
+        }
+        let sum = text(target, "sha256")?;
+        if sum.len() != 64 || !sum.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(format!("{platform}: sha256 `{sum}`"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_registry_accepts_the_entry() {
+    let entry: serde_json::Value =
+        serde_json::from_str(&read("docs/registry-submission/aivyx-coder/agent.json")).unwrap();
+    assert_eq!(registry_accepts(&entry), Ok(()));
+
+    let linux = "/distribution/binary/linux-x86_64";
+    for (at, wrong) in [
+        ("/id", serde_json::json!("Aivyx")),
+        ("/version", serde_json::json!("v2.6")),
+        ("/license_url", serde_json::Value::Null),
+        ("/distribution", serde_json::json!({})),
+        ("/distribution/binary", serde_json::json!({ "linux": {} })),
+        (&format!("{linux}/archive"), serde_json::json!("https://x/releases/latest/download/a.tar.gz")),
+        (&format!("{linux}/sha256"), serde_json::json!("abc")),
+        (linux, serde_json::json!({ "archive": "a", "cmd": "b", "extra": 1 })),
+    ] {
+        let mut entry = entry.clone();
+        *entry.pointer_mut(at).expect(at) = wrong;
+        assert!(registry_accepts(&entry).is_err(), "{at} went through");
+    }
+    let mut entry = entry;
+    entry["icon"] = "icon.svg".into();
+    assert!(registry_accepts(&entry).is_err(), "an icon went through");
+}

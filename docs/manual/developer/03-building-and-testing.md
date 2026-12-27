@@ -53,17 +53,19 @@ command-line flag has no section in
 `aivyx-core` if a slash command has none in
 [`reference/02-slash-commands.md`](../reference/02-slash-commands.md).
 
-Two reference pages are generated — re-run after changing the config schema
-or a tool, and commit the result:
+Two reference pages, [Configuration](../reference/03-configuration.md) and
+[Tools](../reference/04-tools.md), are generated from the code, and a test
+fails when one is out of date. After changing the config schema or a tool,
+write them again and commit the result:
 
 ```sh
-python3 scripts/gen-config-reference.py > docs/manual/reference/03-configuration.md
-python3 scripts/gen-tools-reference.py  > docs/manual/reference/04-tools.md
+UPDATE_REFERENCE_PAGES=1 cargo test -p aivyx-coder --test reference_pages
 ```
 
-Both scripts stop with an error when something new isn't covered (a config
+It stops with an error when something new isn't covered (a config
 section without an intro, a key without a meaning, a tool without a group
-or a known `ActionKind`), so the fix is usually a line in the script.
+or a known `ActionKind`), so the fix is usually a line in
+`docs/reference-pages/`.
 
 ## Debugging a model
 

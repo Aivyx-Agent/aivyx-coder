@@ -37,9 +37,9 @@ cargo test -p aivyx-core
 cargo test -p aivyx-core some_test_name
 
 # Regenerate the manual's generated reference pages after changing the
-# config schema or a tool (the scripts fail on anything uncovered)
-python3 scripts/gen-config-reference.py > docs/manual/reference/03-configuration.md
-python3 scripts/gen-tools-reference.py  > docs/manual/reference/04-tools.md
+# config schema or a tool. Without the variable the test fails when a page
+# is out of date; anything uncovered is a line in docs/reference-pages/
+UPDATE_REFERENCE_PAGES=1 cargo test -p aivyx-coder --test reference_pages
 ```
 
 Tests fail if a CLI flag or slash command has no section in

@@ -1,0 +1,135 @@
+# The hand-written parts of the tools reference. The rest comes from the code's
+# `impl Tool for` blocks. How to rewrite the page is in the test,
+# `reference_pages.rs`: a page that is out of date fails it.
+
+preamble = '''
+# Tools
+
+Every tool aivyx-coder can give the model, with the description the model
+itself reads. Generated from the code by `aivyx-refdoc` —
+edit the tool, not this page.
+
+**Asks first?** Reading, searching and fetching from the web don't ask.
+Anything that writes, deletes, moves or runs something, calls an MCP
+server, or saves memory asks you (`y` once, `a` always for that exact file,
+command or topic, `n` no) — unless you pre-approved it. In plan mode the
+tools that change things are hidden from the model and refused if it tries.
+Files on your deny list are refused outright. Delegated sub-agents and
+specialists ask for their own actions the same way. See the
+[security model](05-security-model.md).
+'''
+# Test doubles and fixtures, never registered.
+ignored_tools = [
+    'cancel_tool',
+    'counting_read_tool',
+    'counting_tool',
+    'fake_network_tool',
+    'injection_echo_tool',
+    'sneaky_write',
+]
+
+# How the gate treats each ActionKind (aivyx-sandbox/src/lib.rs).
+[asks]
+Read = 'no'
+Internal = 'no'
+Network = 'no'
+Interact = 'no'
+Write = 'yes'
+Delete = 'yes'
+Execute = 'yes'
+Move = 'yes'
+McpTool = 'yes'
+Memory = 'yes'
+PersistentMemory = 'yes'
+
+# Tools whose permission request is built outside their impl block.
+[asks_overrides]
+spawn_specialist = 'no'
+query_specialist = 'no'
+close_specialist = 'no'
+go_to_definition = 'once'
+find_references = 'once'
+
+# Descriptions that are constants of aivyx-fieldnotes: keep in step with it.
+[descriptions]
+field_notes_read = 'Read the operator-approved field notes (facts such as addresses, users and paths) for one target listed under Field notes in your instructions.'
+field_notes_propose = 'Propose a fact about a target for the operator to approve. Give the value exactly as a tool output in this session showed it. It is not a fact until the operator approves it.'
+
+[[group]]
+title = 'Files'
+intro = 'Read, write and change files in the project.'
+tools = ['read_file', 'write_file', 'edit_file', 'patch_file', 'move_file', 'delete_file']
+
+[[group]]
+title = 'Search'
+intro = 'Find things in the project.'
+tools = ['grep', 'glob']
+
+[[group]]
+title = 'Commands'
+intro = 'Run programs. `run_command` only runs commands you listed in `[[permissions.allowed_commands]]`; `run_shell` runs anything, and always asks.'
+tools = ['run_command', 'run_shell']
+
+[[group]]
+title = 'Interactive processes'
+intro = 'Drive a long-running program such as a REPL or debugger (`[repl]`).'
+tools = ['repl_start', 'repl_send', 'repl_stop']
+
+[[group]]
+title = 'Git'
+intro = 'Reading history is free; writing asks.'
+tools = ['git_read', 'git_commit', 'git_branch', 'git_push', 'git_pr']
+
+[[group]]
+title = 'Planning'
+intro = "The model's own task list, shown in the TUI."
+tools = ['set_tasks']
+
+[[group]]
+title = 'Web'
+intro = 'Only when `[web] enabled = true`. Inference stays local; these reach the network.'
+tools = ['web_fetch', 'web_search']
+
+[[group]]
+title = 'Language server'
+intro = 'Uses rust-analyzer (`[lsp]`). The first call in a session asks before starting it: rust-analyzer builds the project, running its build scripts and proc macros. Plan mode never starts it; `--auto` only if `rust-analyzer` is in `[[permissions.allowed_commands]]`.'
+tools = ['go_to_definition', 'find_references']
+
+[[group]]
+title = 'Memory and learning'
+intro = 'See [Memory and learning](../guide/07-memory-and-learning.md).'
+tools = ['memory_read', 'memory_write', 'memory_forget', 'remember_preference', 'load_skill']
+
+[[group]]
+title = 'Field notes'
+intro = 'Only when `[[field_notes.projects]]` grants this directory targets. The model reads the operator-approved facts and can only propose new ones; you approve them.'
+tools = ['field_notes_read', 'field_notes_propose']
+
+[[group]]
+title = 'Playbooks'
+intro = "The operator's playbooks in `~/.config/aivyx-coder/playbooks`: fixed, checked sequences of tool calls. A run asks once, showing the whole plan; each step still goes through the deny list, plan mode, `--auto`'s rules and the sandbox. Main session only."
+tools = ['playbook_list', 'playbook_run']
+
+[[group]]
+title = 'Delegation and teams'
+intro = 'Sub-agents and specialist teams. See [Specialist teams](../guide/11-specialist-teams.md).'
+tools = [
+    'delegate_task',
+    'delegate_to_specialist',
+    'spawn_specialist',
+    'query_specialist',
+    'close_specialist',
+    'decompose_task',
+    'verify_output',
+    'synthesize_results',
+]
+
+[[group]]
+title = 'MCP servers'
+intro = "Your `[[mcp.servers]]`' resources and prompts. Their own tools appear as `mcp__<server>__<tool>`. See [MCP](../guide/13-mcp.md)."
+tools = ['list_mcp_resources', 'read_mcp_resource', 'list_mcp_prompts', 'get_mcp_prompt']
+
+[[group]]
+title = 'Images'
+intro = '`generate_svg` uses your own model and returns the SVG (save it with `write_file`). `generate_image` and `upscale_image` need `[vision] enabled = true`, save under `assets/generated/`, and ask once for that folder per session.'
+tools = ['generate_svg', 'generate_image', 'upscale_image', 'generate_3d']

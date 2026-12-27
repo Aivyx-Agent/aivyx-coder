@@ -1,0 +1,140 @@
+# The hand-written parts of the configuration reference. The rest comes from the
+# config structs and the example file. How to rewrite the page is in the test,
+# `reference_pages.rs`: a page that is out of date fails it.
+
+root_struct = 'Settings'
+example = 'docs/manual/reference/config-example.toml'
+# Shared crates whose types appear in the config.
+extra_crates = ['aivyx-route']
+preamble = '''
+# Configuration reference
+
+Every section and key `config.toml` accepts. This page is generated from
+the config structs in `crates/aivyx-config` by
+`aivyx-refdoc` — edit the code or `docs/reference-pages/config.toml`, not this
+page. A commented example is in [`config-example.toml`](config-example.toml);
+the **Example** column below comes from it.
+
+## Where the config lives
+
+`~/.config/aivyx-coder/config.toml` on Linux (`$XDG_CONFIG_HOME` is
+honoured), `~/Library/Application Support/aivyx-coder/config.toml` on macOS.
+`aivyx-coder --setup` writes it, with `0600` permissions since it may hold
+an `api_key`; on a first run without it, defaults are written. Every
+section is optional. For one session, `--base-url`, `--model` and
+`--edit-format` override the file — see the [command line](01-command-line.md).
+
+A key this version does not know is reported at startup (on stderr and in
+`aivyx.log`), once per key, with the nearest known key if there is one; the
+file still loads and the key is ignored.
+
+## Reading the tables
+
+- **Type**: `string`, `integer`, `number`, `bool`, `path`, a list, or the
+  allowed words (`` `a` | `b` ``).
+- `[[name]]` is an array of tables: repeat the block once per entry.
+- `<name>` in a heading is a name you choose.
+'''
+
+[[group]]
+title = 'The model'
+sections = ['backend', 'broker', 'kvcache', 'routing']
+
+[[group]]
+title = 'Safety'
+sections = ['permissions', 'sandbox', 'git']
+
+[[group]]
+title = 'Context the model gets'
+sections = ['repo_map', 'agents_file', 'editor_context', 'skills', 'field_notes', 'pack']
+
+[[group]]
+title = 'Ways of working'
+sections = ['verification', 'autonomous', 'architect', 'council', 'sub_agent', 'team']
+
+[[group]]
+title = 'Tools'
+sections = ['web', 'lsp', 'repl', 'vision', 'mcp', 'persona']
+
+[[group]]
+title = 'How it looks'
+sections = ['ui']
+
+[[group]]
+title = 'Running inside other tools'
+sections = ['mcp_server', 'editor_approval']
+
+# What each section is for.
+[intros]
+backend = 'The local model server and model aivyx-coder talks to. `aivyx-coder --setup` writes this for you. See [Install and first run](../guide/02-install-and-first-run.md) and [Local model servers](../guide/09-local-model-servers.md).'
+broker = 'A running aivyx-broker, which shares one llama.cpp server between local processes (this one and Aivyx PA, say). Spelled as in Aivyx PA. Before 1.0 this was `[backend] broker_base_url` and `[vision] broker_url`; both are still read, with a warning. See [Local model servers](../guide/09-local-model-servers.md).'
+kvcache = 'KV-cache persistence for `[backend] kind = "llama_server"`. Spelled as in Aivyx PA. Before 1.0 these were `[backend] kvcache_store_path` and `kvcache_max_bytes`; both are still read, with a warning. See [Local model servers](../guide/09-local-model-servers.md).'
+routing = 'Per-call model routing across several local models. Off by default. See [Models and routing](../guide/08-models-and-routing.md).'
+permissions = 'What the model may touch and run: the deny list, pre-approved commands, and per-turn limits. See the [security model](05-security-model.md).'
+sandbox = 'Kernel confinement (Landlock + seccomp) for the commands the model runs, and its opt-outs. See the [security model](05-security-model.md).'
+git = 'Worktree checkpoints (what `/undo` uses) and the generated-file ignore list. See [Undo, diff, commit and test](../guide/05-undo-diff-commit-test.md).'
+repo_map = "The token-budgeted map of the repository's symbols added to every turn."
+agents_file = 'Project and personal instructions (`AGENTS.md`) loaded into every turn. See [Memory and learning](../guide/07-memory-and-learning.md).'
+editor_context = "Your editor's open file, cursor and selection, read from a small JSON file. See [Editor integration](../guide/12-editor-integration.md)."
+field_notes = 'Which field-notes targets (operator-approved facts about hosts, services and the like) each project directory may see. A session sees the targets of every `[[field_notes.projects]]` entry whose `path` is its working directory or an ancestor of it; with no matching entry it sees none.'
+skills = 'The shared library of `SKILL.md` capability packages the model can load. Aivyx PA spells this section `[skill_defaults]`; its own `[skills]` is something else (skills the agent learns).'
+pack = 'Config packs: whose signed packs `aivyx-coder pack install` accepts. See [Packs](../guide/16-packs.md).'
+verification = 'Check the work after edits by running a test command before a turn may end. See [Undo, diff, commit and test](../guide/05-undo-diff-commit-test.md).'
+autonomous = 'Limits for `--auto` runs. See [Autonomous and advanced modes](../guide/10-autonomous-and-advanced-modes.md).'
+architect = 'The model that plans for `/architect <task>`.'
+council = 'The models `/council` consults, and the chairman that sums up.'
+sub_agent = 'Limits for `delegate_task`, which hands a sub-task to a fresh agent.'
+team = 'Specialist teams (`delegate_to_specialist`). Off by default. See [Specialist teams](../guide/11-specialist-teams.md).'
+web = 'The `web_fetch` and `web_search` tools. Inference stays local; these reach the network.'
+lsp = 'Language-server tools (`go_to_definition`, `find_references`).'
+repl = 'Interactive processes the model can drive (`repl_start`, `repl_send`, `repl_stop`).'
+vision = 'The `generate_image`, `upscale_image` and `generate_3d` tools, which need `mold serve` and aivyx-broker running (`generate_svg` needs neither and is always there). Not the `vision` model capability in `[routing]`. See [Image generation](../guide/09-local-model-servers.md#image-generation-vision).'
+mcp = 'MCP servers whose tools the model can use, one `[[mcp.servers]]` block each. See [MCP](../guide/13-mcp.md).'
+persona = "Whether the model may propose additions to your personal `AGENTS.md`. This is narrower than Aivyx PA's `[persona]`, which governs its whole learned Persona. See [Memory and learning](../guide/07-memory-and-learning.md)."
+ui = 'How the terminal looks. See [A working session](../guide/03-a-working-session.md#colours).'
+mcp_server = 'Running aivyx-coder as an MCP server (`--mcp-server`). Refuses to start until `max_access_level` is set. See [MCP](../guide/13-mcp.md).'
+editor_approval = 'Answering approval prompts from your editor instead of the terminal. See [Editor integration](../guide/12-editor-integration.md).'
+
+# Plain-words meanings. An exact "section.key" wins over the doc comment; a
+# "*.key" is only used where there is no doc comment.
+[meanings]
+"*.enabled" = 'Turn this on or off.'
+"*.base_url" = "The server's OpenAI-compatible address, e.g. `http://localhost:11434/v1`."
+"*.model" = 'The model id, as the server names it.'
+"*.api_key" = 'Key for an auth-protected local server. Usually unset.'
+"backend.base_url" = "The model server's OpenAI-compatible address, e.g. `http://localhost:11434/v1` (Ollama) or `http://localhost:8080/v1` (llama.cpp). `--base-url` overrides it."
+"backend.model" = 'The model id, as the server names it. `--model` overrides it.'
+"routing.discover" = 'Ask each endpoint what models it serves at startup. Off means use only `[[routing.models]]`.'
+"routing.endpoints.kind" = 'What kind of server this is.'
+"routing.endpoints.base_url" = "The server's URL. Unset uses the kind's usual local address."
+"routing.endpoints.locality" = "Operator override of the locality the address implies: `local` counts only when the URL's host name resolves to local addresses at load; `shared` marks the endpoint shared (`cloud` is read as an alias until 3.0)."
+"routing.models.id" = 'The model id, as its endpoint names it.'
+"routing.models.tier" = 'Its size class, for matching tasks to models.'
+"routing.models.strengths" = 'What it is good at.'
+"routing.models.context_window" = 'The context window you actually serve it with, in tokens.'
+"routing.tasks.tier" = 'The tier this task prefers. Keyed by task name (`chat`, `code_edit`, `plan`, `judge`, `summarize`, `compact`, `classify`, `embed`).'
+"routing.tasks.strengths" = 'Strengths this task prefers in a model.'
+"permissions.mode" = "How permission is decided. `confirm` is the only mode: anything that isn't read-only asks you."
+"permissions.max_tool_iterations_per_turn" = 'Most tool-call round trips in one turn before it pauses. In the TUI and editors, the model then summarizes where it got to; send another message to continue.'
+"permissions.allowed_commands.name" = 'The name the model uses to ask for this command.'
+"permissions.allowed_commands.program" = 'The program to run.'
+"permissions.allowed_commands.args" = "Its fixed arguments. The model can't add to them."
+"permissions.allowed_commands.env" = "Environment variables set on the command. A value may contain a secret handle such as `{{secret:NAME}}`: it is filled in from the secret store on each run, the secret must be bound to `run_command` (and, if it lists `commands`, to this command's name), and the command's output is scrubbed of it (best effort: a command can still print the value in a form that isn't recognised). Bind a secret with `commands` only to commands that don't run project code, such as a deploy script; a build or test command runs code that could send the value anywhere."
+"web.search_base_url" = "Your SearXNG instance. Without it, `web_search` explains that it isn't set up."
+"lsp.timeout_secs" = 'Longest wait for one language-server request, in seconds. Default 60 — the first call in a big project may index for a while.'
+"broker.base_url" = 'Address of a running aivyx-broker, e.g. `http://127.0.0.1:8899`. Required for `[backend] kind = "llama_server_broker"`, and then the address chat connects to. The image tools use it too, or `http://127.0.0.1:8899` when unset.'
+"vision.mold_url" = 'The `mold serve` image server address. Default `http://127.0.0.1:7680`.'
+"vision.api_key" = 'Key for the image backend, if it needs one.'
+"vision.show_model_previews" = 'Show the model a small preview of each image `generate_image` and `upscale_image` make (and a render of each `generate_3d` mesh), so it can check its work. Only reaches a model that can take images (`llama-server` with `--mmproj`, or a routing setup with a vision model); each costs about 600–800 tokens. Default `true`.'
+"mcp.servers.args" = "Arguments for the server's command."
+"routing.enabled" = 'Turn routing on. Off (the default) means every call uses `[backend] model`.'
+"routing.models.endpoint" = 'Which `[routing.endpoints.<name>]` serves it. Unset means `[backend]`.'
+"backend.kind" = 'Which server this is, for server-specific features: `generic` (default), `llama_server` (KV-cache persistence), `llama_server_broker` (GPU sharing through aivyx-broker; needs `[broker] base_url`), `mistral_rs` (the embedded engine: a build-time feature, in no release binary, not stable).'
+"kvcache.store_path" = "Where saved KV-cache slots go (default under `~/.local/share/aivyx-coder/kvcache`). Point it at the same directory as Aivyx PA's `[kvcache] store_path` when both share one llama.cpp server."
+"backend.mistralrs_model_path" = 'Build-time feature, not stable. With `kind = "mistral_rs"`: a GGUF file, or a directory of them. Required for that kind.'
+"verification.command" = 'Name of a `[[permissions.allowed_commands]]` entry to run after edits, before a turn may end. Setting it turns verification on.'
+"skills.project_dir" = 'An extra skills directory for this project, holding one `<skill-name>/SKILL.md` per skill.'
+"skills.user_dir" = 'An extra personal skills directory, same layout.'
+"pack.trusted_publishers" = 'Base64 Ed25519 keys (from `aivyx-pack keygen`) of publishers whose packs you trust, on top of the keys built in.'
+"team.roster_path" = 'A team-config TOML to use instead of the built-in coding team.'
+"web.allow_private_targets" = 'Let `web_fetch` reach local-network addresses (loopback, private, link-local, and 100.64.0.0/10 as used by Tailscale). Off by default.'

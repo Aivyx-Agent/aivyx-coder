@@ -45,6 +45,7 @@ aivyx-kvcache = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1
 aivyx-recall = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.3.0" }
 aivyx-injection-guard = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.3.0" }
 aivyx-skills = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.3.0" }
+aivyx-refdoc = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.3.0" }
 aivyx-route = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.3.0" }
 # The signed pack format shared with aivyx-pa (config packs). Not on
 # crates.io -- pinned by tag like the others; MUST stay public.
@@ -66,3 +67,6 @@ codegen-units = 1
 # The profile cargo-dist builds release archives with: the release profile.
 [profile.dist]
 inherits = "release"
+
+[patch."https://github.com/Aivyx-Agent/aivyx-blocks"] # LOCAL-ONLY
+aivyx-refdoc = { path = "../aivyx-blocks/crates/refdoc" }

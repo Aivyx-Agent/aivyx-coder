@@ -1,7 +1,7 @@
 # Tools
 
 Every tool aivyx-coder can give the model, with the description the model
-itself reads. Generated from the code by `scripts/gen-tools-reference.py` —
+itself reads. Generated from the code by `aivyx-refdoc` —
 edit the tool, not this page.
 
 **Asks first?** Reading, searching and fetching from the web don't ask.

@@ -2,7 +2,7 @@
 
 Every section and key `config.toml` accepts. This page is generated from
 the config structs in `crates/aivyx-config` by
-`scripts/gen-config-reference.py` — edit the code or the script, not this
+`aivyx-refdoc` — edit the code or `docs/reference-pages/config.toml`, not this
 page. A commented example is in [`config-example.toml`](config-example.toml);
 the **Example** column below comes from it.
 
