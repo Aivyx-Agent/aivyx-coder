@@ -77,7 +77,7 @@ async fn the_probes_and_model_listing_do_not_follow_a_redirect() {
         matches!(tools, aivyx_llm::probe::ToolProbe::Unknown(_)),
         "{tools:?}"
     );
-    let _ = aivyx_llm::probe::probe_served_context(&base, "m").await;
+    let _ = aivyx_llm::probe::probe_served_context(&base, "m", None).await;
     assert!(aivyx_llm::list_models::list_ollama_models(&base).await.is_err());
     assert!(
         aivyx_llm::list_models::list_openai_compatible_models(&base)

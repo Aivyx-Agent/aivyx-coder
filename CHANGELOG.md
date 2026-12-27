@@ -53,6 +53,16 @@
 - `--model` ignores a `[backend] model_entry` meant for the configured model, `api_key_file` accepts `~`, and a blank `api_key` counts as none.
 - A `read_only_paths` entry with brackets in a folder name (`app/[id]/page.tsx`) is taken as a path.
 - A config folder that can't be read is an error instead of "no config yet". A relative `[[field_notes.projects]]` path, which grants nothing, is noted.
+- The model's thinking is shown with Ollama and newer vLLM, which send it under another name. It was dropped.
+- A server that fails in the middle of a reply (out of memory, a crash) is reported. The reply used to end there as if it were complete.
+- Tool calls are no longer lost when a server ends the reply with `stop` or only an end marker, gives every call the same number, or sends no call id.
+- A tool call whose arguments aren't valid JSON is answered with an error the model can correct. It used to end the turn.
+- User messages in a row, as after a failed turn or a tool's image, are sent as one. Models with strict chat templates (Gemma, Mistral) refused the conversation from then on.
+- A llama-server started with `--api-key` is asked for its context window with the key, so the window is found and the `[kvcache]` works. A llama-server router is asked about the model in use; its window read as 0 tokens.
+- A model server that goes silent is reported as that, with the setting to raise (`[backend] idle_timeout_secs`). A failed connection says why.
+- A reply ends when the server says so, not when it closes the connection, and warming up the KV cache no longer waits on a server that hung.
+- Embedded mistral.rs: engine errors are shown, and a call with unreadable arguments isn't run with empty ones.
+- An `AIVYX_DEBUG_LOG` file that can't be opened is noted in the log, and error answers are captured too.
 
 ## [2.6.0] - 2026-12-26
 

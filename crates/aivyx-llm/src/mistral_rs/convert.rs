@@ -5,6 +5,7 @@
 //! against it directly).
 
 use aivyx_types::{ContentBlock, Message, Role, ToolDefinition, ToolOutput};
+use crate::backend::ToolChoice;
 use mistralrs::{RequestBuilder, TextMessageRole, ToolChoice as MistralRsToolChoice};
 
 /// Add a single aivyx-coder `Message` to a mistral.rs `RequestBuilder`.
@@ -45,7 +46,7 @@ pub fn append_message_to_builder(mut builder: RequestBuilder, message: &Message)
                         tp: mistralrs::ToolCallType::Function,
                         function: mistralrs::CalledFunction {
                             name: tc.name.clone(),
-                            arguments: tc.arguments.to_string(),
+                            arguments: crate::backend::arguments_to_send(&tc.arguments),
                         },
                     })
                     .collect();
@@ -129,12 +130,18 @@ pub fn to_mistralrs_tool(desc: &ToolDefinition) -> Result<mistralrs::Tool, Strin
 pub fn apply_tools(
     builder: RequestBuilder,
     tools: &[ToolDefinition],
+    choice: ToolChoice,
 ) -> Result<RequestBuilder, String> {
     if tools.is_empty() {
         return Ok(builder);
     }
     let converted: Result<Vec<_>, _> = tools.iter().map(to_mistralrs_tool).collect();
-    Ok(builder.set_tools(converted?).set_tool_choice(MistralRsToolChoice::Auto))
+    let choice = match choice {
+        ToolChoice::None => MistralRsToolChoice::None,
+        // mistral.rs can only force one named tool, not "any".
+        ToolChoice::Auto | ToolChoice::Required => MistralRsToolChoice::Auto,
+    };
+    Ok(builder.set_tools(converted?).set_tool_choice(choice))
 }
 
 #[cfg(test)]
@@ -239,7 +246,7 @@ mod tests {
     #[test]
     fn apply_tools_empty_is_noop() {
         let builder = RequestBuilder::new();
-        apply_tools(builder, &[]).expect("ok");
+        apply_tools(builder, &[], ToolChoice::Auto).expect("ok");
     }
 
     #[test]
@@ -250,6 +257,19 @@ mod tests {
             description: "read".to_string(),
             parameters_schema: json!({"type": "object", "properties": {}}),
         }];
-        apply_tools(builder, &tools).expect("ok");
+        apply_tools(builder, &tools, ToolChoice::Auto).expect("ok");
+    }
+
+    #[test]
+    fn a_request_for_no_tool_calls_is_passed_on() {
+        use mistralrs::RequestLike;
+        let tools = vec![ToolDefinition {
+            name: "f".to_string(),
+            description: "f".to_string(),
+            parameters_schema: json!({"type": "object", "properties": {}}),
+        }];
+        let mut builder = apply_tools(RequestBuilder::new(), &tools, ToolChoice::None).expect("ok");
+        let (_, choice) = builder.take_tools().expect("tools are set");
+        assert!(matches!(choice, MistralRsToolChoice::None));
     }
 }

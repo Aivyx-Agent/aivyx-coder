@@ -220,7 +220,7 @@ pub(crate) async fn run_then(after: AfterSetup) -> anyhow::Result<()> {
         // Verify first: on servers that load a model on first use (Lemonade),
         // that load is what lets the probe below see its context window.
         let verified = verify_model_responds(&base_url, &model).await;
-        let served = probe_served_context(&base_url, &model).await;
+        let served = probe_served_context(&base_url, &model, None).await;
         let default_context = BackendSettings::default().context_tokens;
         for line in verification_lines(&verified, &served, default_context) {
             println!("{line}");

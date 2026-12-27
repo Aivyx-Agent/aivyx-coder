@@ -1,6 +1,7 @@
-use aivyx_types::{Message, ToolCall, ToolDefinition};
+use aivyx_types::{ContentBlock, Message, Role, ToolCall, ToolDefinition};
 use async_trait::async_trait;
 use futures::stream::BoxStream;
+use serde_json::Value;
 use thiserror::Error;
 
 /// Abstracts over any local inference server that speaks (a close enough
@@ -74,6 +75,25 @@ pub struct RouteHint {
 }
 
 impl ChatRequest {
+    /// The messages as sent: user messages in a row become one, a blank
+    /// line apart. The history holds such pairs after a failed turn or a
+    /// tool's image, and strict chat templates (Gemma, Mistral) refuse them.
+    pub(crate) fn messages_to_send(&self) -> Vec<Message> {
+        let mut out: Vec<Message> = Vec::with_capacity(self.messages.len());
+        for message in &self.messages {
+            match out.last_mut() {
+                Some(last) if last.role == Role::User && message.role == Role::User => {
+                    if !last.text_content().is_empty() && !message.text_content().is_empty() {
+                        last.content.push(ContentBlock::Text("\n\n".to_string()));
+                    }
+                    last.content.extend(message.content.iter().cloned());
+                }
+                _ => out.push(message.clone()),
+            }
+        }
+        out
+    }
+
     pub fn new(messages: Vec<Message>) -> Self {
         Self {
             messages,
@@ -132,8 +152,14 @@ pub enum LlmError {
     BackendError { status: u16, body: String },
     #[error("failed to parse backend response: {0}")]
     Parse(String),
-    #[error("backend went silent (no data for too long) — it may be hung or unreachable")]
+    #[error(
+        "the model server sent nothing for too long -- it may be hung, or still reading a long \
+         prompt. For a slow model, raise [backend] idle_timeout_secs in config.toml"
+    )]
     Timeout,
+    /// The connection ended mid-reply (`: why`, or nothing).
+    #[error("the connection to the model server ended before the reply was finished{0}")]
+    Interrupted(String),
     #[error("backend response exceeded the maximum allowed size and was aborted")]
     ResponseTooLarge,
     #[error("model routing: {0}")]
@@ -144,21 +170,63 @@ pub enum LlmError {
     NotLocal(#[from] aivyx_route::NotLocal),
 }
 
+/// The innermost error: reqwest's own text ("error sending request") leaves
+/// out what happened.
+pub(crate) fn root_cause(err: &dyn std::error::Error) -> String {
+    let mut cause = err;
+    while let Some(source) = cause.source() {
+        cause = source;
+    }
+    cause.to_string()
+}
+
+/// A native call's arguments, read from the text the model wrote. Nothing at
+/// all, or `null`, is no arguments; an object written as a JSON string is
+/// that object. Anything else stays the text as written, which
+/// `ToolExecutor` answers with an error the model can act on: failing here
+/// would end the whole turn over one bad call.
+pub(crate) fn read_arguments(text: &str) -> Value {
+    if text.trim().is_empty() {
+        return Value::Object(Default::default());
+    }
+    match serde_json::from_str(text) {
+        Ok(Value::Null) => Value::Object(Default::default()),
+        Ok(Value::String(inner)) => match serde_json::from_str(&inner) {
+            Ok(Value::Object(object)) => Value::Object(object),
+            _ => Value::String(inner),
+        },
+        Ok(value) => value,
+        Err(_) => Value::String(text.to_string()),
+    }
+}
+
+/// A past call's arguments as sent back to the model: always an object.
+/// Chat templates walk them as one, so a bad call left in the history would
+/// fail every later request; the error answering it says what was wrong.
+pub(crate) fn arguments_to_send(arguments: &Value) -> String {
+    if arguments.is_object() { arguments.to_string() } else { "{}".to_string() }
+}
+
 /// A request failure in plain words: a refused connection is the common
 /// first-run case (the server isn't running, or the config points
 /// elsewhere), so it names the server and what to check.
 fn describe_request_error(err: &reqwest::Error) -> String {
+    let cause = root_cause(err);
     if err.is_connect() {
+        // `LocalOnlyDns` refused the name: nothing to do with running.
+        if cause.contains("is not local") {
+            return cause;
+        }
         let server = err
             .url()
             .map(|u| format!("{}://{}", u.scheme(), u.authority()))
             .unwrap_or_else(|| "the configured base_url".to_string());
         return format!(
-            "couldn't connect to the model server at {server} -- is it running? \
+            "couldn't connect to the model server at {server} ({cause}) -- is it running? \
              Check [backend] base_url in config.toml, or run `aivyx-coder --setup`"
         );
     }
-    format!("request to backend failed: {err}")
+    format!("request to backend failed: {err} ({cause})")
 }
 
 #[cfg(test)]
@@ -179,6 +247,19 @@ mod tests {
     }
 
     use super::*;
+
+    /// "Is it running?" is the wrong question when the connection was
+    /// refused for another reason.
+    #[tokio::test]
+    async fn a_failed_connection_says_why() {
+        let client = crate::model_client_builder().build().unwrap();
+        let err = client.get("http://api.openai.com:9/v1").send().await.unwrap_err();
+        let text = LlmError::Request(err).to_string();
+        assert!(text.contains("is not local"), "{text}");
+        let err = client.get("http://127.0.0.1:1/v1").send().await.unwrap_err();
+        let text = LlmError::Request(err).to_string();
+        assert!(text.to_lowercase().contains("connection refused"), "{text}");
+    }
 
     #[test]
     fn new_requests_are_untagged() {

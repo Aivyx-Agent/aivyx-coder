@@ -148,8 +148,9 @@ fn convert_response_to_stream_event(response: mistralrs::Response) -> Vec<Result
     match response {
         mistralrs::Response::Chunk(chunk) => {
             let mut events = Vec::new();
+            // Nothing in it, and nothing finished either.
             let Some(choice) = chunk.choices.first() else {
-                return vec![Ok(StreamEvent::Done { finish_reason: crate::backend::FinishReason::Stop })];
+                return events;
             };
 
             if let Some(text) = &choice.delta.content
@@ -164,8 +165,7 @@ fn convert_response_to_stream_event(response: mistralrs::Response) -> Vec<Result
             }
             if let Some(calls) = &choice.delta.tool_calls {
                 for tc in calls {
-                    let arguments = serde_json::from_str(&tc.function.arguments)
-                        .unwrap_or(serde_json::json!({}));
+                    let arguments = crate::backend::read_arguments(&tc.function.arguments);
                     events.push(Ok(StreamEvent::ToolCallComplete(aivyx_types::ToolCall {
                         id: aivyx_types::ToolCallId(tc.id.clone()),
                         name: tc.function.name.clone(),
@@ -197,15 +197,18 @@ fn convert_response_to_stream_event(response: mistralrs::Response) -> Vec<Result
         mistralrs::Response::Done(_done) => vec![Ok(StreamEvent::Done {
             finish_reason: crate::backend::FinishReason::Stop,
         })],
+        mistralrs::Response::InternalError(e) | mistralrs::Response::ValidationError(e) => {
+            vec![Err(LlmError::Parse(format!("mistralrs: {e}")))]
+        }
+        mistralrs::Response::ModelError(why, _) => {
+            vec![Err(LlmError::Parse(format!("mistralrs: {why}")))]
+        }
         // `mistralrs::Response` does not implement `Debug` (confirmed
         // against the real source -- unlike its sibling `ResponseOk`),
         // so the diagnostic below names the variant by hand rather than
         // via `{:?}`.
         other => {
             let kind = match other {
-                mistralrs::Response::InternalError(_) => "InternalError",
-                mistralrs::Response::ValidationError(_) => "ValidationError",
-                mistralrs::Response::ModelError(_, _) => "ModelError",
                 mistralrs::Response::CompletionModelError(_, _) => "CompletionModelError",
                 mistralrs::Response::CompletionDone(_) => "CompletionDone",
                 mistralrs::Response::CompletionChunk(_) => "CompletionChunk",
@@ -213,7 +216,11 @@ fn convert_response_to_stream_event(response: mistralrs::Response) -> Vec<Result
                 mistralrs::Response::Speech { .. } => "Speech",
                 mistralrs::Response::Raw { .. } => "Raw",
                 mistralrs::Response::Embeddings { .. } => "Embeddings",
-                mistralrs::Response::Chunk(_) | mistralrs::Response::Done(_) => unreachable!(),
+                mistralrs::Response::Chunk(_)
+                | mistralrs::Response::Done(_)
+                | mistralrs::Response::InternalError(_)
+                | mistralrs::Response::ValidationError(_)
+                | mistralrs::Response::ModelError(_, _) => unreachable!(),
             };
             vec![Err(LlmError::Parse(format!(
                 "mistralrs: unexpected response variant in chat stream: {kind}"
@@ -234,10 +241,10 @@ impl LlmBackend for MistralRsBackend {
     ) -> Result<BoxStream<'static, Result<StreamEvent, LlmError>>, LlmError> {
         let model = Arc::clone(&self.model);
         let mut builder = mistralrs::RequestBuilder::new();
-        for msg in &request.messages {
+        for msg in &request.messages_to_send() {
             builder = append_message_to_builder(builder, msg);
         }
-        builder = apply_tools(builder, &request.tools)
+        builder = apply_tools(builder, &request.tools, request.tool_choice)
             .map_err(|e| LlmError::Parse(format!("mistralrs tool conversion: {e}")))?;
         if let Some(temp) = request.temperature {
             builder = builder.set_sampler_temperature(temp.into());
@@ -467,5 +474,62 @@ mod conversion_tests {
         let events = convert_response_to_stream_event(mistralrs::Response::Chunk(chunk));
         assert_eq!(events.len(), 1);
         assert!(matches!(&events[0], Ok(StreamEvent::TextDelta(t)) if t == "hello"));
+    }
+
+    fn a_chunk(
+        choices: Vec<mistralrs::ChunkChoice>,
+    ) -> mistralrs::ChatCompletionChunkResponse {
+        mistralrs::ChatCompletionChunkResponse {
+            id: "1".to_string(),
+            choices,
+            created: 0,
+            model: "test".to_string(),
+            system_fingerprint: String::new(),
+            object: "chat.completion.chunk".to_string(),
+            usage: None,
+        }
+    }
+
+    /// As an empty object, a call the model got wrong would run with no
+    /// arguments at all.
+    #[test]
+    fn unreadable_arguments_are_kept_as_written() {
+        let chunk = a_chunk(vec![mistralrs::ChunkChoice {
+            finish_reason: Some("tool_calls".to_string()),
+            index: 0,
+            delta: mistralrs::Delta {
+                content: None,
+                role: "assistant".to_string(),
+                tool_calls: Some(vec![mistralrs::ToolCallResponse {
+                    index: 0,
+                    id: "a".to_string(),
+                    tp: mistralrs::ToolCallType::Function,
+                    function: mistralrs::CalledFunction {
+                        name: "f".to_string(),
+                        arguments: "{\"x\": ".to_string(),
+                    },
+                }]),
+                reasoning_content: None,
+            },
+            logprobs: None,
+        }]);
+        let events = convert_response_to_stream_event(mistralrs::Response::Chunk(chunk));
+        let Ok(StreamEvent::ToolCallComplete(call)) = &events[0] else { panic!("{events:?}") };
+        assert_eq!(call.arguments, serde_json::json!("{\"x\": "));
+    }
+
+    #[test]
+    fn a_chunk_without_choices_does_not_finish_the_reply() {
+        let events = convert_response_to_stream_event(mistralrs::Response::Chunk(a_chunk(vec![])));
+        assert!(events.is_empty(), "{events:?}");
+    }
+
+    #[test]
+    fn an_engine_error_says_what_went_wrong() {
+        let events = convert_response_to_stream_event(mistralrs::Response::InternalError(
+            "out of memory".into(),
+        ));
+        let Err(err) = &events[0] else { panic!("{events:?}") };
+        assert!(err.to_string().contains("out of memory"), "{err}");
     }
 }

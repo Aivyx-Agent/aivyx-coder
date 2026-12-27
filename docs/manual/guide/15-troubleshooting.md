@@ -22,6 +22,11 @@ unclosed thinking block — start the server with
 `--chat-template-kwargs '{"enable_thinking": false}'`. See
 [Local model servers](09-local-model-servers.md).
 
+**"The model server sent nothing for too long."** A slow model can need more
+than the default 60 seconds to read a long prompt before its first word.
+Raise `[backend] idle_timeout_secs` (say, to 600). If the server is stuck,
+restart it.
+
 **Tool calls appear as plain text instead of running.** The model's chat
 template is missing or doesn't support tools: use a tool-capable model, run
 llama-server with `--jinja`, and prefer GGUFs from Hugging Face over reused

@@ -966,6 +966,25 @@ impl ToolExecutor {
             }
         }
 
+        // No tool takes anything but an object. A tool that ignores what it
+        // can't read would run as if called with nothing.
+        if !call.arguments.is_object() {
+            let why = match &call.arguments {
+                serde_json::Value::String(text) => {
+                    match serde_json::from_str::<serde_json::Value>(text) {
+                        Err(err) => format!(" ({err})"),
+                        Ok(_) => String::new(),
+                    }
+                }
+                _ => String::new(),
+            };
+            return Ok(ToolOutput::Error(format!(
+                "`{}` was not run: its arguments must be one valid JSON object{why}. Send the \
+                 call again with corrected arguments.",
+                call.name
+            )));
+        }
+
         // Handles are resolved only for the tool call itself; everything the
         // tool, the prompt or the gate can say about the resolved arguments
         // is scrubbed on the way out. The model's original call is never
@@ -1633,6 +1652,30 @@ mod tests {
     impl PermissionGate for AllowAll {
         async fn check(&self, _request: &PermissionRequest) -> aivyx_sandbox::PermissionDecision {
             aivyx_sandbox::PermissionDecision::Allow
+        }
+    }
+
+    /// A tool that ignores its arguments must not run on ones nobody could
+    /// read, and the model has to hear what was wrong with them.
+    #[tokio::test]
+    async fn a_call_with_unreadable_arguments_is_answered_not_run() {
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(OneImage));
+        let executor = ToolExecutor::new(
+            registry,
+            Arc::new(AllowAll),
+            Arc::new(aivyx_sandbox::NoopConfiner),
+        );
+        for bad in [serde_json::json!("{\"path\": "), serde_json::json!([1])] {
+            let call = ToolCall {
+                id: aivyx_types::ToolCallId("1".to_string()),
+                name: "one_image".to_string(),
+                arguments: bad,
+                source: aivyx_types::ToolCallSource::Native,
+            };
+            let result = executor.dispatch(call, Path::new("/"), CancellationToken::new()).await;
+            let ToolOutput::Error(text) = result.output else { panic!("{:?}", result.output) };
+            assert!(text.contains("one_image") && text.contains("JSON object"), "{text}");
         }
     }
 

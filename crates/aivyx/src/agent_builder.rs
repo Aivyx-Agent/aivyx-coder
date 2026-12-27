@@ -1069,8 +1069,12 @@ pub(crate) async fn build_agent(
         && settings.backend.kind != aivyx_config::BackendKind::LlamaServerBroker
     {
         let served =
-            aivyx_llm::probe_served_context(&settings.backend.base_url, &settings.backend.model)
-                .await;
+            aivyx_llm::probe_served_context(
+                &settings.backend.base_url,
+                &settings.backend.model,
+                settings.backend.effective_api_key().as_deref(),
+            )
+            .await;
         if let Some(warning) = aivyx_llm::context_warning(settings.backend.context_tokens, &served)
         {
             tracing::warn!(%warning, "context window mismatch");
@@ -1819,7 +1823,8 @@ pub(crate) async fn build_agent(
         // each other -- the on-disk kvcache store already has this same
         // limitation.
         let props_url = format!("{origin}/props");
-        let built_client = kv_cache_props_client();
+        let api_key = settings.backend.effective_api_key();
+        let built_client = kv_cache_props_client(api_key.as_deref());
         if let Err(err) = &built_client {
             tracing::warn!(error = %err, "kvcache: failed to build HTTP client; disabled for this run");
         }
@@ -1847,7 +1852,7 @@ pub(crate) async fn build_agent(
                                 // redirects, local-only DNS. The timeout is
                                 // aivyx-kvcache's SLOT_HTTP_TIMEOUT (slot files are
                                 // large, so a status-check bound would be too short).
-                                let slot_client = aivyx_llm::model_client_builder()
+                                let slot_client = aivyx_llm::model_client_builder_with_key(api_key.as_deref())
                                     .timeout(aivyx_kvcache::SLOT_HTTP_TIMEOUT)
                                     .build()
                                     .map_err(|e| {
@@ -2270,8 +2275,8 @@ fn verification_notices(
 /// handle. Matching `aivyx_llm::probe::probe_served_context`'s own
 /// handling of the identical failure (probe.rs:33-36): treat it as
 /// "kvcache unavailable this run", not a startup panic.
-fn kv_cache_props_client() -> reqwest::Result<reqwest::Client> {
-    aivyx_llm::model_client_builder()
+fn kv_cache_props_client(api_key: Option<&str>) -> reqwest::Result<reqwest::Client> {
+    aivyx_llm::model_client_builder_with_key(api_key)
         .timeout(aivyx_llm::probe::PROBE_TIMEOUT) // matches aivyx_llm::probe's own /props fetch
         .build()
 }
@@ -2841,6 +2846,23 @@ mod tests {
         assert_eq!(paths, ["/v1/chat/completions"]);
     }
 
+    /// llama-server's `--api-key` guards `/props` and `/slots` as well.
+    #[tokio::test]
+    async fn the_kv_cache_client_sends_the_api_key() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET")).respond_with(ResponseTemplate::new(200)).mount(&server).await;
+        for (key, expected) in [(Some("k3y"), Some("Bearer k3y")), (None, None)] {
+            let client = kv_cache_props_client(key).unwrap();
+            client.get(format!("{}/props", server.uri())).send().await.unwrap();
+            let requests = server.received_requests().await.unwrap();
+            let sent = requests.last().unwrap().headers.get("authorization");
+            assert_eq!(sent.map(|v| v.to_str().unwrap()), expected);
+        }
+    }
+
     #[tokio::test]
     async fn a_resolved_effort_is_what_the_server_receives() {
         use wiremock::matchers::method;
@@ -2917,7 +2939,7 @@ mod tests {
             }
         });
 
-        let client = kv_cache_props_client().expect("client should build");
+        let client = kv_cache_props_client(None).expect("client should build");
         let started = std::time::Instant::now();
         let outcome = tokio::time::timeout(
             Duration::from_secs(8),

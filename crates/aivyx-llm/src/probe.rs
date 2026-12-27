@@ -42,13 +42,19 @@ pub fn unreachable_notice(base_url: &str) -> String {
 }
 
 /// Queries the server behind `base_url` (the same `.../v1` URL the backend
-/// uses) for its served context window.
-pub async fn probe_served_context(base_url: &str, model: &str) -> ServedContext {
+/// uses) for the context window it serves `model` with, sending `api_key`
+/// when there is one.
+pub async fn probe_served_context(
+    base_url: &str,
+    model: &str,
+    api_key: Option<&str>,
+) -> ServedContext {
     if let Err(e) = crate::local::require_local(base_url).await {
         return ServedContext::NotLocal(e.to_string());
     }
     let origin = base_url.trim_end_matches('/').trim_end_matches("/v1");
-    let client = match crate::model_client_builder().timeout(PROBE_TIMEOUT).build() {
+    let client = crate::model_client_builder_with_key(api_key).timeout(PROBE_TIMEOUT).build();
+    let client = match client {
         Ok(client) => client,
         Err(_) => return ServedContext::Unknown,
     };
@@ -57,7 +63,10 @@ pub async fn probe_served_context(base_url: &str, model: &str) -> ServedContext 
     let mut reached = false;
 
     // llama-server: GET /props carries default_generation_settings.n_ctx.
-    let props = client.get(format!("{origin}/props")).send().await;
+    let Some(props_url) = crate::props_url(base_url, model) else {
+        return ServedContext::Unknown;
+    };
+    let props = client.get(props_url).send().await;
     reached |= props.is_ok();
     if let Ok(response) = props
         && response.status().is_success()
@@ -290,11 +299,13 @@ fn parse_lemonade_health(json: &serde_json::Value, model: &str) -> Option<u32> {
     from_options.or_else(from_command).map(|n| n as u32)
 }
 
+/// `None` for a window of 0, which a router reports for no model.
 fn parse_llama_props(json: &serde_json::Value) -> Option<u32> {
     json.get("default_generation_settings")?
         .get("n_ctx")?
         .as_u64()
         .map(|n| n as u32)
+        .filter(|n| *n > 0)
 }
 
 /// `total_slots` + `build_info` from a real llama-server `/props`
@@ -382,7 +393,7 @@ mod tests {
     #[tokio::test]
     async fn the_probes_refuse_a_non_local_address() {
         assert_eq!(
-            probe_served_context(PUBLIC, "m").await,
+            probe_served_context(PUBLIC, "m", None).await,
             ServedContext::NotLocal(NOT_LOCAL.to_string())
         );
         assert_eq!(verify_model_responds(PUBLIC, "m").await, Err(NOT_LOCAL.to_string()));
@@ -511,7 +522,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_server_that_does_not_answer_is_unreachable() {
-        let served = probe_served_context("http://127.0.0.1:9/v1", "m").await;
+        let served = probe_served_context("http://127.0.0.1:9/v1", "m", None).await;
         assert_eq!(served, ServedContext::Unreachable);
         assert_eq!(effective_context_tokens(8192, &served), (8192, None));
         assert!(context_warning(8192, &served).is_none());

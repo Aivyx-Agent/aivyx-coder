@@ -47,6 +47,30 @@ pub fn model_client_builder() -> reqwest::ClientBuilder {
         .dns_resolver(std::sync::Arc::new(aivyx_route::discovery::LocalOnlyDns::new()))
 }
 
+/// [`model_client_builder`] for the questions asked beside chat (`/props`,
+/// `/slots`), sending `api_key` with each: a server that wants the key wants
+/// it there too. A key that can't be a header is left out, and the server
+/// says what it misses.
+pub fn model_client_builder_with_key(api_key: Option<&str>) -> reqwest::ClientBuilder {
+    use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
+    let mut headers = HeaderMap::new();
+    if let Some(mut value) =
+        api_key.and_then(|key| HeaderValue::from_str(&format!("Bearer {key}")).ok())
+    {
+        value.set_sensitive(true);
+        headers.insert(AUTHORIZATION, value);
+    }
+    model_client_builder().default_headers(headers)
+}
+
+/// llama-server's `/props` for `model`: a router answers a plain `/props`
+/// with a stand-in, and any other server ignores the query.
+fn props_url(base_url: &str, model: &str) -> Option<reqwest::Url> {
+    let root = base_url.trim_end_matches('/');
+    let root = root.strip_suffix("/v1").unwrap_or(root);
+    reqwest::Url::parse_with_params(&format!("{root}/props"), [("model", model)]).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
