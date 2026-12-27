@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Security
+
+- `edit_file` could show lines of a file under `deny_paths`: when the text to
+  replace wasn't found, its error quoted the file before the permission check
+  was reached. `patch_file` told in the same way whether a guess at the
+  contents was right. Both are refused now, as every other tool was. The files
+  couldn't be changed this way.
+
 ### Changed
 
 - Replies from model servers are read by `aivyx-modelserver`, the crate

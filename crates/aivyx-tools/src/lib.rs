@@ -977,6 +977,31 @@ impl ToolExecutor {
         self.dispatch_inner_with(call, cwd, cancellation, GateMode::Normal).await
     }
 
+    /// Why the file a call names may not even be read, if it may not. A read
+    /// is allowed or refused, never asked about.
+    async fn refuses_to_show(
+        &self,
+        tool: &dyn Tool,
+        arguments: &serde_json::Value,
+        cwd: &Path,
+    ) -> Option<String> {
+        let (_, target) = tool.permission_target(arguments, cwd).ok()?;
+        let request = PermissionRequest {
+            tool_name: tool.name().to_string(),
+            action: ActionKind::Read,
+            target,
+            arguments_preview: serde_json::Value::Null,
+            preview: None,
+            diff: None,
+        };
+        match self.gate.check(&request).await {
+            aivyx_sandbox::PermissionDecision::Deny(reason) => {
+                Some(reason.unwrap_or_else(|| "the file can't be read".to_string()))
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) async fn dispatch_inner_with(
         &self,
         call: &ToolCall,
@@ -1039,9 +1064,17 @@ impl ToolExecutor {
         }
         let arguments = resolved_args.as_ref().unwrap_or(&call.arguments);
 
-        let mut permission_request = tool
-            .permission_request(arguments, cwd)
-            .map_err(|e| scrub_error(&scrubber, e))?;
+        let mut permission_request = match tool.permission_request(arguments, cwd) {
+            Ok(request) => request,
+            Err(err) => {
+                // An edit or patch that doesn't fit is found out here, before
+                // the gate is asked, and its error quotes the file.
+                if let Some(refusal) = self.refuses_to_show(tool.as_ref(), arguments, cwd).await {
+                    return Ok(ToolOutput::Denied(scrubber.scrub_str(&refusal)));
+                }
+                return Err(scrub_error(&scrubber, err));
+            }
+        };
         if !scrubber.is_empty() {
             // A file path can't carry a secret: the gate's path checks and
             // the Always-Allow cache key on it, and it can't be shown.

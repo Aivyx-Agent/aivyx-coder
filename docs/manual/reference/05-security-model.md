@@ -71,8 +71,9 @@ own `deny_paths` for a project-local secret would be a much worse failure
 mode than "you can't remove a default via config." There is currently no
 way to *remove* a built-in default through config. This covers:
 
-- **File tools** (`read_file`/`write_file`/`edit_file`): the resolved target
-  is checked directly.
+- **File tools** (`read_file`/`write_file`/`edit_file` and the others): the
+  resolved target is checked directly, also before an edit that doesn't fit
+  reports what the file says instead.
 - **Search tools** (`grep`/`glob`): every walked entry is checked, so a search
   rooted *above* a denied directory still can't descend into it.
 - **Command tools** (`run_command`/`run_shell`): for a path-separator entry,
@@ -97,6 +98,10 @@ way to *remove* a built-in default through config. This covers:
   `~/.cargo/credentials(.toml)`, `~/.config/git/credentials` and
   `~/.git-credentials` are always
   unreadable to commands, even with no `deny_paths` configured.
+
+What was committed before is not covered: a command such as
+`git show HEAD:.env` reads the repository's history, not the file. Keep
+secrets out of the repository, and change one that got in.
 
 ### `read_only_paths` — fixed inputs
 
