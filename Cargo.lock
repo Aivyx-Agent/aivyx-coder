@@ -126,8 +126,8 @@ dependencies = [
 
 [[package]]
 name = "aivyx-checkpoint"
-version = "1.4.0"
-source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.4.0#3ef004e51bf324a2d10c716b8d912a6d32fd3406"
+version = "1.5.0"
+source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.5.0#aea04da091811c95ac122f4dce7eaf79cd85074b"
 dependencies = [
  "tokio",
  "tokio-util",
@@ -152,6 +152,7 @@ dependencies = [
  "aivyx-recall",
  "aivyx-refdoc",
  "aivyx-repomap",
+ "aivyx-report",
  "aivyx-route",
  "aivyx-sandbox",
  "aivyx-secrets",
@@ -208,8 +209,8 @@ dependencies = [
 
 [[package]]
 name = "aivyx-confine"
-version = "1.4.0"
-source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.4.0#3ef004e51bf324a2d10c716b8d912a6d32fd3406"
+version = "1.5.0"
+source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.5.0#aea04da091811c95ac122f4dce7eaf79cd85074b"
 dependencies = [
  "globset",
  "landlock",
@@ -254,8 +255,8 @@ dependencies = [
 
 [[package]]
 name = "aivyx-fieldnotes"
-version = "1.4.0"
-source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.4.0#3ef004e51bf324a2d10c716b8d912a6d32fd3406"
+version = "1.5.0"
+source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.5.0#aea04da091811c95ac122f4dce7eaf79cd85074b"
 dependencies = [
  "aivyx-injection-guard",
  "aivyx-secrets",
@@ -268,13 +269,13 @@ dependencies = [
 
 [[package]]
 name = "aivyx-injection-guard"
-version = "1.4.0"
-source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.4.0#3ef004e51bf324a2d10c716b8d912a6d32fd3406"
+version = "1.5.0"
+source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.5.0#aea04da091811c95ac122f4dce7eaf79cd85074b"
 
 [[package]]
 name = "aivyx-kvcache"
-version = "1.4.0"
-source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.4.0#3ef004e51bf324a2d10c716b8d912a6d32fd3406"
+version = "1.5.0"
+source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.5.0#aea04da091811c95ac122f4dce7eaf79cd85074b"
 dependencies = [
  "async-trait",
  "clap",
@@ -288,8 +289,8 @@ dependencies = [
 
 [[package]]
 name = "aivyx-line"
-version = "1.4.0"
-source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.4.0#3ef004e51bf324a2d10c716b8d912a6d32fd3406"
+version = "1.5.0"
+source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.5.0#aea04da091811c95ac122f4dce7eaf79cd85074b"
 dependencies = [
  "ratatui",
  "unicode-width 0.2.0",
@@ -344,8 +345,8 @@ dependencies = [
 
 [[package]]
 name = "aivyx-models"
-version = "1.4.0"
-source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.4.0#3ef004e51bf324a2d10c716b8d912a6d32fd3406"
+version = "1.5.0"
+source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.5.0#aea04da091811c95ac122f4dce7eaf79cd85074b"
 dependencies = [
  "serde",
  "thiserror 2.0.18",
@@ -354,8 +355,8 @@ dependencies = [
 
 [[package]]
 name = "aivyx-modelserver"
-version = "1.4.0"
-source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.4.0#3ef004e51bf324a2d10c716b8d912a6d32fd3406"
+version = "1.5.0"
+source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.5.0#aea04da091811c95ac122f4dce7eaf79cd85074b"
 dependencies = [
  "serde",
  "serde_json",
@@ -364,8 +365,8 @@ dependencies = [
 
 [[package]]
 name = "aivyx-pack"
-version = "1.4.0"
-source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.4.0#3ef004e51bf324a2d10c716b8d912a6d32fd3406"
+version = "1.5.0"
+source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.5.0#aea04da091811c95ac122f4dce7eaf79cd85074b"
 dependencies = [
  "aivyx-secrets",
  "base64 0.22.1",
@@ -382,8 +383,8 @@ dependencies = [
 
 [[package]]
 name = "aivyx-playbooks"
-version = "1.4.0"
-source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.4.0#3ef004e51bf324a2d10c716b8d912a6d32fd3406"
+version = "1.5.0"
+source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.5.0#aea04da091811c95ac122f4dce7eaf79cd85074b"
 dependencies = [
  "aivyx-secrets",
  "async-trait",
@@ -397,8 +398,8 @@ dependencies = [
 
 [[package]]
 name = "aivyx-recall"
-version = "1.4.0"
-source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.4.0#3ef004e51bf324a2d10c716b8d912a6d32fd3406"
+version = "1.5.0"
+source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.5.0#aea04da091811c95ac122f4dce7eaf79cd85074b"
 dependencies = [
  "async-trait",
  "fd-lock",
@@ -410,8 +411,8 @@ dependencies = [
 
 [[package]]
 name = "aivyx-refdoc"
-version = "1.4.0"
-source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.4.0#3ef004e51bf324a2d10c716b8d912a6d32fd3406"
+version = "1.5.0"
+source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.5.0#aea04da091811c95ac122f4dce7eaf79cd85074b"
 dependencies = [
  "fancy-regex 0.18.0",
  "serde",
@@ -436,9 +437,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "aivyx-report"
+version = "1.5.0"
+source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.5.0#aea04da091811c95ac122f4dce7eaf79cd85074b"
+dependencies = [
+ "rustix",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "aivyx-route"
-version = "1.4.0"
-source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.4.0#3ef004e51bf324a2d10c716b8d912a6d32fd3406"
+version = "1.5.0"
+source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.5.0#aea04da091811c95ac122f4dce7eaf79cd85074b"
 dependencies = [
  "aivyx-models",
  "futures-util",
@@ -455,6 +466,7 @@ version = "2.7.1"
 dependencies = [
  "aivyx-confine",
  "aivyx-injection-guard",
+ "aivyx-report",
  "async-trait",
  "directories",
  "serde",
@@ -467,8 +479,8 @@ dependencies = [
 
 [[package]]
 name = "aivyx-secrets"
-version = "1.4.0"
-source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.4.0#3ef004e51bf324a2d10c716b8d912a6d32fd3406"
+version = "1.5.0"
+source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.5.0#aea04da091811c95ac122f4dce7eaf79cd85074b"
 dependencies = [
  "aho-corasick",
  "async-trait",
@@ -484,8 +496,8 @@ dependencies = [
 
 [[package]]
 name = "aivyx-skills"
-version = "1.4.0"
-source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.4.0#3ef004e51bf324a2d10c716b8d912a6d32fd3406"
+version = "1.5.0"
+source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.5.0#aea04da091811c95ac122f4dce7eaf79cd85074b"
 dependencies = [
  "libc",
  "rust-embed",
@@ -510,6 +522,7 @@ dependencies = [
  "aivyx-llm",
  "aivyx-playbooks",
  "aivyx-recall",
+ "aivyx-report",
  "aivyx-sandbox",
  "aivyx-secrets",
  "aivyx-skills",
@@ -574,8 +587,8 @@ dependencies = [
 
 [[package]]
 name = "aivyx-vision-core"
-version = "1.4.0"
-source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.4.0#3ef004e51bf324a2d10c716b8d912a6d32fd3406"
+version = "1.5.0"
+source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.5.0#aea04da091811c95ac122f4dce7eaf79cd85074b"
 dependencies = [
  "async-trait",
  "thiserror 2.0.18",
@@ -583,8 +596,8 @@ dependencies = [
 
 [[package]]
 name = "aivyx-vision-mold"
-version = "1.4.0"
-source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.4.0#3ef004e51bf324a2d10c716b8d912a6d32fd3406"
+version = "1.5.0"
+source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.5.0#aea04da091811c95ac122f4dce7eaf79cd85074b"
 dependencies = [
  "aivyx-route",
  "aivyx-vision-core",
@@ -604,8 +617,8 @@ dependencies = [
 
 [[package]]
 name = "aivyx-vision-svg"
-version = "1.4.0"
-source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.4.0#3ef004e51bf324a2d10c716b8d912a6d32fd3406"
+version = "1.5.0"
+source = "git+https://github.com/Aivyx-Agent/aivyx-blocks?tag=v1.5.0#aea04da091811c95ac122f4dce7eaf79cd85074b"
 dependencies = [
  "async-trait",
  "svg-hush",

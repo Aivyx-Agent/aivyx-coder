@@ -7,7 +7,8 @@
 - The model can't read or change Aivyx Wardcorn's settings and its list of
   decoys any more: `~/.config/aivyx-wardcorn` and `~/.local/state/aivyx-wardcorn`
   are on the built-in deny list, also where `XDG_CONFIG_HOME` and
-  `XDG_STATE_HOME` move them.
+  `XDG_STATE_HOME` move them. Confined commands can't reach them either
+  (aivyx-blocks 1.5.0).
 
 ### Added
 
