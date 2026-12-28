@@ -174,6 +174,16 @@ pub struct ConfirmationGate {
     injection_taint: InjectionTaint,
 }
 
+/// Tells Aivyx Wardcorn, if it runs, that the model asked for this path.
+fn report_refusal(request: &PermissionRequest, path: &Path) {
+    let kind = if request.action == ActionKind::Read {
+        aivyx_report::Kind::RefusedRead
+    } else {
+        aivyx_report::Kind::RefusedWrite
+    };
+    aivyx_report::refused(kind, path, &request.tool_name);
+}
+
 impl ConfirmationGate {
     /// `pre_approved_commands` seeds the Always-Allow cache directly (as
     /// `(program, args)` pairs) rather than requiring an interactive
@@ -264,34 +274,35 @@ impl ConfirmationGate {
         }
     }
 
-    fn is_denied(&self, request: &PermissionRequest) -> bool {
+    /// The path of this request that `deny_paths` covers, if one does.
+    fn denied_path<'a>(&self, request: &'a PermissionRequest) -> Option<&'a Path> {
+        let denied = |path: &&'a PathBuf| path_is_denied(path, &self.deny_paths);
         match &request.target {
-            PermissionTarget::Path(path) => path_is_denied(path, &self.deny_paths),
-            PermissionTarget::Move { from, to } => {
-                path_is_denied(from, &self.deny_paths) || path_is_denied(to, &self.deny_paths)
-            }
-            PermissionTarget::Command { .. } | PermissionTarget::Other(_) => false,
+            PermissionTarget::Path(path) => Some(path).filter(denied),
+            PermissionTarget::Move { from, to } => [from, to].into_iter().find(denied),
+            PermissionTarget::Command { .. } | PermissionTarget::Other(_) => None,
         }
+        .map(PathBuf::as_path)
     }
 
-    /// True if this request would write/delete/move something at or under a
+    /// The path with which this request would write/delete/move something at or under a
     /// `.git` directory (either endpoint, for a `Move`). Checked at the same
-    /// tier as `is_denied` — see `GIT_METADATA_WRITE_DENIAL`'s doc comment
+    /// tier as `denied_path` — see `GIT_METADATA_WRITE_DENIAL`'s doc comment
     /// for why this must be a hard, unconditional block rather than an
     /// ordinary prompt.
-    fn touches_git_metadata(&self, request: &PermissionRequest) -> bool {
+    fn git_metadata_path<'a>(&self, request: &'a PermissionRequest) -> Option<&'a Path> {
         if !matches!(
             request.action,
             ActionKind::Write | ActionKind::Delete | ActionKind::Move
         ) {
-            return false;
+            return None;
         }
-        fn touches(path: &Path) -> bool {
+        let touches = |path: &&PathBuf| {
             crate::touches_git_metadata(path) || crate::touches_global_git_config(path)
-        }
+        };
         match &request.target {
-            PermissionTarget::Path(path) => touches(path),
-            PermissionTarget::Move { from, to } => touches(from) || touches(to),
+            PermissionTarget::Path(path) => Some(path).filter(touches),
+            PermissionTarget::Move { from, to } => [from, to].into_iter().find(touches),
             // Deliberately out of scope: a `Command`/`Other` target (e.g.
             // `run_shell`, `git_commit`'s own `Command` target) is never a
             // path this check could inspect, and — unlike a path-based
@@ -301,8 +312,9 @@ impl ConfirmationGate {
             // (a shell command string isn't resolved/compared as a path at
             // all here), and is hidden from the model entirely in
             // autonomous mode (`AUTONOMOUS_HIDDEN_TOOLS`).
-            PermissionTarget::Command { .. } | PermissionTarget::Other(_) => false,
+            PermissionTarget::Command { .. } | PermissionTarget::Other(_) => None,
         }
+        .map(PathBuf::as_path)
     }
 
     /// The autonomous-mode edit boundary: a `Write`/`Delete`/`Move` action
@@ -399,7 +411,8 @@ impl ConfirmationGate {
     /// would prompt, depends on `on_ask`, so a pre-approved call can never
     /// skip a deny tier.
     async fn decide(&self, request: &PermissionRequest, on_ask: OnAsk) -> PermissionDecision {
-        if self.is_denied(request) {
+        if let Some(path) = self.denied_path(request) {
+            report_refusal(request, path);
             tracing::warn!(
                 tool = %request.tool_name,
                 action = ?request.action,
@@ -411,7 +424,8 @@ impl ConfirmationGate {
             ));
         }
 
-        if self.touches_git_metadata(request) {
+        if let Some(path) = self.git_metadata_path(request) {
+            report_refusal(request, path);
             tracing::warn!(
                 tool = %request.tool_name,
                 action = ?request.action,
@@ -2566,9 +2580,9 @@ mod tests {
         );
 
         // A Memory action's target is PermissionTarget::Other, never
-        // Path — is_denied (confirmation.rs:130-134) only matches Path,
+        // Path — denied_path (confirmation.rs:130-134) only matches Path,
         // so this must be false regardless of deny_paths content.
-        assert!(!gate.is_denied(&memory_request()));
+        assert!(gate.denied_path(&memory_request()).is_none());
     }
 
     #[tokio::test]

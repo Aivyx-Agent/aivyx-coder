@@ -14,6 +14,10 @@
 - Every command that the model or the project runs has `AIVYX_AGENT_COMMAND=1`
   in its environment. A program that is only for you can refuse to run then,
   as Aivyx Wardcorn's `wardcorn` does.
+- If Aivyx Wardcorn runs on the same Linux computer, aivyx-coder tells it when
+  it refuses the model a denied path or a change inside `.git`. The report
+  holds the path and the tool's name, never contents, prompts or commands, and
+  stays on the computer. Without Wardcorn nothing is sent.
 
 ## [2.7.1] - 2026-12-28
 

@@ -617,6 +617,8 @@ fn main() -> anyhow::Result<()> {
             err.exit()
         }
     };
+    // What the model is refused goes to Aivyx Wardcorn, if it runs.
+    aivyx_report::report_to(aivyx_report::Reporter::default());
     // Headless: --auto without a terminal on stdout, or asked for.
     let headless = cli.auto.is_some()
         && (cli.headless || !std::io::IsTerminal::is_terminal(&std::io::stdout()));

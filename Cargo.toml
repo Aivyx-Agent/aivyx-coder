@@ -47,6 +47,7 @@ aivyx-injection-guard = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", t
 aivyx-skills = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.4.0" }
 aivyx-modelserver = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.4.0" }
 aivyx-refdoc = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.4.0" }
+aivyx-report = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.4.0" }
 aivyx-route = { git = "https://github.com/Aivyx-Agent/aivyx-blocks", tag = "v1.4.0" }
 # The signed pack format shared with aivyx-pa (config packs). Not on
 # crates.io -- pinned by tag like the others; MUST stay public.

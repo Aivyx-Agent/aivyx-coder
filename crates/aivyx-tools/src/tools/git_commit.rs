@@ -40,24 +40,39 @@ pub struct GitCommitTool {
     deny_paths: Vec<PathBuf>,
 }
 
+fn denied(path: &Path) -> ToolError {
+    ToolError::ExecutionFailed(format!(
+        "path `{}` is under a configured deny_paths entry",
+        path.display()
+    ))
+}
+
 impl GitCommitTool {
     pub fn new(deny_paths: Vec<PathBuf>) -> Self {
         Self { deny_paths }
     }
 
-    fn resolved_paths(&self, args: &GitCommitArgs, cwd: &Path) -> Result<Vec<PathBuf>, ToolError> {
+    /// The paths as they are on disk, or the one that is denied.
+    fn resolved_paths(&self, args: &GitCommitArgs, cwd: &Path) -> Result<Vec<PathBuf>, PathBuf> {
         let mut resolved = Vec::new();
         for path in &args.paths {
             let path = resolve(cwd, path);
             if path_is_denied(&path, &self.deny_paths) {
-                return Err(ToolError::ExecutionFailed(format!(
-                    "path `{}` is under a configured deny_paths entry",
-                    path.display()
-                )));
+                return Err(path);
             }
             resolved.push(path);
         }
         Ok(resolved)
+    }
+
+    /// The commit's `git` call, as the gate and an approval know it.
+    fn target(args: &GitCommitArgs, resolved: &[PathBuf]) -> PermissionTarget {
+        let mut argv = vec!["commit".to_string(), "-m".to_string(), args.message.clone()];
+        if !resolved.is_empty() {
+            argv.push("--".to_string());
+            argv.extend(resolved.iter().map(|p| p.display().to_string()));
+        }
+        PermissionTarget::Command { program: "git".to_string(), args: argv }
     }
 
     /// Pathspecs shared by the `add` and the pathspec-scoped `commit`:
@@ -113,25 +128,33 @@ impl Tool for GitCommitTool {
                 "commit message must not be empty".to_string(),
             ));
         }
-        let resolved = self.resolved_paths(&args, cwd)?;
-
-        let mut argv = vec!["commit".to_string(), "-m".to_string(), args.message.clone()];
-        if !resolved.is_empty() {
-            argv.push("--".to_string());
-            argv.extend(resolved.iter().map(|p| p.display().to_string()));
-        }
+        let resolved = self.resolved_paths(&args, cwd).map_err(|path| {
+            // It would be read into the history.
+            aivyx_report::refused(aivyx_report::Kind::RefusedRead, &path, self.name());
+            denied(&path)
+        })?;
 
         Ok(PermissionRequest {
             tool_name: self.name().to_string(),
             action: ActionKind::Execute,
-            target: PermissionTarget::Command {
-                program: "git".to_string(),
-                args: argv,
-            },
+            target: Self::target(&args, &resolved),
             arguments_preview: arguments.clone(),
             preview: Some(build_preview(cwd, &self.pathspecs(&resolved, cwd))),
             diff: None,
         })
+    }
+
+    /// Without the report: this only asks what the call is about, and the
+    /// executor does so again after a refusal.
+    fn permission_target(
+        &self,
+        arguments: &serde_json::Value,
+        cwd: &Path,
+    ) -> Result<(ActionKind, PermissionTarget), ToolError> {
+        let args: GitCommitArgs = serde_json::from_value(arguments.clone())
+            .map_err(|err| ToolError::InvalidArguments(err.to_string()))?;
+        let resolved = self.resolved_paths(&args, cwd).map_err(|path| denied(&path))?;
+        Ok((ActionKind::Execute, Self::target(&args, &resolved)))
     }
 
     async fn execute(
@@ -141,7 +164,7 @@ impl Tool for GitCommitTool {
     ) -> Result<ToolOutput, ToolError> {
         let args: GitCommitArgs = serde_json::from_value(arguments)
             .map_err(|err| ToolError::InvalidArguments(err.to_string()))?;
-        let resolved = self.resolved_paths(&args, &ctx.cwd)?;
+        let resolved = self.resolved_paths(&args, &ctx.cwd).map_err(|path| denied(&path))?;
         let pathspecs = self.pathspecs(&resolved, &ctx.cwd);
 
         // Stage first so untracked files become committable; the commit

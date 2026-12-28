@@ -2621,7 +2621,7 @@ mod tests {
         let p = |s: &str| Some(std::ffi::OsString::from(s));
         assert_eq!(
             moved_wardcorn_dirs(p("/xdg/config"), p("/xdg/state")),
-            [PathBuf::from("/xdg/config/aivyx-wardcorn"), PathBuf::from("/xdg/state/aivyx-wardcorn")]
+            ["/xdg/config/aivyx-wardcorn", "/xdg/state/aivyx-wardcorn"].map(PathBuf::from)
         );
         // Wardcorn ignores these as well.
         assert!(moved_wardcorn_dirs(p("relative"), p("")).is_empty());

@@ -155,7 +155,7 @@ impl Tool for GenerateImageTool {
         let mask_image = args.mask_image.as_ref().map(|path| resolve(&ctx.cwd, path));
         // `reference_image` and `mask_image` are never the declared
         // `PermissionTarget` above (that's `assets/generated/`, the output
-        // directory) — so `ConfirmationGate::is_denied` never sees these
+        // directory) — so `ConfirmationGate::denied_path` never sees these
         // paths at all. Check them against `deny_paths` here, before they're
         // read and transmitted to the generation backend, the same way
         // `GrepTool`/`MoveFileTool` check every path they touch beyond their
@@ -167,6 +167,7 @@ impl Tool for GenerateImageTool {
             if let Some(path) = path
                 && path_is_denied(path, &self.deny_paths)
             {
+                aivyx_report::refused(aivyx_report::Kind::RefusedRead, path, self.name());
                 return Ok((
                     ToolOutput::Denied(format!(
                         "{field} `{}` is under a configured deny_paths entry (hard-blocked)",
@@ -318,6 +319,7 @@ impl Tool for UpscaleImageTool {
             .map_err(|err| ToolError::InvalidArguments(err.to_string()))?;
         let image = resolve(&ctx.cwd, &args.image);
         if path_is_denied(&image, &self.deny_paths) {
+            aivyx_report::refused(aivyx_report::Kind::RefusedRead, &image, self.name());
             return Ok((
                 ToolOutput::Denied(format!(
                     "image `{}` is under a configured deny_paths entry (hard-blocked)",
@@ -441,6 +443,7 @@ impl Tool for GenerateThreeDTool {
         if let Some(path) = &reference_image
             && path_is_denied(path, &self.deny_paths)
         {
+            aivyx_report::refused(aivyx_report::Kind::RefusedRead, path, self.name());
             return Ok((
                 ToolOutput::Denied(format!(
                     "reference_image `{}` is under a configured deny_paths entry (hard-blocked)",
@@ -849,7 +852,7 @@ mod tests {
     /// Regression test for the whole-branch review finding this fix closes:
     /// `reference_image` is never the declared `PermissionTarget`
     /// (`assets/generated/`, the output directory), so
-    /// `ConfirmationGate::is_denied` never checked it against `deny_paths`
+    /// `ConfirmationGate::denied_path` never checked it against `deny_paths`
     /// at all. `execute` must now refuse on its own, before the provider is
     /// ever called — asserted here via `captured_image_request()`, which
     /// stays `None` if `generate_image` was never invoked on the fake.

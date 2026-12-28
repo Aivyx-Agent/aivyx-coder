@@ -9,6 +9,7 @@ publish.workspace = true
 aivyx-checkpoint = { workspace = true }
 aivyx-fieldnotes = { workspace = true }
 aivyx-recall = { workspace = true }
+aivyx-report = { workspace = true }
 aivyx-playbooks = { workspace = true }
 aivyx-secrets = { workspace = true }
 aivyx-skills = { workspace = true }

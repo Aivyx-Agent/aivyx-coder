@@ -464,7 +464,7 @@ impl ResizeTarget for NoopResizeTarget {
 /// path" check `LandlockConfiner`'s own path-grant construction does,
 /// which is why those two helpers are `pub` there rather than private to
 /// its `confiner.rs`. This function itself, `path_is_denied`, is specific
-/// to `ConfirmationGate::is_denied`'s permission-gate use and doesn't
+/// to `ConfirmationGate::denied_path`'s permission-gate use and doesn't
 /// exist in `aivyx-confine` — only the two helpers it calls are shared.
 ///
 /// A `deny_paths` entry with a single path component (e.g. `.env`,

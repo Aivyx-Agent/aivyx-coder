@@ -31,7 +31,7 @@ struct MoveFileArgs {
 pub struct MoveFileTool {
     /// Only consulted for a directory `from` (see `find_denied_descendant`
     /// in the directory-support pass) — the top-level
-    /// `ConfirmationGate::is_denied` check already covers a `from`/`to`
+    /// `ConfirmationGate::denied_path` check already covers a `from`/`to`
     /// that directly matches a `deny_paths` entry; this field exists so a
     /// directory move can also refuse when a denied path lives *nested
     /// inside* the tree being relocated, the same reasoning
@@ -142,6 +142,7 @@ impl Tool for MoveFileTool {
 
         let preview = if metadata.is_dir() {
             if let Some(denied) = find_denied_descendant(from, &self.deny_paths) {
+                aivyx_report::refused(aivyx_report::Kind::RefusedWrite, &denied, self.name());
                 return Err(ToolError::ExecutionFailed(format!(
                     "{} is under a configured deny_paths entry — refusing to move a directory \
                      that contains it (moving would relocate it outside deny_paths' protection)",
@@ -237,7 +238,7 @@ fn map_rename_error(err: std::io::Error, from: &Path, to: &Path) -> ToolError {
 }
 
 /// Independent of `permission_request`'s own `from`/`to` top-level check
-/// (`ConfirmationGate::is_denied`, which only sees the two endpoints) — a
+/// (`ConfirmationGate::denied_path`, which only sees the two endpoints) — a
 /// nested `deny_paths` entry several levels inside a directory being moved
 /// would otherwise silently relocate to a path `deny_paths` no longer
 /// matches. `standard_filters(false)` is deliberate and load-bearing:

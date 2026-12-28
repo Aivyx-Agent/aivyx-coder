@@ -465,6 +465,16 @@ secret handle can override it.
 Beside it, `AIVYX_AGENT_COMMAND=1` tells other programs that an agent started
 them. The `wardcorn` command of Aivyx Wardcorn refuses to run then.
 
+**Reports to Aivyx Wardcorn (Linux).** When the gate refuses a path on the deny
+list or a change to Git's own files, or `git_commit`, `move_file` or a picture
+tool refuses a denied path, aivyx-coder sends one message to
+`~/.local/state/aivyx-wardcorn/report/socket` (`XDG_STATE_HOME` moves it): read
+or write, the path, and the tool's name. It goes one way and never waits; the
+refusal doesn't depend on it, and without Wardcorn nothing is sent. Files that a
+search leaves out, your own "no", and what the sandbox refuses inside a
+command aren't reported. Sandboxed commands can't send reports: they can't
+open Unix sockets.
+
 This marker is a guard against accidental or naive use (a model that runs
 `aivyx-coder notes approve 3`), not a boundary: a process can unset it
 (`env -u`). The boundary is OS confinement: Landlock grants commands write
