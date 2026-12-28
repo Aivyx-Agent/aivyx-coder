@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Security
+
+- The model can't read or change Aivyx Wardcorn's settings and its list of
+  decoys any more: `~/.config/aivyx-wardcorn` and `~/.local/state/aivyx-wardcorn`
+  are on the built-in deny list, also where `XDG_CONFIG_HOME` and
+  `XDG_STATE_HOME` move them.
+
+### Added
+
+- Every command that the model or the project runs has `AIVYX_AGENT_COMMAND=1`
+  in its environment. A program that is only for you can refuse to run then,
+  as Aivyx Wardcorn's `wardcorn` does.
+
 ## [2.7.1] - 2026-12-28
 
 ### Security

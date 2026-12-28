@@ -100,6 +100,11 @@ fn build_confiner_with_parent_env(
 /// keeping writes out of coder's state directory.
 pub const NO_FIELD_NOTES_ENV: &str = "AIVYX_CODER_NO_FIELD_NOTES";
 
+/// Set to `"1"` beside `NO_FIELD_NOTES_ENV`, so that a program which is
+/// only for the user can tell. Aivyx Wardcorn's `wardcorn` command refuses to
+/// run with it. The same kind of guard: the sandbox is the barrier.
+pub const AGENT_COMMAND_ENV: &str = "AIVYX_AGENT_COMMAND";
+
 struct MarkNoFieldNotes {
     inner: Arc<dyn ExecutionConfiner>,
 }
@@ -107,7 +112,7 @@ struct MarkNoFieldNotes {
 impl ExecutionConfiner for MarkNoFieldNotes {
     fn confine(&self, command: tokio::process::Command) -> tokio::process::Command {
         let mut command = self.inner.confine(command);
-        command.env(NO_FIELD_NOTES_ENV, "1");
+        command.env(NO_FIELD_NOTES_ENV, "1").env(AGENT_COMMAND_ENV, "1");
         command
     }
 }
@@ -1273,6 +1278,28 @@ mod build_confiner_tests {
             .stdin(std::process::Stdio::null());
         let output = confiner.confine(command).output().await.unwrap();
         assert_eq!(String::from_utf8_lossy(&output.stdout), "landlock");
+    }
+
+    #[tokio::test]
+    async fn every_confined_command_carries_the_agent_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let confiner = build_confiner(&cwd, &[], &[], ConfineOptions::new());
+        for tamper in [Some("0"), None] {
+            let mut command = tokio::process::Command::new("sh");
+            command
+                .args(["-c", "printf '%s' \"$AIVYX_AGENT_COMMAND\""])
+                .current_dir(&cwd)
+                .stdin(std::process::Stdio::null());
+            match tamper {
+                Some(value) => command.env(AGENT_COMMAND_ENV, value),
+                None => command.env_remove(AGENT_COMMAND_ENV),
+            };
+            let output = confiner.confine(command).output().await.unwrap();
+            assert_eq!(String::from_utf8_lossy(&output.stdout), "1", "{tamper:?}");
+        }
+        // Aivyx Wardcorn looks for this name.
+        assert_eq!(AGENT_COMMAND_ENV, "AIVYX_AGENT_COMMAND");
     }
 
     #[tokio::test]

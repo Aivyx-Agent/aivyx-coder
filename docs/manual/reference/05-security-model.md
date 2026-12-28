@@ -26,6 +26,7 @@ Built in, and always merged with any `deny_paths` you add:
 
 `~/.ssh`, `~/.aws`, `~/.config/aivyx-coder`, `~/.local/state/aivyx-coder`,
 `~/.config/aivyx-pa`, `~/.local/share/aivyx-pa`,
+`~/.config/aivyx-wardcorn`, `~/.local/state/aivyx-wardcorn`,
 `~/.gnupg`, `~/.netrc`, `~/.docker/config.json`, `~/.kube/config`,
 `~/.npmrc`, `~/.pypirc`, `~/.config/gcloud`, `~/.azure`,
 `~/.cargo/credentials.toml`, `~/.cargo/credentials`, `~/.config/gh`,
@@ -40,7 +41,9 @@ browser, mail and messenger profiles (`~/.mozilla`, `~/.thunderbird`,
 secrets); and anywhere in a project:
 `.env`, `.env.*`, `id_rsa`, `id_ed25519`, `id_ecdsa`, `id_dsa`,
 `id_ed25519_sk`, `id_ecdsa_sk`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.kdbx`.
-The file `[backend] api_key_file` names is denied too.
+The file `[backend] api_key_file` names is denied too, and so are Aivyx
+Wardcorn's folders where `XDG_CONFIG_HOME` or `XDG_STATE_HOME` moves them: an
+agent that knows Wardcorn's decoys could step around them.
 
 ## 1. `deny_paths` — a hard block
 
@@ -458,6 +461,9 @@ refuse with it set. `build_confiner` sets it to `1` on every command it
 confines — everything the model or the project runs, in every mode — after
 the command's own `env`, so neither an `allowed_commands` `env` entry nor a
 secret handle can override it.
+
+Beside it, `AIVYX_AGENT_COMMAND=1` tells other programs that an agent started
+them. The `wardcorn` command of Aivyx Wardcorn refuses to run then.
 
 This marker is a guard against accidental or naive use (a model that runs
 `aivyx-coder notes approve 3`), not a boundary: a process can unset it

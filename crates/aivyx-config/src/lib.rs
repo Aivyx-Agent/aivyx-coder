@@ -1271,6 +1271,10 @@ fn default_deny_paths() -> Vec<String> {
         // conversations). Its projects are never in there.
         "~/.config/aivyx-pa".to_string(),
         "~/.local/share/aivyx-pa".to_string(),
+        // Aivyx Wardcorn: its settings, and the list of its decoys. Whoever
+        // knows the decoys steps around them.
+        "~/.config/aivyx-wardcorn".to_string(),
+        "~/.local/state/aivyx-wardcorn".to_string(),
         "~/.gnupg".to_string(),
         "~/.netrc".to_string(),
         "~/.docker/config.json".to_string(),
@@ -1487,8 +1491,29 @@ impl Settings {
                 }
             }
         }
+        let var = |name| std::env::var_os(name);
+        paths.extend(moved_wardcorn_dirs(var("XDG_CONFIG_HOME"), var("XDG_STATE_HOME")));
         paths
     }
+}
+
+/// Aivyx Wardcorn's folders where the values of `XDG_CONFIG_HOME` and
+/// `XDG_STATE_HOME` put them, by the name given and by the real one. The
+/// usual places are in `default_deny_paths`.
+fn moved_wardcorn_dirs(
+    config: Option<std::ffi::OsString>,
+    state: Option<std::ffi::OsString>,
+) -> Vec<PathBuf> {
+    let bases = [config, state].into_iter().flatten().map(PathBuf::from);
+    let mut dirs = Vec::new();
+    for dir in bases.filter(|b| b.is_absolute()).map(|b| b.join("aivyx-wardcorn")) {
+        let real = resolve_symlinks(&dir);
+        if real != dir {
+            dirs.push(real);
+        }
+        dirs.push(dir);
+    }
+    dirs
 }
 
 /// aivyx-coder's config and state directories, as this platform and the
@@ -2592,6 +2617,46 @@ mod tests {
     }
 
     #[test]
+    fn effective_deny_paths_cover_a_wardcorn_that_was_moved() {
+        let p = |s: &str| Some(std::ffi::OsString::from(s));
+        assert_eq!(
+            moved_wardcorn_dirs(p("/xdg/config"), p("/xdg/state")),
+            [PathBuf::from("/xdg/config/aivyx-wardcorn"), PathBuf::from("/xdg/state/aivyx-wardcorn")]
+        );
+        // Wardcorn ignores these as well.
+        assert!(moved_wardcorn_dirs(p("relative"), p("")).is_empty());
+        assert!(moved_wardcorn_dirs(None, None).is_empty());
+        // By the real name too: the tools compare resolved paths.
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir(tmp.join("real")).unwrap();
+        std::os::unix::fs::symlink(tmp.join("real"), tmp.join("link")).unwrap();
+        assert_eq!(
+            moved_wardcorn_dirs(Some(tmp.join("link").into()), None),
+            [tmp.join("real/aivyx-wardcorn"), tmp.join("link/aivyx-wardcorn")]
+        );
+        // The variables are read where the list is made, in a process of its own.
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .args(["--exact", "tests::a_moved_wardcorn_is_denied_by_the_live_list", "--ignored"])
+            .env("XDG_CONFIG_HOME", "/xdg/config")
+            .env("XDG_STATE_HOME", "/xdg/state")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+    }
+
+    #[test]
+    #[ignore = "run by effective_deny_paths_cover_a_wardcorn_that_was_moved"]
+    fn a_moved_wardcorn_is_denied_by_the_live_list() {
+        let paths = Settings::default().effective_deny_paths();
+        for dir in ["/xdg/config/aivyx-wardcorn", "/xdg/state/aivyx-wardcorn"] {
+            assert!(paths.contains(&PathBuf::from(dir)), "{paths:?}");
+        }
+    }
+
+    #[test]
     fn default_deny_paths_covers_common_credential_locations() {
         // Regression test for a full-codebase audit finding: `~/.ssh`/
         // `~/.aws` covered the two most obvious cases, but `read_file`
@@ -2613,6 +2678,9 @@ mod tests {
             "~/.azure",
             "~/.cargo/credentials.toml",
             "~/.config/gh",
+            // Aivyx Wardcorn: the list of its decoys, and its settings.
+            "~/.config/aivyx-wardcorn",
+            "~/.local/state/aivyx-wardcorn",
             // Basename-glob entries (2026-07-28 capability audit): these
             // recur across arbitrary project directories, unlike the
             // fixed `~/`-anchored entries above, so they need matching
