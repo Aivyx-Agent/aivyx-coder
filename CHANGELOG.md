@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2.8.0] - 2026-12-28
+
 ### Security
 
 - The model can't read or change Aivyx Wardcorn's settings and its list of
