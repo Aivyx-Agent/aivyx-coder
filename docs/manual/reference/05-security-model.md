@@ -465,6 +465,16 @@ secret handle can override it.
 Beside it, `AIVYX_AGENT_COMMAND=1` tells other programs that an agent started
 them. The `wardcorn` command of Aivyx Wardcorn refuses to run then.
 
+Each of the two is a guard against accidental or naive use (a model that runs
+`aivyx-coder notes approve 3`), not a boundary: a process can unset it
+(`env -u`). The boundary is OS confinement: Landlock grants commands write
+access only to the project and a temp dir (a private one, or the shared
+`/tmp` with `[sandbox] share_system_tmp = true`), never coder's state
+directory, so no command can write `field-notes.json`. On macOS, with the
+sandbox compiled out, or on Linux with `require_enforcement = false` on a
+kernel without Landlock (commands then run unconfined), there is no such
+barrier and an approved command could change the notebook.
+
 **Reports to Aivyx Wardcorn (Linux).** When the gate refuses a path on the deny
 list or a change to Git's own files, or `git_commit`, `move_file` or a picture
 tool refuses a denied path, aivyx-coder sends one message to
@@ -474,16 +484,6 @@ refusal doesn't depend on it, and without Wardcorn nothing is sent. Files that a
 search leaves out, your own "no", and what the sandbox refuses inside a
 command aren't reported. Sandboxed commands can't send reports: they can't
 open Unix sockets.
-
-This marker is a guard against accidental or naive use (a model that runs
-`aivyx-coder notes approve 3`), not a boundary: a process can unset it
-(`env -u`). The boundary is OS confinement: Landlock grants commands write
-access only to the project and a temp dir (a private one, or the shared
-`/tmp` with `[sandbox] share_system_tmp = true`), never coder's state
-directory, so no command can write `field-notes.json`. On macOS, with the
-sandbox compiled out, or on Linux with `require_enforcement = false` on a
-kernel without Landlock (commands then run unconfined), there is no such
-barrier and an approved command could change the notebook.
 
 **Grants are yours.** A session sees only the targets that
 `[[field_notes.projects]]` in your user config grants to its working

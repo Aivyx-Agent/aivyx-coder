@@ -117,6 +117,11 @@ cloud credentials, `.env` and key files — the full list is in the
 [security model](../reference/05-security-model.md)), and anything inside a
 `.git` folder or your global git config.
 
+If you also run Aivyx Wardcorn, an alarm for computers with AI tools, the model
+can't reach its settings or the list of its decoys either. On Linux,
+aivyx-coder tells Wardcorn about such a refusal too: the path and the tool,
+never what is in the file. Nothing leaves your computer.
+
 ### Commands you trust
 
 The model can run two kinds of command. `run_shell` runs anything and always

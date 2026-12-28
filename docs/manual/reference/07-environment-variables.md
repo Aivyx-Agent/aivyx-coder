@@ -24,6 +24,10 @@ temporary directory. Anything else in your environment — API tokens
 included — is visible to them, so don't export secrets you wouldn't want a
 command to read. See the [security model](05-security-model.md).
 
+These commands also have `AIVYX_AGENT_COMMAND=1`, so that a program which is
+only for you can refuse to run for an agent, as Aivyx Wardcorn's `wardcorn`
+does. It guards against mistakes, not attacks: a command can unset it.
+
 The model server's own settings (for example `OLLAMA_CONTEXT_LENGTH`) are
 read by the server, not by aivyx-coder — see
 [Local model servers](../guide/09-local-model-servers.md).
